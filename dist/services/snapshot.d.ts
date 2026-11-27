@@ -1,3 +1,4 @@
+import type { CapacityStatus } from "./memory.js";
 import { list as queueList, consolidation as consolidationMeta } from "./queue.js";
 /** Store marker shape shared by snapshot + deltas. */
 export interface SnapshotStore {
@@ -69,9 +70,19 @@ export interface WorkbenchSnapshot {
     injection: SnapshotInjection;
     entries: SnapshotEntry[];
     queue: Awaited<ReturnType<typeof queueList>>;
+    /** Automatic-consolidation radar; `blocked`/`deferredNotes` surface a store
+     *  that cannot converge (capacity parked or a remember deferred) instead of
+     *  leaving it visible only in the audit tail (review R2-3). */
     consolidation: (Awaited<ReturnType<typeof consolidationMeta>> & {
         candidateRolloutIds?: string[];
+        blocked?: boolean;
+        deferredNotes?: number;
+        repairHint?: string;
     }) | null;
+    /** A12/A13 handbook capacity (same measurement the model-facing
+     *  memory_status tool reports). Absent when the workspace cannot be
+     *  measured; readers never refuse on these numbers (the write gates do). */
+    capacity?: CapacityStatus;
     usage: SnapshotUsage;
     receipts: SnapshotReceipt[];
     settings: SnapshotSettings;

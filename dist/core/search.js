@@ -167,6 +167,13 @@ function blockKey(block) {
  *  wedging telemetry. `memory_summary.md` is deliberately ignored: the summary
  *  is derived routing data and does not count as memory reuse (A4). */
 export function resolveMemoryUsage(root, locators, options = {}) {
+    // R2-P3: the same recovery gate as resolveCitationUsage. Native tool reads
+    // (engine registerReadUsage) and any other caller must not derive provenance
+    // from a half-applied handbook: the lenient reader would happily map the
+    // mixed file. Count nothing and let the caller treat the read as degraded.
+    if (isRecoveryPending(root)) {
+        return { blocks: [], refs: [], droppedBlocks: 0 };
+    }
     const maxBlocks = options.maxBlocks ?? MAX_USAGE_BLOCKS_PER_CALL;
     const refs = [];
     const memoRanges = [];
@@ -228,6 +235,14 @@ const MEMORY_CITE_ENTRY = /^MEMORY\.md(?::(\d+)(?:-(\d+))?)?$/;
  *  rollout ids, free text with embedded citations). `memory_summary.md` never
  *  counts (A4), and blank entries are dropped. */
 export function resolveCitationUsage(root, entries, options = {}) {
+    // R2-P3: a citation resolved from a half-applied handbook would count the
+    // provenance of a block that is about to be rolled back (the lenient reader
+    // happily serves the mixed file). Count nothing while recovery is pending;
+    // the caller sees an empty plan and reports the degradation instead of a
+    // false usage tick.
+    if (isRecoveryPending(root)) {
+        return { blocks: [], refs: [], droppedBlocks: 0 };
+    }
     const locators = [];
     const passthrough = [];
     for (const raw of entries) {
@@ -295,9 +310,11 @@ export async function searchMemory(root, query, topK, opts = {}) {
     let blocked = 0;
     // Never serve hits from a half-applied generation: a stale line and a new
     // line could otherwise be reported as one consistent memory (review P1-1).
+    // The degradation is SURFACED (review R2-P3): an empty answer from a store
+    // that is still recovering must not look like "no memory matches".
     if (isRecoveryPending(root)) {
         auditRecoveryDegrade(root, "search");
-        return { hits, blocked };
+        return { hits, blocked, degraded: true };
     }
     const q = query.trim();
     if (q.length < 2) {

@@ -1,6 +1,6 @@
 import { Index } from "./db.js";
 import type { AdHocNoteRow } from "./db.js";
-import type { GenerationRecoveryOptions, GenerationScope } from "./generation.js";
+import type { GenerationFileSnapshot, GenerationRecoveryOptions, GenerationScope } from "./generation.js";
 import type { LlmChannel } from "./channel.js";
 import type { WorkspaceDiff } from "./workspace.js";
 export interface PipelineConfig {
@@ -473,6 +473,16 @@ export declare function recoverWorkspaceState(root: string, opts?: {
     reason?: string;
     isPaused?: () => boolean;
 }): Promise<WorkspaceRecoveryOutcome>;
+/** R2-5: the history ring used to be written by restore alone, so a bad
+ *  consolidation commit or a hard purge had no rollback version at all
+ *  (contract/operations promised "every overwrite leaves a snapshot").
+ *  Record the PRE-write image of every managed document this run overwrites.
+ *  Called BEFORE the generation exists, so a crash can only leave an extra
+ *  harmless snapshot (identical to the on-disk bytes), never a snapshot of an
+ *  uncommitted state. Best effort: an unsafe state/history is audited as
+ *  history.failed and must not wedge the memory pipeline (restore itself
+ *  refuses such a store). Returns the recorded entry names. */
+export declare function recordPreWriteHistory(root: string, idx: Index, before: Record<string, GenerationFileSnapshot>, after: Record<string, GenerationFileSnapshot>, origin: "consolidate" | "purge"): Promise<string[]>;
 /** Phase 2 entry point. When execute is false only the plan + preview are
  *  produced (no disk writes). When true: sync artifacts, run the provider,
  *  validate + apply edits in one transaction, mark notes applied, update

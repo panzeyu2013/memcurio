@@ -6,7 +6,7 @@
  * wiring.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { Context } from "@deepseek-ai/cordis";
@@ -1134,6 +1134,69 @@ describe("A4 MEMORY.md usage through the native tools", () => {
     });
     expect(read.isError).toBe(false);
     expect(JSON.stringify(read)).toContain("crash recovery is pending");
+    expect(await usageOf(root, store.rolloutKey)).toBe(0);
+
+    detach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
+
+  test("search/list/cite report the degraded read face consistently (R2-P3)", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("usage-degraded-face"), { meta: { cwd: join(root, "workspace") } });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(session);
+    const store = await seedCitedBlock(root, "dsh|usage-degraded-face");
+    // Adoption recovery runs asynchronously right after the plugin mounts. A
+    // bare marker would be cleared between two tool calls; an unparseable
+    // manifest keeps the store legitimately degraded (recovery refuses to
+    // guess, the marker stays).
+    const badId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    mkdirSync(join(root, "state", "consolidation", badId), { recursive: true });
+    writeFileSync(join(root, "state", "consolidation", badId, "manifest.json"), "{ broken");
+    markRecoveryPending(root, { id: badId, seq: 1, at: new Date().toISOString(), stage: "failed" });
+
+    const search = await executeOne(ctx, {
+      callId: ToolCallId("degraded-search"),
+      name: "memory_search",
+      arguments: { query: "cited" },
+      agent: { session },
+    });
+    expect(search.isError).toBe(false);
+    const searchBody = JSON.parse(String(search.value)) as { hits: unknown[]; degraded?: boolean };
+    expect(searchBody.hits).toEqual([]);
+    expect(searchBody.degraded).toBe(true);
+
+    const list = await executeOne(ctx, {
+      callId: ToolCallId("degraded-list"),
+      name: "memory_list",
+      arguments: {},
+      agent: { session },
+    });
+    expect(list.isError).toBe(false);
+    const listBody = JSON.parse(String(list.value)) as { degraded?: boolean };
+    expect(listBody.degraded).toBe(true);
+
+    // A citation dropped by the recovery gate reports degraded instead of a
+    // silent zero, and counts nothing while the handbook is half-applied.
+    const cite = await executeOne(ctx, {
+      callId: ToolCallId("degraded-cite"),
+      name: "memory_cite",
+      arguments: { entries: ["MEMORY.md"] },
+      agent: { session },
+    });
+    expect(cite.isError).toBe(false);
+    const citeBody = JSON.parse(String(cite.value)) as { counted: number; degraded?: boolean };
+    expect(citeBody).toEqual({ counted: 0, degraded: true });
     expect(await usageOf(root, store.rolloutKey)).toBe(0);
 
     detach();

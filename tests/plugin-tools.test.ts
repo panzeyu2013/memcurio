@@ -137,13 +137,19 @@ describe("memory_status tool", () => {
         stage1: Record<string, number>;
         notes: Record<string, number>;
         extraction: Record<string, number>;
+        consolidation: Record<string, unknown>;
+        capacity: Record<string, unknown>;
         auditCount: number;
       };
       expect(body.root).toBe(harness.root);
       expect(body.stage1).toEqual({ pending: 0, selected: 0, deleted: 0 });
-      expect(body.notes).toEqual({ total: 0, pending: 0 });
+      expect(body.notes).toEqual({ total: 0, pending: 0, deferred: 0 });
       expect(body.extraction).toEqual({ pending: 0, processing: 0, blocked: 0, dead: 0 });
       expect(body.auditCount).toBeGreaterThanOrEqual(0);
+      // R2-3: capacity + the deferred/blocked consolidation state are visible
+      // to the model, not just inside the workbench service.
+      expect(body.consolidation).toMatchObject({ blocked: false, deferredNotes: 0 });
+      expect(body.capacity).toMatchObject({ bytes: 0, overSoft: false, overHard: false, unreadable: false });
     });
   });
 });

@@ -76,6 +76,10 @@ export interface ConsolidationStatus {
   kind?: string;
   blocked: boolean;
   retryAt?: string;
+  /** R2-P2: actionable repair hint while the trigger is blocked on a
+   *  PRE-EXISTING over-hard document (shrink it, or run a model-enabled
+   *  consolidation). Absent for every other blocked/failed kind. */
+  repairHint?: string;
   /** Remember notes the rule provider deferred at the ad hoc ceiling. */
   deferredNotes: number;
 }
@@ -176,6 +180,7 @@ export async function status(root: string): Promise<StatusResult> {
     const deferredNotes = Number.parseInt(index.metaGet("consolidation_deferred_notes") ?? "0", 10);
     const kind = index.metaGet("consolidation_auto_kind");
     const retryAt = index.metaGet("consolidation_auto_retry_at");
+    const repairHint = index.metaGet("consolidation_capacity_repair_hint");
     return {
       root,
       stage1: {
@@ -200,6 +205,7 @@ export async function status(root: string): Promise<StatusResult> {
         ...(kind !== undefined ? { kind } : {}),
         blocked: kind === "capacity" || kind === "recovery",
         ...(retryAt !== undefined ? { retryAt } : {}),
+        ...(kind === "capacity" && repairHint !== undefined ? { repairHint } : {}),
         deferredNotes: Number.isFinite(deferredNotes) && deferredNotes > 0 ? deferredNotes : 0,
       },
     };

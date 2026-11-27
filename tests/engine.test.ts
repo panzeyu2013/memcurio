@@ -987,6 +987,30 @@ describe("MemcurioAdapter shell usage telemetry", () => {
     expect(await usageOf("dsh|usage-shell")).toBe(2);
   });
 
+  test("a native read of MEMORY.md counts the rollout summaries its blocks cite (A4/R1P2)", async () => {
+    const adapter = new MemcurioAdapter();
+    await adapter.sessionCreated("s1", PROJ, "dsh");
+    const summaryPath = await seedRollout("dsh|native-memory");
+    const filename = summaryPath.split("/").pop() ?? "";
+    writeWorkspaceText(
+      dir,
+      "MEMORY.md",
+      `# Task Group: native\nscope: test\n\n## Task 1: work\n\n- fact\n\n### rollout_summary_files\n\n- rollout_summaries/${filename}\n`,
+    );
+    const memoryPath = join(dir, "memory", "MEMORY.md");
+    // Host-native read event: MEMORY.md is not a stage-1 key, so the read must
+    // count the blocks' cited rollout summaries (it used to count nothing).
+    await adapter.toolExecuted("s1", "read", { filePath: memoryPath });
+    expect(await usageOf("dsh|native-memory")).toBe(1);
+    // Shell "cat MEMORY.md" goes through the operand parser: same mapping.
+    await adapter.toolExecuted("s1", "bash", { command: `cat ${memoryPath}` });
+    expect(await usageOf("dsh|native-memory")).toBe(2);
+    // One command that reads BOTH the cited summary and the handbook counts the
+    // rollout once: the refs are merged into a single registration.
+    await adapter.toolExecuted("s1", "bash", { command: `cat ${summaryPath} ${memoryPath}` });
+    expect(await usageOf("dsh|native-memory")).toBe(3);
+  });
+
   const shellPolicyCases: Array<{
     name: string;
     command: string;

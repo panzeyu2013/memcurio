@@ -203,6 +203,20 @@ describe("capacity thresholds (A12)", () => {
     expect(measureWriteCapacity("MEMORY.md", "", padded(10))).toBeDefined();
   });
 
+  test("R2-P2: a rejection on an already-over-hard object carries an actionable repair hint", () => {
+    // Current file is ALREADY over hard (240KiB) and the candidate grows it.
+    const overHard = measureMemoryCapacity(padded(250 * 1024), padded(240 * 1024)).violations[0];
+    expect(overHard).toBeDefined();
+    const repair = new CapacityError(overHard as NonNullable<typeof overHard>);
+    expect(repair.repairHint).toContain("shrink");
+    expect(repair.repairHint).toContain(`${String(MEMORY_HARD_BYTES)}B`);
+    // A normal growth rejection from BELOW the ceiling is a provider mistake,
+    // not a store repair condition: no repair hint.
+    const growth = measureMemoryCapacity(padded(230 * 1024), padded(10)).violations[0];
+    expect(growth).toBeDefined();
+    expect(new CapacityError(growth as NonNullable<typeof growth>).repairHint).toBeUndefined();
+  });
+
   test("CapacityError carries the bytes a writer needs to shrink", () => {
     const violation = measureMemoryCapacity(padded(230 * 1024), padded(200 * 1024)).violations[0];
     expect(violation).toBeDefined();
@@ -457,6 +471,84 @@ describe("A12/A13 commit gate and engine blocked(capacity)", () => {
     expect(state.consolidation.kind).toBe("capacity");
     expect(state.capacity.unreadable).toBe(true);
     expect(state.capacity.bytes).toBe(1024 * 1024 + 1);
+  });
+
+  test("R2-P2: an over-hard hand-edited handbook parks blocked(capacity) with a repair hint, not a retry loop", async () => {
+    const adapter = new MemcurioAdapter({ durableQueue: true });
+    // Hand-edited handbook above the 224KiB hard ceiling but below the 1MiB
+    // strict limit: the old >1MiB repair path never fires.
+    writeFileSync(join(dir, "memory", "MEMORY.md"), "Legacy paragraph kept by hand.\n".repeat(7500));
+    writeFileSync(
+      join(dir, "memory", "memory_summary.md"),
+      "v1\n\n## User Profile\n\n- probe\n\n## User preferences\n\n## General Tips\n\n## What's in Memory\n\n- (no memory yet)\n",
+    );
+    const seed = await Index.create(indexDb(dir));
+    try {
+      seed.stageUpsert({
+        rolloutKey: "host|r2p2-row",
+        rawMemory: "task_group: proj\ncwd: /tmp/proj\n\n### Task 1: setup\n\nReusable knowledge:\n- NEW_FACT_FROM_STAGE1",
+        rolloutSummary: "recap",
+        rolloutSlug: "new-row",
+        sourceUpdatedAt: new Date().toISOString(),
+        sourceEvent: "turn/end",
+      });
+    } finally {
+      seed.close();
+    }
+
+    await adapter.maybeConsolidate();
+    const state = await memoryStatus(dir);
+    expect(state.consolidation.blocked).toBe(true);
+    expect(state.consolidation.kind).toBe("capacity");
+    expect(state.consolidation.repairHint).toContain("shrink");
+    expect(state.capacity.overHard).toBe(true);
+    const after = await Index.create(indexDb(dir));
+    let blockedReceipts: number;
+    try {
+      // Deterministic repair condition: no retry budget consumed (it used to
+      // take three "unknown" failures), and the hint is persisted once.
+      expect(after.metaGet("consolidation_auto_attempts")).toBeUndefined();
+      expect(after.metaGet("consolidation_capacity_repair_hint")).toContain("shrink");
+      const receipts = after.rawAll<{ detail: string }>(
+        "SELECT detail FROM audit WHERE action = 'consolidate.auto_capacity_blocked'",
+      );
+      expect(receipts[0]?.detail).toContain("repair=1");
+      blockedReceipts = receipts.length;
+      expect(after.auditRecent(40).map((row) => String(row.action))).toContain("consolidate.capacity_repair");
+      expect(after.stageGet("host|r2p2-row")?.status).toBe("pending");
+    } finally {
+      after.close();
+    }
+    // Inside the six-hour backoff a second trigger must not re-run the doomed
+    // provider: the old behaviour retried the same deterministic failure.
+    await adapter.maybeConsolidate();
+    const again = await Index.create(indexDb(dir));
+    try {
+      expect(
+        again.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'consolidate.auto_capacity_blocked'").length,
+      ).toBe(blockedReceipts);
+    } finally {
+      again.close();
+    }
+
+    // Operator repair: shrinking MEMORY.md below the ceiling resumes the
+    // trigger immediately (no 6h wait) and clears the blocked/repair state.
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: keep\n\n## Task 1: work\n\n- fact\n");
+    await adapter.maybeConsolidate();
+    const resumed = await Index.create(indexDb(dir));
+    try {
+      const actions = resumed.auditRecent(40).map((row) => String(row.action));
+      expect(actions).toContain("consolidate.capacity_repaired");
+      expect(actions).toContain("consolidate.auto");
+      expect(resumed.metaGet("consolidation_capacity_repair_hint")).toBeUndefined();
+      expect(resumed.metaGet("consolidation_auto_kind")).toBeUndefined();
+      expect(resumed.stageGet("host|r2p2-row")?.status).toBe("selected");
+    } finally {
+      resumed.close();
+    }
+    const repairedState = await memoryStatus(dir);
+    expect(repairedState.consolidation.blocked).toBe(false);
+    expect(repairedState.consolidation.repairHint).toBeUndefined();
   });
 
   test("the state surface reports the MEMORY.md capacity report", async () => {

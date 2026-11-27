@@ -10,7 +10,7 @@
 
 **不需要额外模型凭据，没有后台 daemon，没有向量数据库**——模型访问走宿主自己的 `ctx.llm` 路由，引擎核心零运行时依赖（`node:sqlite`），唯一运行时依赖是配置面用的 schemastery。
 
-> 状态：开发者预览（v0.0.14，未上 registry，按带校验和的 Release tarball 安装）。自动记忆闭环已可用；孤儿 store 的隔离/恢复/清除（默认开启：空店 3h / 孤儿 12h / trash 7 天；0 可关闭）已可用；可视化记忆工作台是下一里程碑，见 [docs/todo.md](docs/todo.md)。
+> 状态：开发者预览（v0.0.14，未上 registry，按带校验和的 Release tarball 安装）。自动记忆闭环已可用；崩溃恢复（半应用 generation 前滚/回滚 + 冲突泊位/收敛 + 读面降级）、运维回退（`state/history` → `MEMORY.md`/`memory_summary.md`）、两阶段修剪（outbox → `state/pruned` 归档 → ledger，citation keep-set 保护）与容量闸（软/硬上限、blocked(capacity)、deferred notes）已可用；孤儿 store 的隔离/恢复/清除（默认开启：空店 3h / 孤儿 12h / trash 7 天；0 可关闭）已可用；可视化记忆工作台是下一里程碑，见 [docs/todo.md](docs/todo.md)。
 
 ## 核心优点
 
@@ -18,13 +18,15 @@
 |---|---|
 | **DSH 原生，零外部服务** | 模型访问只走宿主 `ctx.llm`：没有 API key、HTTP provider、独立 CLI/MCP 或常驻进程；store 依附 DSH home，默认一个绝对工作区一个隔离 store（`scope: workspace`） |
 | **Codex 式两阶段记忆管线** | Phase 1 抽取由 durable SQLite 队列 + 分离 worker 产出 rollout 摘要与 raw memory；Phase 2 整合由模型直接改写 `MEMORY.md`。记什么由模型判断，引擎只负责校验、原子写与安全 |
-| **Markdown 是事实来源** | `memory/*.md` 人类可读、可直接编辑；SQLite 只存 stage-1 与派生物；generation manifest + baseline + 事务日志让整合「要么全旧、要么全新」，崩溃可恢复 |
-| **用量驱动的遗忘** | 原生只读工具与 `memory_cite` 的命中计入用量，窗口外记忆被淘汰，`MEMORY.md` 中仅被它引用的块由基线 diff 外科删除（混合块保留）；没有 active/stale/archived 状态机 |
+| **Markdown 是事实来源** | `memory/*.md` 人类可读、可直接编辑；SQLite 只存 stage-1 与派生物；generation manifest v2（id/seq/owner 认证）+ baseline + 事务日志让整合「要么全旧、要么全新」，崩溃可恢复 |
+| **崩溃可恢复、坏改动可回退** | 半应用的 generation 由下一次入口自动前滚/回滚；无法证明安全的 store 读面主动降级（不给模型半应用内容）；手改导致的冲突泊位到 `state/conflicts/`，由 `memcurio-restore conflicts resolve` 收敛；`MEMORY.md`/`memory_summary.md` 的每次覆盖/删除先写 `state/history/` 环（5 份），运维可回退一次坏整合 |
+| **用量驱动的遗忘（两阶段、可恢复）** | 原生只读工具（含 read/shell/grep 读 `MEMORY.md` 按所读 Task Group 的 citation 计）与 `memory_cite` 的命中计入用量，窗口外且未被手册 citation 引用的记忆被淘汰（keep-set：被引用的行/文件无条件保留）；物理删除先登记 `prune_outbox`、COMMIT 后归档到 `state/pruned/` 再删除并记 `prune_ledger`，崩溃/失败自动续做；`MEMORY.md` 中仅被剪除证据支撑的块由基线 diff 外科删除（混合块保留）；没有 active/stale/archived 状态机 |
 | **渐进式披露，而非每轮灌上下文** | `memory_summary.md` 每个上下文窗口至多注入一次（会话首轮 / compaction 后 / 空库 INIT 落地后），2500 token 预算、超预算中间截断；空库一个 token 都不发；模型用七个原生工具按需检索 |
-| **默认安全** | 写入注入扫描 + 读出再过滤、密钥脱敏、目录 `0700` / 文件 `0600`、工作区围栏、逐次写入审计；`memory_remember` 只在用户显式要求时触发 |
+| **默认安全** | 写入注入扫描 + 读出再过滤、密钥脱敏、目录 `0700` / 文件 `0600`、工作区围栏、逐次写入审计；`memory_remember` 只在用户显式要求时触发，且 remember/forget/update 走宿主审批（`writeApproval` 默认 once-per-window；无审批通道时破坏性写 fail closed）；容量硬上限（`MEMORY.md` 224KiB 等）阻挡失控增长，超限 state 以 `blocked(capacity)`/deferred 可见 |
 | **中文与多语言一等公民** | CJK bigram 检索扩展 + CJK 感知 token 估算（中文提示词同样检索得到）；Settings 面板与界面文案 i18n |
 | **按工作区开关记忆** | Settings → Memory → Workspaces 可按 canonical 路径关闭/开启某个工作区的记忆；关闭后不注入、不提供记忆工具、不后台抽取/整合、不新建 store，已存记忆保留；显式关闭的 store 还会被 GC 保护 |
 | **浏览器半侧随包发布** | Settings「记忆」面板、会话转录的宿主上下文注入行与七个工具行、注入/写入 Toast；同源 `/memcurio` snapshot + SSE，断流自动降级轮询 |
+| **子会话可控** | 子会话默认与顶层会话一样参与抽取；`subagentExtraction: skip` 可只让子会话消费记忆、不把其对话变成新记忆（静态注入预算自动降为会话的 1/4） |
 
 ## 设计理念
 
@@ -54,9 +56,10 @@ DSH 生命周期事件（session / pre-step / tools / compaction / turn）
 - **注入**在 pre-step 执行，稳态轮次不注入，模型通过记忆工具主动检索。
 - **抽取**证据只收用户消息与 assistant 回合，注入内容永远不会反馈进自身。
 - **整合**期间模型从不直接编辑记忆文件；输入先落盘，模型与出处校验看到同一份文件。
-- **遗忘**基于使用窗口（`maxUnusedDays`，默认 30 天）：窗口外 stage-1 输出被剪除。
+- **遗忘**基于使用窗口（`maxUnusedDays`，默认 30 天）：窗口外 stage-1 输出被剪除，但被手册 citation 引用的证据（keep-set）保留；删除是两阶段的（先登记 outbox，COMMIT 后归档再删），崩溃可续做。
+- **恢复**是内建路径而不是运维手工：半应用 generation 在入口自动收敛，冲突泊位用 `memcurio-restore conflicts resolve` 收敛，文档回退用 `memcurio-restore list|plan|apply`。
 
-细节见 [docs/architecture.md](docs/architecture.md)；完整行为契约见 [docs/contract.md](docs/contract.md)。
+细节见 [docs/architecture.md](docs/architecture.md)；完整行为契约见 [docs/contract.md](docs/contract.md)；运维入口（restore/conflicts/修剪归档/备份）见 [docs/operations.md](docs/operations.md)。
 
 ## 快速开始
 
@@ -105,8 +108,9 @@ dsh plugin --profile <profile> add ./memcurio-dsh-plugin-0.0.14.tgz
 
 ## 数据与配置
 
-- **记忆数据**：`<DSH home>/memcurio/dsh/<workspace 密钥>/` 下的 `memory/`（Markdown 真源）、`index.sqlite`（stage-1、索引、审计、任务、租约）与 `config.json`。
-- **插件配置**：profile 内的 `scope` / `injectContext` / `registerTools` / `injectBudgetTokens` / `provider` / `model` / `defaultWorkspaceEnabled` / `workspaceOverrides`，推荐在 Settings 页修改。
+- **记忆数据**：`<DSH home>/memcurio/dsh/<workspace 密钥>/` 下的 `memory/`（Markdown 真源）、`index.sqlite`（stage-1、审计、任务、租约、prune outbox/ledger）、`config.json`，以及 `state/`（回退环 `history/`、删除归档 `pruned/`、半应用 generation `consolidation/`、冲突泊位 `conflicts/`、读面降级标记 `recovery_pending.json` 等运行状态）。
+- **插件配置**：profile 内的 `scope` / `injectContext` / `registerTools` / `injectBudgetTokens` / `provider` / `model` / `writeApproval` / `subagentExtraction` / `defaultWorkspaceEnabled` / `workspaceOverrides`（生命周期/回收键见 [docs/operations.md](docs/operations.md)），推荐在 Settings 页修改。
+- **运维入口**：`bun scripts/memcurio-restore.ts list|plan|apply`（文档回退）与 `… conflicts list|resolve`（冲突泊位收敛）；细节与备份口径见 [docs/operations.md](docs/operations.md)。
 - **环境变量**：`DSH_HOME`、`MEMCURIO_ROOT`（覆盖数据基目录）、`MEMCURIO_LLM_PROVIDER=none`（禁用 LLM 整合，回落确定性 rule provider）。
 
 ## 同类项目与定位
@@ -130,7 +134,8 @@ DSH 生态已有其他记忆插件，社区也有通用记忆层。memcurio 的�
 | [docs/contract.md](docs/contract.md) | 实现契约：模块职责、导出签名、schema v11、行为规则 |
 | [docs/settings.md](docs/settings.md) | 设置契约：可编辑键、持久化目标与生效时机 |
 | [docs/ui.md](docs/ui.md) | 记忆 UI 契约：面与入口、host 服务层、写语义、实时性 |
-| [docs/operations.md](docs/operations.md) | 运维手册：安装、配置、DSH 集成、发布 |
+| [docs/operations.md](docs/operations.md) | 运维手册：安装、配置、restore/conflicts/修剪归档、DSH 集成、发布 |
+| [evals/quality/v1/README.md](evals/quality/v1/README.md) | R1 eval v1：确定性检索/抽取回归 harness 的指标、baseline 与数据策略 |
 | [docs/todo.md](docs/todo.md) | 未完成待办与开放决策 |
 | [CHANGELOG.md](CHANGELOG.md) | 行为变化 |
 
@@ -148,6 +153,8 @@ bun run lint          # biome lint（格式化器有意禁用，紧凑风格）
 bun run build         # tsc → dist/ + esbuild → lib/client.js（提交制，CI 防漂移）
 bun run pack:check    # 构建 + tarball 白名单门禁
 bun run eval:lexical  # 确定性检索/安全基线
+bun run eval:retrieval   # R1 eval harness（retrieval/extraction 指标 + baseline 回归；见 evals/quality/v1/README.md）
+bun run verify:workflows # CI action pin 与 release 结构校验
 ```
 
 设计原则、代码风格、测试与提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md)。

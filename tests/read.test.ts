@@ -316,4 +316,13 @@ describe("R1P-4 withheld reads report a marker instead of counting usage", () =>
     expect(read.content).toContain("crash recovery is pending");
     expect(await usage()).toBe(0);
   });
+
+  test("a recovery-pending list is flagged degraded (R2-P3)", async () => {
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: x\n");
+    markRecoveryPending(dir, { id: "test-generation", seq: 1, at: new Date().toISOString(), stage: "prepared" });
+    const listed = await listMemory(dir, {});
+    expect(listed.degraded).toBe(true);
+    // Names are metadata, not half-applied content: the listing still answers.
+    expect(listed.entries.map((entry) => entry.path)).toContain("MEMORY.md");
+  });
 });

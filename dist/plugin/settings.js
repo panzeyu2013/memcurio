@@ -20,8 +20,9 @@ const entrySchema = Schema.object({
     defaultWorkspaceEnabled: Schema.boolean().default(true).volatile(),
     workspaceOverrides: Schema.dict(Schema.object({ enabled: Schema.boolean() })).default({}).volatile(),
     // A10: write-approval cadence; A11: subagent extraction policy. Both are
-    // live-editable (volatile) but deliberately absent from settingsView so the
-    // existing settings surface contract stays unchanged.
+    // live-editable (volatile) and rendered by the settings panel in the
+    // advanced zone, staged in the same atomic Save plan as the other fields
+    // (review R2-6: they were schema-only and therefore uneditable).
     writeApproval: Schema.union(["off", "once-per-window", "always"]).default("once-per-window").volatile(),
     subagentExtraction: Schema.union(["keep", "skip"]).default("keep").volatile(),
 });
@@ -69,6 +70,10 @@ export function settingsView(config) {
         ...(model === undefined ? {} : { model }),
         storeRetentionDays: read(config.storeRetentionDays) ?? 0.5,
         storeTrashDays: read(config.storeTrashDays) ?? 7,
+        // R2-6: the panel edits these two, so the view must expose them (defaults
+        // mirror the schema; a malformed value falls back instead of leaking).
+        writeApproval: writeApprovalMode(config),
+        subagentExtraction: subagentExtractionMode(config),
     };
 }
 /** Live A10 write-approval cadence (default once-per-window). */

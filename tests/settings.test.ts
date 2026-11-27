@@ -64,6 +64,9 @@ describe("memcurio config schema", () => {
       registerTools: true,
       storeRetentionDays: 0.5,
       storeTrashDays: 7,
+      // R2-6: both A10/A11 fields are part of the visible settings view now.
+      writeApproval: "once-per-window",
+      subagentExtraction: "keep",
     });
     expect(() => plugin.Config({ injectContext: "false" } as never)).toThrow();
     expect(() => plugin.Config({ scope: "elsewhere" } as never)).toThrow();
@@ -91,6 +94,8 @@ describe("live settings view", () => {
       registerTools: true,
       storeRetentionDays: 0.5,
       storeTrashDays: 7,
+      writeApproval: "once-per-window",
+      subagentExtraction: "keep",
     });
     scope = "global";
     budget = 900;
@@ -121,6 +126,8 @@ describe("live settings view", () => {
       registerTools: false,
       storeRetentionDays: 0.5,
       storeTrashDays: 7,
+      writeApproval: "once-per-window",
+      subagentExtraction: "keep",
     });
     expect(settingsView({})).toEqual({
       scope: "workspace",
@@ -128,6 +135,8 @@ describe("live settings view", () => {
       registerTools: true,
       storeRetentionDays: 0.5,
       storeTrashDays: 7,
+      writeApproval: "once-per-window",
+      subagentExtraction: "keep",
     });
     // The schema accepts `null` for an absent optional half; the view treats
     // it as absent, while falsy scalars remain real values.
@@ -145,6 +154,8 @@ describe("live settings view", () => {
       provider: "",
       storeRetentionDays: 0.5,
       storeTrashDays: 7,
+      writeApproval: "once-per-window",
+      subagentExtraction: "keep",
     });
   });
 });
@@ -187,6 +198,8 @@ describe("settings service wiring", () => {
         registerTools: true,
         storeRetentionDays: 0.5,
         storeTrashDays: 7,
+        writeApproval: "once-per-window",
+        subagentExtraction: "keep",
       },
     ]);
   });
@@ -438,7 +451,15 @@ describe("resolved settings behaviour", () => {
 
 describe("pinned worker route rule", () => {
   test("a pinned route requires both non-empty halves", () => {
-    const base = { scope: "workspace" as const, injectContext: true, registerTools: true, storeRetentionDays: 0.5, storeTrashDays: 30 };
+    const base = {
+      scope: "workspace" as const,
+      injectContext: true,
+      registerTools: true,
+      storeRetentionDays: 0.5,
+      storeTrashDays: 30,
+      writeApproval: "once-per-window" as const,
+      subagentExtraction: "keep" as const,
+    };
     expect(pinnedRoute(base)).toBeUndefined();
     expect(pinnedRoute({ ...base, provider: "p" })).toBeUndefined();
     expect(pinnedRoute({ ...base, provider: "p", model: "" })).toBeUndefined();

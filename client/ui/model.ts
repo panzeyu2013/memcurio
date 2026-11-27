@@ -103,13 +103,22 @@ export function injectionView(input: {
   };
 }
 
-/** Audit actions that mutate durable memory (mirrors the host's shared
- *  write-path filter in src/services/write-path.ts). Only these may raise a
- *  write event; `warn.*` and unrecognized labels are audit noise and must
- *  never surface as "memory updated". The copy is deliberate — the built
- *  client may require nothing but react — and tests/write-path.test.ts pins
- *  it to the host module. */
-export const WRITE_PATH_ACTIONS = ["extract.", "adhoc.", "consolidate.", "prune.", "purge."] as const;
+/** Write-path PREFIXES: audit actions that mutate durable memory under these
+ *  families (mirrors the host's shared write-path filter in
+ *  src/services/write-path.ts). Only these may raise a write event; `warn.*`
+ *  and unrecognized labels are audit noise and must never surface as "memory
+ *  updated". The copy is deliberate — the built client may require nothing but
+ *  react — and tests/write-path.test.ts pins it to the host module. */
+export const WRITE_PATH_PREFIXES = ["extract.", "adhoc.", "consolidate.", "prune.", "purge."] as const;
+
+/** Exact write-path actions outside the prefix families (mirror of the host
+ *  set, review R2-P7): restore writes and the conflict convergence row. The
+ *  rest of restore./recovery. is booked as a notice below. */
+export const WRITE_PATH_ACTIONS: ReadonlySet<string> = new Set([
+  "restore.applied",
+  "restore.rollback",
+  "recovery.conflict_resolved",
+]);
 
 /** extract.* bookkeeping/notices that are not durable writes (mirror of the
  *  host filter; kept in sync manually because the client bundle cannot import
@@ -139,17 +148,32 @@ export const NON_WRITE_OTHER_ACTIONS: ReadonlySet<string> = new Set([
   "consolidate.auto_capacity_blocked",
   "consolidate.capacity_over_hard",
   "consolidate.capacity_soft",
+  "consolidate.citation_dropped",
+  "consolidate.capacity_repair",
+  "consolidate.capacity_repaired",
   "consolidate.oversized",
   "prune.failed",
+  "restore.dry_run",
+  "restore.refused",
+  "restore.rollback_failed",
+  "recovery.conflict",
+  "recovery.pending",
+  "recovery.degraded",
+  "recovery.generations",
+  "recovery.skipped",
+  "recovery.error",
 ]);
 
 /** True for an action that actually changed stored memory (defensive client
  *  guard; the host's write-path filter is the primary one). */
 export function isWritePathAction(action: string): boolean {
+  if (WRITE_PATH_ACTIONS.has(action)) {
+    return true;
+  }
   if (NON_WRITE_EXTRACT_ACTIONS.has(action) || NON_WRITE_OTHER_ACTIONS.has(action)) {
     return false;
   }
-  return WRITE_PATH_ACTIONS.some((prefix) => action.startsWith(prefix));
+  return WRITE_PATH_PREFIXES.some((prefix) => action.startsWith(prefix));
 }
 
 /** Action category of one audit action label (for localized toast copy). */

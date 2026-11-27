@@ -7,6 +7,10 @@ export interface MemoryListResult {
     entries: MemoryListEntry[];
     nextCursor?: string;
     truncated: boolean;
+    /** Crash recovery is pending: the listing is still served (names are not
+     *  memory content), but the caller must not treat it as a healthy store
+     *  (review R2-P3). */
+    degraded?: boolean;
 }
 export interface MemoryReadResult {
     path: string;

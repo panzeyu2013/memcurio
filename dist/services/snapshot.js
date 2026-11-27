@@ -15,7 +15,7 @@
 import { basename } from "node:path";
 import { DEFAULT_CONFIG, loadConfig, pipelineConfig } from "../core/config.js";
 import { AUTO_CONSOLIDATE_COOLDOWN_MS } from "../engine.js";
-import { list as memoryList, read as memoryRead } from "./memory.js";
+import { list as memoryList, read as memoryRead, status as memoryStatus } from "./memory.js";
 import { staticParts } from "./inject.js";
 import { listStores } from "./context.js";
 import { list as usageList } from "./usage.js";
@@ -80,9 +80,11 @@ export async function buildSnapshot(options) {
     const at = new Date().toISOString();
     const isolated = options.isolated ?? label === undefined; // no-cwd degradation
     const workspaceKey = label ?? basename(root);
-    const [queue, consolidation, usageRows, auditRows, stores, listing, rolloutListing, parts] = await Promise.all([
+    const [queue, consolidation, memoryStatusFace, usageRows, auditRows, stores, listing, rolloutListing, parts] = await Promise.all([
         queueList(root).catch(() => ({ counts: { pending: 0, processing: 0, blocked: 0, dead: 0 }, jobs: [] })),
         consolidationMeta(root).catch(() => null),
+        // R2-3: one measurement source for both hosts (see services/memory.status).
+        memoryStatus(root).catch(() => undefined),
         usageList(root).catch(() => []),
         auditList(root, { limit: 60 }).catch(() => []),
         baseRoot ? listStores(baseRoot) : [],
@@ -195,7 +197,18 @@ export async function buildSnapshot(options) {
         },
         entries,
         queue,
-        consolidation: consolidation ? { ...consolidation, candidateRolloutIds } : null,
+        consolidation: consolidation
+            ? {
+                ...consolidation,
+                candidateRolloutIds,
+                blocked: memoryStatusFace?.consolidation.blocked ?? false,
+                deferredNotes: memoryStatusFace?.consolidation.deferredNotes ?? 0,
+                ...(memoryStatusFace?.consolidation.repairHint === undefined
+                    ? {}
+                    : { repairHint: memoryStatusFace.consolidation.repairHint }),
+            }
+            : null,
+        ...(memoryStatusFace === undefined ? {} : { capacity: memoryStatusFace.capacity }),
         usage,
         receipts: auditRows.map((row, index) => {
             const failedAction = /(?:^|[._])(failed|rejected|skip)/.test(row.action) || /error|failed/i.test(row.detail);

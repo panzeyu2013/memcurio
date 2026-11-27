@@ -10,7 +10,7 @@ English · [简体中文](../README.md)
 
 **No extra model credentials, no background daemon, no vector database** — model access runs exclusively over the harness's own `ctx.llm` route. The engine core has zero runtime dependencies (`node:sqlite`); the only runtime dependency is the schemastery schema library used by the config surface.
 
-> Status: developer preview (v0.0.14, not on a registry yet; install from the checksummed Release tarball). The automatic memory loop is usable; quarantining/restoring/purging orphan stores (on by default: empty 3h / orphan 12h / trash 7d; set 0 to disable) is available; the visual memory workbench is the next milestone — see [todo.md](todo.md).
+> Status: developer preview (v0.0.14, not on a registry yet; install from the checksummed Release tarball). The automatic memory loop is usable; crash recovery (forward/rollback of half-applied generations, conflict parking/resolution, a degraded read face), operator restore (`state/history` → `MEMORY.md`/`memory_summary.md`), two-phase pruning (outbox → `state/pruned` archive → ledger, with a citation keep-set) and capacity gates (soft/hard ceilings, `blocked(capacity)`, deferred notes) are available; quarantining/restoring/purging orphan stores (on by default: empty 3h / orphan 12h / trash 7d; set 0 to disable) is available; the visual memory workbench is the next milestone — see [todo.md](todo.md).
 
 ## Why memcurio
 
@@ -18,13 +18,15 @@ English · [简体中文](../README.md)
 |---|---|
 | **DSH-native, zero external services** | Model access goes through the host `ctx.llm` only: no API key, no HTTP provider, no separate CLI/MCP, no resident process. Stores live under the DSH home, one isolated store per absolute workspace by default (`scope: workspace`) |
 | **Codex-style two-phase pipeline** | Phase 1 extraction runs in a durable SQLite queue drained by a detached worker and produces rollout summaries + raw memories; Phase 2 consolidation has the model rewrite `MEMORY.md` directly. The model decides what to remember; the engine only validates, writes atomically, and enforces safety |
-| **Markdown is the source of truth** | `memory/*.md` is human-readable and directly editable; SQLite holds only stage-1 outputs and derived state. A generation manifest + baseline + transaction journal make consolidation all-old-or-all-new and crash-recoverable |
-| **Usage-driven forgetting** | Native read-only tool hits and `memory_cite` calls feed per-rollout usage; memories outside the usage window are pruned, and `MEMORY.md` blocks cited only by them are surgically removed via baseline diffing (mixed blocks survive). No active/stale/archived state machine |
+| **Markdown is the source of truth** | `memory/*.md` is human-readable and directly editable; SQLite holds only stage-1 outputs and derived state. A generation manifest v2 (authenticated by id/seq/owner) + baseline + transaction journal make consolidation all-old-or-all-new and crash-recoverable |
+| **Crash-recoverable, revertible** | A half-applied generation is forwarded or rolled back automatically at the next entry point; a store that cannot be proven safe degrades its read face (no half-applied content reaches the model); hand-edit conflicts are parked under `state/conflicts/` and resolved with `memcurio-restore conflicts resolve`; every overwrite/removal of `MEMORY.md`/`memory_summary.md` first writes a `state/history/` ring entry (5 per document), so an operator can revert a bad consolidation |
+| **Usage-driven forgetting (two-phase, recoverable)** | Native read-only tool hits (including `read`/shell/`grep` on `MEMORY.md`, credited through the Task Group blocks they read) and `memory_cite` calls feed per-rollout usage; memories outside the usage window are pruned unless the handbook cites them (keep-set: cited rows/files always survive). Physical deletion is staged in `prune_outbox`, then after COMMIT the files are archived under `state/pruned/`, unlinked and recorded in `prune_ledger` — a crash or failure resumes on the next run. `MEMORY.md` blocks supported only by pruned evidence are surgically removed via baseline diffing (mixed blocks survive). No active/stale/archived state machine |
 | **Progressive disclosure, not per-turn context stuffing** | `memory_summary.md` is injected at most once per context window (session start, after compaction, or after an empty store's INIT summary lands), budget-capped at 2,500 tokens with middle truncation; an empty store emits nothing at all; the model retrieves on demand through seven native tools |
-| **Safe by default** | Injection scanning on write plus re-filtering on read, secret redaction, `0700` directories / `0600` files, workspace confinement, an audit row on every write; `memory_remember` fires only when the user explicitly asks |
+| **Safe by default** | Injection scanning on write plus re-filtering on read, secret redaction, `0700` directories / `0600` files, workspace confinement, an audit row on every write; `memory_remember` fires only when the user explicitly asks and goes through host approval (`writeApproval`, default once-per-window; destructive forget/update fail closed without an approval channel); hard capacity ceilings (`MEMORY.md` 224KiB and friends) stop runaway growth, with `blocked(capacity)`/deferred notes visible in status |
 | **CJK and i18n as first-class citizens** | CJK bigram query expansion and a CJK-aware token estimator (Chinese prompts retrieve too); Settings panel and UI copy are localized |
 | **Browser half ships in the package** | Settings "Memory" panel, the host-rendered context-injection row and seven tool rows in the transcript, injection/write toasts; served over a same-origin `/memcurio` snapshot + SSE route with automatic polling degradation |
 | **Per-workspace switches** | The Settings panel turns memory on/off for each workspace and for new/unlisted workspaces. Off means no injection, no memory tools, no extraction/consolidation and no new store; existing memories are kept. An explicit off is durable across restarts and needs an explicit on to reopen; `no-cwd` is off by default |
+| **Subagents under control** | Subagent sessions feed extraction like top-level sessions by default; `subagentExtraction: skip` makes them consume memory without turning their turns into new memories (their static injection budget drops to a quarter of the session budget) |
 
 ## Design philosophy
 
@@ -57,9 +59,10 @@ DSH lifecycle events (session / pre-step / tools / compaction / turn)
 - **Injection** happens at pre-step; steady-state turns inject nothing and the model reaches the store through the memory tools.
 - **Extraction** admits only user-authored messages and assistant turns, so injected memory never feeds back into itself.
 - **Consolidation** never lets the model edit memory files directly; inputs are materialized on disk first, so the model and provenance validation share one view.
-- **Forgetting** is window-based (`maxUnusedDays`, default 30 days): stage-1 outputs outside the window are pruned.
+- **Forgetting** is window-based (`maxUnusedDays`, default 30 days): stage-1 outputs outside the window are pruned unless the handbook cites them (keep-set). Deletion is two-phase (staged in the outbox, archived after COMMIT, recorded in the ledger), so a crash resumes it.
+- **Recovery** is a built-in path, not manual surgery: half-applied generations converge at the next entry point, conflict bundles are resolved with `memcurio-restore conflicts resolve`, and documents are reverted with `memcurio-restore list|plan|apply`.
 
-Full detail: [architecture.md](architecture.md); behavior contract: [contract.md](contract.md).
+Full detail: [architecture.md](architecture.md); behavior contract: [contract.md](contract.md); operator surfaces (restore/conflicts/prune archive/backups): [operations.md](operations.md).
 
 ## Quick start
 
@@ -102,8 +105,9 @@ Upgrade, rollback, uninstall and FAQ: [operations.md](operations.md).
 
 ## Data and configuration
 
-- **Memory data**: under `<DSH home>/memcurio/dsh/<workspace-key>/` — `memory/` (Markdown source of truth), `index.sqlite` (stage-1, index, audit, jobs, lease) and `config.json`.
-- **Plugin config**: `scope` / `injectContext` / `registerTools` / `injectBudgetTokens` / `provider` / `model` / `defaultWorkspaceEnabled` / `workspaceOverrides` in the profile entry; prefer the Settings page (including the **Workspaces** block).
+- **Memory data**: under `<DSH home>/memcurio/dsh/<workspace-key>/` — `memory/` (Markdown source of truth), `index.sqlite` (stage-1, audit, jobs, lease, prune outbox/ledger), `config.json`, plus `state/` (history ring, `pruned/` archive, half-applied `consolidation/`, conflict `conflicts/`, the read-face degradation marker `recovery_pending.json`, and other runtime state).
+- **Plugin config**: `scope` / `injectContext` / `registerTools` / `injectBudgetTokens` / `provider` / `model` / `writeApproval` / `subagentExtraction` / `defaultWorkspaceEnabled` / `workspaceOverrides` in the profile entry; prefer the Settings page (including the **Workspaces** block).
+- **Operator surfaces**: `bun scripts/memcurio-restore.ts list|plan|apply` (document restore) and `… conflicts list|resolve` (conflict resolution); see [operations.md](operations.md) for details and backup guidance.
 - **Environment**: `DSH_HOME`, `MEMCURIO_ROOT` (override the data base), `MEMCURIO_LLM_PROVIDER=none` (disable LLM consolidation; falls back to the deterministic rule provider).
 
 ## Related projects and positioning
@@ -127,7 +131,8 @@ The DSH ecosystem already has other memory plugins, and the wider community has 
 | [contract.md](contract.md) | Implementation contract: module responsibilities, exports, schema v11, behavior rules |
 | [settings.md](settings.md) | Settings contract: editable keys, persistence target, apply timing |
 | [ui.md](ui.md) | Memory-UI contract: surfaces and entry, host service layer, write semantics, realtime |
-| [operations.md](operations.md) | Operations: install, configure, DSH integration, release |
+| [operations.md](operations.md) | Operations: install, configure, restore/conflicts/prune archive, DSH integration, release |
+| [../evals/quality/v1/README.md](../evals/quality/v1/README.md) | R1 eval v1: deterministic retrieval/extraction regression harness (metrics, baselines, data policy) |
 | [todo.md](todo.md) | Open work and open decisions |
 | [../CHANGELOG.md](../CHANGELOG.md) | Behavior changes per release |
 
@@ -145,6 +150,8 @@ bun run lint          # biome lint (formatter intentionally disabled; compact st
 bun run build         # tsc → dist/ + esbuild → lib/client.js (committed; CI guards drift)
 bun run pack:check    # build + tarball allowlist gate
 bun run eval:lexical  # deterministic retrieval/safety baseline
+bun run eval:retrieval   # R1 eval harness (retrieval/extraction metrics + baseline regression; see evals/quality/v1/README.md)
+bun run verify:workflows # CI action-pin and release-structure checks
 ```
 
 See [../CONTRIBUTING.md](../CONTRIBUTING.md) for design principles, code style, testing and commit conventions.

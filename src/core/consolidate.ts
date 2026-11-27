@@ -5,6 +5,7 @@ import { Index } from "./db.js";
 import type { AdHocNoteRow } from "./db.js";
 import {
   CapacityError,
+  citationLineFilename,
   measureMemoryCapacity,
   measureWriteCapacity,
   MEMORY_HARD_BYTES,
@@ -2017,6 +2018,103 @@ export function currentMemoryCitations(root: string): string[] {
   return currentMemoryKeepSet(root).filenames;
 }
 
+/** R2-7: a citation the commit is about to break must degrade, not fail the
+ *  whole run. The validator used to reject ANY citation into the final
+ *  deletion set, including a rowless orphan file the model legitimately kept
+ *  citing: the provider could then neither commit nor repair the citation, so
+ *  every later run failed the same deterministic way (R1T-2 residual). */
+interface StaleCitationPrune {
+  content: string;
+  /** Filenames whose citation line was dropped. */
+  droppedCitations: string[];
+  /** Task Groups dropped because no provenance remained. */
+  droppedGroups: number;
+}
+
+/** Remove citation lines for summaries this consolidation deletes while their
+ *  staged row is a tombstone (the evidence was deleted on purpose and must not
+ *  silently come back). A group left without any citation is dropped whole:
+ *  the validator would reject an uncited Task Group. Ad-hoc groups are exempt
+ *  from citation duty and are kept (their stale lines are still removed). */
+function pruneStaleCitations(content: string, stale: ReadonlySet<string>): StaleCitationPrune {
+  const droppedCitations: string[] = [];
+  let droppedGroups = 0;
+  if (stale.size === 0 || !content.trim()) {
+    return { content, droppedCitations, droppedGroups };
+  }
+  const parsed = parseMemoryGroups(content, { adhocHeader: ADHOC_GROUP });
+  if (parsed.citedFilenames.every((name) => !stale.has(name))) {
+    return { content, droppedCitations, droppedGroups };
+  }
+  const lines = content.split("\n");
+  const drop = new Set<number>();
+  for (let index = 0; index < parsed.groups.length; index += 1) {
+    const group = parsed.groups[index];
+    if (!group) {
+      continue;
+    }
+    const staleHere = group.citations.filter((name) => stale.has(name));
+    if (staleHere.length === 0) {
+      continue;
+    }
+    const end = parsed.groups[index + 1]?.lineIndex ?? lines.length;
+    const staleSet = new Set(staleHere);
+    for (let line = group.lineIndex; line < end; line += 1) {
+      const name = citationLineFilename(lines[line] ?? "");
+      if (name !== undefined && staleSet.has(name)) {
+        drop.add(line);
+        droppedCitations.push(name);
+      }
+    }
+    const survivors = group.citations.filter((name) => !staleSet.has(name));
+    if (!group.adhoc && survivors.length === 0) {
+      for (let line = group.lineIndex; line < end; line += 1) {
+        drop.add(line);
+      }
+      droppedGroups += 1;
+    }
+  }
+  if (drop.size === 0) {
+    return { content, droppedCitations, droppedGroups };
+  }
+  return {
+    content: lines.filter((_, index) => !drop.has(index)).join("\n"),
+    droppedCitations,
+    droppedGroups,
+  };
+}
+
+/** R2-7: a citation to a rollout summary that exists on disk but has NO stage
+ *  row is load-bearing evidence (the A3 rowless-citation rule): the file is
+ *  the only copy, so it is rescued from the deletion set instead of dangling
+ *  after COMMIT. Tombstoned rows are NOT rescued — pruneStaleCitations drops
+ *  their citation instead (the database says that evidence was deleted). */
+function rescueRowlessCitations(
+  idx: Index,
+  root: string,
+  citedDeletionRels: readonly string[],
+): string[] {
+  const rescued: string[] = [];
+  for (const rel of citedDeletionRels) {
+    if (!rel.startsWith("rollout_summaries/")) {
+      continue;
+    }
+    const name = rel.slice("rollout_summaries/".length);
+    try {
+      if (idx.stageByArtifactFilename(name) !== undefined) {
+        continue;
+      }
+      if (!existsSync(rolloutSummaryPath(root, name))) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
+    rescued.push(rel);
+  }
+  return rescued;
+}
+
 /** Validate proposed edits before they touch disk: workspace confinement
  *  (enforced by writeWorkspaceText), markdown sanity for memory_summary.md,
  *  and engine-side secret/injection scans on the final bytes. */
@@ -2784,6 +2882,65 @@ async function convergeOwnConflict(root: string, err: unknown): Promise<boolean>
   }
 }
 
+/** Managed documents the history ring (A8) can undo; restore.ts owns the ring
+ *  format and only accepts these two. Kept local because restore.ts imports
+ *  withWorkspaceWriteLease from this module: a module-scope import back would
+ *  create a cycle, so the record call below is a cached dynamic import. */
+const HISTORY_DOCS = ["MEMORY.md", "memory_summary.md"] as const;
+
+/** R2-5: the history ring used to be written by restore alone, so a bad
+ *  consolidation commit or a hard purge had no rollback version at all
+ *  (contract/operations promised "every overwrite leaves a snapshot").
+ *  Record the PRE-write image of every managed document this run overwrites.
+ *  Called BEFORE the generation exists, so a crash can only leave an extra
+ *  harmless snapshot (identical to the on-disk bytes), never a snapshot of an
+ *  uncommitted state. Best effort: an unsafe state/history is audited as
+ *  history.failed and must not wedge the memory pipeline (restore itself
+ *  refuses such a store). Returns the recorded entry names. */
+export async function recordPreWriteHistory(
+  root: string,
+  idx: Index,
+  before: Record<string, GenerationFileSnapshot>,
+  after: Record<string, GenerationFileSnapshot>,
+  origin: "consolidate" | "purge",
+): Promise<string[]> {
+  const changed = HISTORY_DOCS.filter((rel) => {
+    const current = before[rel];
+    if (!current?.present) {
+      return false;
+    }
+    const next = after[rel];
+    return next === undefined || !next.present || next.content !== current.content;
+  });
+  if (changed.length === 0) {
+    return [];
+  }
+  let recordHistoryEntry: (typeof import("./restore.js"))["recordHistoryEntry"];
+  try {
+    ({ recordHistoryEntry } = await import("./restore.js"));
+  } catch (err) {
+    idx.audit("history.failed", origin, `cannot load the history writer: ${String(err)}`.slice(0, 300));
+    return [];
+  }
+  const entries: string[] = [];
+  const failures: string[] = [];
+  for (const rel of changed) {
+    const current = before[rel];
+    if (!current?.present) {
+      continue;
+    }
+    try {
+      entries.push(recordHistoryEntry(root, rel, current.content, { origin }).entry);
+    } catch (err) {
+      failures.push(`${rel}: ${String(err)}`);
+    }
+  }
+  if (failures.length > 0) {
+    idx.audit("history.failed", origin, failures.join("; ").slice(0, 300));
+  }
+  return entries;
+}
+
 /** Phase 2 entry point. When execute is false only the plan + preview are
  *  produced (no disk writes). When true: sync artifacts, run the provider,
  *  validate + apply edits in one transaction, mark notes applied, update
@@ -3067,6 +3224,17 @@ export async function runConsolidation(
         .filter((entry) => keepFilenames.has(entry.artifactFilename))
         .map((entry) => `rollout_summaries/${entry.artifactFilename}`),
     );
+    // R2-7: a citation to an on-disk summary with NO stage row is keep evidence
+    // (the file is the only copy), so rescue it from the deletion set exactly
+    // like the A3 rowless-citation rule. Tombstoned rows are handled below by
+    // dropping the stale citation instead of resurrecting deleted evidence.
+    const citedDeletionRels = (freshPlan.prunedArtifactRels ?? []).filter(
+      (rel) => !keptArtifactRels.has(rel) && keepFilenames.has(rel.replace(/^rollout_summaries\//, "")),
+    );
+    const rescuedRowless = rescueRowlessCitations(idx, root, citedDeletionRels);
+    for (const rel of rescuedRowless) {
+      keptArtifactRels.add(rel);
+    }
     const planDeletionRels = (freshPlan.prunedArtifactRels ?? []).filter((rel) => !keptArtifactRels.has(rel));
     const deletedSummaries = new Set(planDeletionRels.map((rel) => rel.replace(/^rollout_summaries\//, "")));
     const deferredNotes = result.deferredNoteFilenames ?? [];
@@ -3082,6 +3250,27 @@ export async function runConsolidation(
       idx.metaSet("consolidation_deferred_notes", String(deferredNotes.length));
     } else {
       idx.metaDelete("consolidation_deferred_notes");
+    }
+    // R2-7: a citation to a summary whose row is a tombstone (and which THIS
+    // run deletes) cannot be rescued: the database says that evidence was
+    // deleted on purpose. Drop just those citation lines (and any Task Group
+    // left without provenance) instead of throwing the whole run away, then
+    // validate the degraded edit as usual.
+    let citationPrune: StaleCitationPrune | undefined;
+    if (provider.name !== "rule") {
+      const memoryEditIndex = providerEdits.findIndex((edit) => edit.rel === "MEMORY.md");
+      if (memoryEditIndex >= 0) {
+        const prunedEdit = pruneStaleCitations(providerEdits[memoryEditIndex]?.content ?? "", deletedSummaries);
+        if (prunedEdit.droppedCitations.length > 0) {
+          providerEdits[memoryEditIndex] = { rel: "MEMORY.md", content: prunedEdit.content };
+          citationPrune = prunedEdit;
+          idx.audit(
+            "consolidate.citation_dropped",
+            "MEMORY.md",
+            `citations=${String(prunedEdit.droppedCitations.length)}, blocks=${String(prunedEdit.droppedGroups)}, names=${prunedEdit.droppedCitations.slice(0, 5).join(", ")}`.slice(0, 300),
+          );
+        }
+      }
     }
     const edits = validateEdits(providerEdits, {
       requireProvenance: provider.name !== "rule",
@@ -3149,6 +3338,11 @@ export async function runConsolidation(
     if (effectiveViolation && !unresolvedByRule) {
       throw new ConsolidationSummaryError(effectiveViolation.reason);
     }
+    // R2-5: snapshot the PRE-commit handbook/summary into state/history before
+    // the generation protocol writes them. A bad consolidation is then undoable
+    // through the operator restore path (origin=consolidate) instead of only
+    // being repairable by the next provider run.
+    const historyEntries = await recordPreWriteHistory(root, idx, beforeWorkspace, afterWorkspace, "consolidate");
     generation = prepareGeneration(
       root,
       randomUUID().replaceAll("-", ""),
@@ -3243,7 +3437,7 @@ export async function runConsolidation(
         idx.audit(
           "consolidate.done",
           "-",
-          `provider=${provider.name}, edits=${edits.length}, selected=${freshPlan.selected.length}, pruned=${prunablePlan.length}, kept_referenced=${freshPlan.pruned.length - prunablePlan.length}, retention=${retentionPruned}, prune_staged=${stagedPrunes.length}, rejected=${result.rejected.length}, summary_tokens=${String(summaryTokens)}/${String(summaryBodyBudget(injectBudget))}${summaryInitialized ? ", init=memory_summary.md" : ""}${summaryRepaired ? ", summary_repaired" : ""}${unresolvedByRule ? `, summary_unresolved(${effectiveViolation?.code ?? "shape"})` : ""}`,
+          `provider=${provider.name}, edits=${edits.length}, selected=${freshPlan.selected.length}, pruned=${prunablePlan.length}, kept_referenced=${freshPlan.pruned.length - prunablePlan.length}, retention=${retentionPruned}, prune_staged=${stagedPrunes.length}, rejected=${result.rejected.length}, summary_tokens=${String(summaryTokens)}/${String(summaryBodyBudget(injectBudget))}${summaryInitialized ? ", init=memory_summary.md" : ""}${summaryRepaired ? ", summary_repaired" : ""}${unresolvedByRule ? `, summary_unresolved(${effectiveViolation?.code ?? "shape"})` : ""}${rescuedRowless.length > 0 ? `, citation_rescued=${String(rescuedRowless.length)}` : ""}${citationPrune ? `, citation_dropped=${String(citationPrune.droppedCitations.length)}` : ""}${historyEntries.length > 0 ? `, history=${String(historyEntries.length)}` : ""}`,
         );
         if (summaryIndexTrimmed) {
           idx.audit(

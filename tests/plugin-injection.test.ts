@@ -17,6 +17,7 @@ import { SessionId, SessionSeq } from "@deepseek-ai/dsh-session";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
 
 import { Index } from "../src/core/db.js";
+import { clearRecoveryPending, markRecoveryPending } from "../src/core/generation.js";
 import { indexDb, memoryWorkspace } from "../src/core/paths.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
 
@@ -892,5 +893,30 @@ describe("A5 injection window latch", () => {
     } finally {
       engine.MemcurioAdapter.prototype.buildStaticContext = original;
     }
+  });
+
+  test("a degraded (recovery-pending) empty build never latches the negative fingerprint (R2-P1)", async () => {
+    const h = await surfaceSetup("a5-recovery");
+    writeWorkspaceText(h.root, "memory_summary.md", "v1\n\n## Prefs\n\n- recovered fact\n");
+    // The renderer withholds a half-applied summary while recovery is pending.
+    // That empty answer says "degraded", NOT "empty store": latching it used to
+    // strand the recovered summary for the rest of the window (probe: pending
+    // -> cleared stayed at 0 injected until memory_summary.md changed).
+    markRecoveryPending(h.root, {
+      id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      seq: 1,
+      at: new Date().toISOString(),
+      stage: "prepared",
+    });
+    expect(await h.step("pending")).toHaveLength(1);
+    expect(h.surfaceInjections()).toHaveLength(0);
+    clearRecoveryPending(h.root);
+    const injected = await h.step("recovered");
+    expect(injected).toHaveLength(2);
+    expect(injected[1]).toContain("recovered fact");
+    expect(h.surfaceInjections()).toHaveLength(1);
+    // ...and the real injection latches normally after that.
+    expect(await h.step("steady")).toHaveLength(1);
+    await h.dispose();
   });
 });

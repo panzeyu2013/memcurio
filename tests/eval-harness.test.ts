@@ -14,6 +14,18 @@ afterAll(() => {
   temp.cleanup();
 });
 
+describe("package entry points (R2-P7)", () => {
+  test("eval:retrieval is the documented deterministic harness entry", () => {
+    const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as {
+      scripts?: Record<string, string>;
+    };
+    // evals/quality/v1/README.md advertises this entry; before R2-P7 it did not
+    // exist and the nightly had to use the bare script path.
+    expect(pkg.scripts?.["eval:retrieval"]).toBe("bun run scripts/eval-retrieval.ts");
+    expect(existsSync(harnessScript)).toBe(true);
+  });
+});
+
 interface ReportSuite {
   id: string;
   kind: string;

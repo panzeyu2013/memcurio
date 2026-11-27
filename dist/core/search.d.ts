@@ -128,4 +128,5 @@ export declare function searchMemory(root: string, query: string, topK: number, 
     hits: MemoryHit[];
     blocked: number;
     truncated?: boolean;
+    degraded?: boolean;
 }>;

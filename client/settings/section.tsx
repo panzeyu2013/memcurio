@@ -18,7 +18,7 @@ import type { ReactElement } from "react";
 import type { SettingsFormModel } from "./draft.js";
 import type { InjectionSwitchModel } from "./instant.js";
 import { Header, Skeleton, statusOf } from "./chrome.js";
-import { BudgetField, ChangedBadge, RouteField, ScopeField, ToolsField, focusByIdSoon } from "./fields.js";
+import { BudgetField, ChangedBadge, ChoiceField, RouteField, ScopeField, ToolsField, focusByIdSoon } from "./fields.js";
 import type { FaceHook, FormSeatHook, InstantSeatHook, SectionT, WorkspaceSeatHook } from "./ui-types.js";
 import { remarkSettingsNavRow } from "./nav-mark.js";
 import { WorkspaceSection } from "./workspace-section.js";
@@ -141,6 +141,8 @@ export function MemcurioSettingsSection(props: MemcurioSectionProps): ReactEleme
   const scope = formModel.scope();
   const route = formModel.route();
   const tools = formModel.tools();
+  const writeApproval = formModel.writeApproval();
+  const subagentExtraction = formModel.subagentExtraction();
   // One shared write gate: a workspace toggle and a form save must never
   // overlap on the same config form (the second fold is lost and read-back
   // reports a false refusal).
@@ -149,8 +151,16 @@ export function MemcurioSettingsSection(props: MemcurioSectionProps): ReactEleme
   const disabled = !face.writable || shell.saving;
   const switchDisabled = !face.writable || instant.pending || shell.saving || face.busy;
   const invalidKeys = formModel.invalidKeys();
-  const advancedChanged = (route.overridden ? 1 : 0) + (tools.overridden ? 1 : 0);
-  const advancedDirty = (route.dirty ? 1 : 0) + (tools.dirty ? 1 : 0);
+  const advancedChanged =
+    (route.overridden ? 1 : 0) +
+    (tools.overridden ? 1 : 0) +
+    (writeApproval.overridden ? 1 : 0) +
+    (subagentExtraction.overridden ? 1 : 0);
+  const advancedDirty =
+    (route.dirty ? 1 : 0) +
+    (tools.dirty ? 1 : 0) +
+    (writeApproval.dirty ? 1 : 0) +
+    (subagentExtraction.dirty ? 1 : 0);
   const advancedInvalid = route.invalid ? 1 : 0;
   const injectionBaseLabel = face.base.injectContext ? t("injectionOn") : t("injectionOff");
 
@@ -398,6 +408,37 @@ export function MemcurioSettingsSection(props: MemcurioSectionProps): ReactEleme
                 disabled={disabled}
                 onChange={(value) => formModel.editTools(value)}
                 onReset={() => formModel.resetField("registerTools")}
+              />
+              <ChoiceField
+                t={t}
+                label={t("writeApprovalLabel")}
+                hint={t("writeApprovalHint")}
+                name="writeApproval"
+                view={writeApproval}
+                idBase={baseId}
+                disabled={disabled}
+                options={[
+                  { value: "off", label: t("writeApprovalOff") },
+                  { value: "once-per-window", label: t("writeApprovalOnce") },
+                  { value: "always", label: t("writeApprovalAlways") },
+                ]}
+                onChange={(value) => formModel.editWriteApproval(value)}
+                onReset={() => formModel.resetField("writeApproval")}
+              />
+              <ChoiceField
+                t={t}
+                label={t("subagentExtractionLabel")}
+                hint={t("subagentExtractionHint")}
+                name="subagentExtraction"
+                view={subagentExtraction}
+                idBase={baseId}
+                disabled={disabled}
+                options={[
+                  { value: "keep", label: t("subagentKeep") },
+                  { value: "skip", label: t("subagentSkip") },
+                ]}
+                onChange={(value) => formModel.editSubagentExtraction(value)}
+                onReset={() => formModel.resetField("subagentExtraction")}
               />
             </div>
           </div>

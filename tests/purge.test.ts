@@ -10,6 +10,7 @@ import { Index } from "../src/core/db.js";
 import { stageSession } from "../src/core/extract.js";
 import { purgeRollout } from "../src/core/purge.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
+import { executeRestore, listRestoreHistory, planRestore } from "../src/core/restore.js";
 import { readWorkspaceText, rolloutSlugs, writeWorkspaceText } from "../src/core/workspace.js";
 import type { ExtractProvider, RolloutSnapshot, Stage1Output } from "../src/core/extract.js";
 
@@ -199,5 +200,54 @@ describe("hard purge", () => {
     } finally {
       idx.close();
     }
+  });
+});
+
+/** R2-5: a hard purge overwrites the managed documents before deleting the
+ *  evidence they cite; it now records the pre-purge image (origin=purge). */
+describe("history production writers (R2-5)", () => {
+  test("a hard purge snapshots the pre-purge documents; restoring deleted evidence is refused", async () => {
+    root = mkdtempSync(join(tmpdir(), "purge-history-"));
+    ensureLayout(root);
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.stageUpsert({
+        rolloutKey: "codex|purge-history-target",
+        rawMemory: "task_group: target\n\n### Task 1\n\nReusable knowledge:\n- TARGET_FACT",
+        rolloutSummary: "target recap",
+        rolloutSlug: "target",
+        sourceUpdatedAt: daysAgo(5),
+      });
+      idx.stageUpsert({
+        rolloutKey: "codex|purge-history-survivor",
+        rawMemory: "task_group: survivor\n\n### Task 1\n\nReusable knowledge:\n- SURVIVOR_FACT",
+        rolloutSummary: "survivor recap",
+        rolloutSlug: "survivor",
+        sourceUpdatedAt: daysAgo(5),
+      });
+    } finally {
+      idx.close();
+    }
+    await runConsolidation(root, new RuleConsolidateProvider(), { execute: true });
+    const preMemory = readWorkspaceText(root, "MEMORY.md");
+    expect(preMemory).toContain("Task Group: target");
+    await purgeRollout(root, "codex|purge-history-target");
+    expect(readWorkspaceText(root, "MEMORY.md")).not.toContain("Task Group: target");
+
+    const entry = listRestoreHistory(root, "MEMORY.md").find((item) => item.origin === "purge");
+    expect(entry).toBeDefined();
+    const idx2 = await Index.create(indexDb(root));
+    try {
+      const receipt = idx2.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'purge.hard'");
+      expect(receipt[0]?.detail).toContain("history=");
+    } finally {
+      idx2.close();
+    }
+    // The pre-purge handbook cites the purged artifact: the A8 provenance gate
+    // refuses to resurrect a dangling citation instead of silently degrading.
+    const plan = await planRestore(root, "MEMORY.md", entry?.entry as string);
+    await expect(executeRestore(root, plan, { confirm: plan.confirm })).rejects.toMatchObject({
+      code: "provenance-blocked",
+    });
   });
 });

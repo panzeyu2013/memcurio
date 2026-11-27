@@ -1,8 +1,21 @@
 /** Stable host-integration surface. Harness packages should import only here. */
 import { type AdHocNote } from "./core/adhoc.js";
+import type { ConflictResolution, ConflictResolveResult } from "./core/generation.js";
 import type { StoreGcPolicy } from "./core/store-gc.js";
-export { clearRecoveryConflict, GenerationConflictError, hasPendingRecovery, inspectConflictBundles, inspectGenerationManifests, isRecoveryPending, readRecoveryPending, RecoveryPendingError, recoverPendingGenerations, unresolvedConflictBundles, } from "./core/generation.js";
-export type { ConflictBundleInfo, GenerationManifestInfo, GenerationRecoveryFailure, GenerationRecoveryOptions, GenerationRecoveryResult, RecoveryPendingState, } from "./core/generation.js";
+/**
+ * Crash-recovery surface.
+ *
+ * `clearRecoveryConflict` is retained for compatibility but is NOT a supported
+ * operator convergence path: it only deletes the parked bundle and clears the
+ * marker, leaving any half-applied target mixed (review R2-2). Resolve a bundle
+ * through {@link integrationResolveConflict} / {@link resolveConflictBundle},
+ * which rewrite the legal side of every target based on the committed marker.
+ *
+ * @deprecated use `integrationResolveConflict` (or core `resolveConflictBundle`).
+ */
+export { clearRecoveryConflict } from "./core/generation.js";
+export { GenerationConflictError, hasPendingRecovery, inspectConflictBundles, inspectGenerationManifests, isRecoveryPending, readRecoveryPending, RecoveryPendingError, recoverPendingGenerations, resolveConflictBundle, unresolvedConflictBundles, } from "./core/generation.js";
+export type { ConflictBundleInfo, ConflictResolution, ConflictResolveResult, GenerationManifestInfo, GenerationRecoveryFailure, GenerationRecoveryOptions, GenerationRecoveryResult, RecoveryPendingState, } from "./core/generation.js";
 export { recoverWorkspaceState } from "./core/consolidate.js";
 export type { WorkspaceRecoveryOutcome } from "./core/consolidate.js";
 export { executeRestore, HISTORY_RING_LIMIT, listRestoreHistory, planRestore, recordHistoryEntry, RESTORE_RELS, RestoreError, } from "./core/restore.js";
@@ -15,6 +28,7 @@ export declare function integrationSearch(root: string, query: string, topK?: nu
     trackUsage?: boolean;
     isPaused?: () => boolean;
 }): Promise<{
+    degraded?: boolean | undefined;
     truncated?: boolean | undefined;
     hits: {
         content: string;
@@ -48,6 +62,8 @@ export declare function integrationRemember(root: string, content: string, kind?
     isPaused?: () => boolean;
 }): Promise<AdHocNote>;
 export declare function integrationStatus(root: string): Promise<{
+    auditCount: number;
+    capacity?: import("./services/memory.js").CapacityStatus | undefined;
     root: string;
     stage1: {
         pending: number;
@@ -57,6 +73,7 @@ export declare function integrationStatus(root: string): Promise<{
     notes: {
         total: number;
         pending: number;
+        deferred: number;
     };
     extraction: {
         pending: number;
@@ -65,12 +82,15 @@ export declare function integrationStatus(root: string): Promise<{
         dead: number;
     };
     consolidation: {
+        repairHint?: string | undefined;
         last: string | null;
         failed: string | null;
         attempts: number;
         retryAt: string | null;
         lastErrorKind: string | null;
         paused: boolean;
+        blocked: boolean;
+        deferredNotes: number;
     };
     recovery: {
         pending: import("./core/generation.js").RecoveryPendingState | {
@@ -83,8 +103,23 @@ export declare function integrationStatus(root: string): Promise<{
         };
         conflicts: import("./core/generation.js").ConflictBundleInfo[];
     };
-    auditCount: number;
 }>;
+/** Operator convergence of ONE parked conflict bundle (review R1R-2/R2-2).
+ *
+ * Runs under the workspace write lease so a resolution can never interleave
+ * with a live Phase 2 / purge / restore: a bundle is the post-crash state of a
+ * half-applied generation, and the convergence must be the only writer.
+ *
+ * The direction is decided by the committed SQLite marker, never by the
+ * operator: `rollback-to-before` is legal only for a generation the DB did NOT
+ * commit, `accept-current` only for the committed one; the wrong direction is
+ * refused. Hand-edited targets are kept untouched (the operator's bytes win)
+ * and reported in `kept`. Prefer this over the deprecated
+ * {@link clearRecoveryConflict}. */
+export declare function integrationResolveConflict(root: string, id: string, resolution: ConflictResolution, options?: {
+    actor?: string;
+    bundlePath?: string;
+}): Promise<ConflictResolveResult>;
 /** Revive dead-lettered extraction jobs (operator action). The durable queue
  *  has no automatic revival on purpose: a job that exhausted its retry budget
  *  must be an explicit operator decision (codex has no revive surface either;
@@ -107,6 +142,10 @@ export declare function integrationCite(root: string, refs: readonly string[], o
     isPaused?: () => boolean;
 }): Promise<{
     counted: string[];
+    degraded: true;
+} | {
+    counted: string[];
+    degraded?: undefined;
 }>;
 /** Read-only reclamation inventory. The caller supplies the policy because the
  *  base root, DSH home and retention all come from the embedding profile. */

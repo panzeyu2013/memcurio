@@ -16,6 +16,20 @@
  *  outside them (adapter.*, integration.*, warn.*) are lifecycle noise. */
 export const WRITE_PATH_PREFIXES = ["extract.", "adhoc.", "consolidate.", "prune.", "purge."] as const;
 
+/** Exact write-path actions outside the prefix families (review R2-P7). These
+ *  mutate durable memory too, but their families also carry notices, so a
+ *  blanket "restore."/"recovery." prefix would raise a write toast for an
+ *  inspection or a failed recovery:
+ *  - restore.applied / restore.rollback rewrite MEMORY.md|memory_summary.md;
+ *  - recovery.conflict_resolved converges a parked half-applied generation.
+ *  Everything else under restore./recovery. is listed in
+ *  {@link NON_WRITE_OTHER_ACTIONS}. */
+export const WRITE_PATH_ACTIONS: ReadonlySet<string> = new Set([
+  "restore.applied",
+  "restore.rollback",
+  "recovery.conflict_resolved",
+]);
+
 /** extract.* rows that are bookkeeping/notices, never durable writes: an
  *  unread badge and a "memory updated" toast for a queue hop or a policy
  *  repair would be a false write notification. */
@@ -44,13 +58,35 @@ export const NON_WRITE_OTHER_ACTIONS: ReadonlySet<string> = new Set([
   "consolidate.auto_reprobe",
   "consolidate.auto_capacity_blocked",
   "consolidate.capacity_over_hard",
+  // A citation the provider referenced is dropped instead of failing the whole
+  // round (R2-7); the audit row is a repair notice, not the memory write.
+  "consolidate.citation_dropped",
+  // Over-hard handbook repair hint (R2-P2): a notice that the operator must
+  // shrink MEMORY.md, not a memory write (`capacity_repaired` is its success
+  // counterpart, still a notice).
+  "consolidate.capacity_repair",
+  "consolidate.capacity_repaired",
   "consolidate.capacity_soft",
   "consolidate.oversized",
   "prune.failed",
+  // Restore/recovery rows that are inspection, refusal, or bookkeeping (see
+  // WRITE_PATH_ACTIONS for the two restore writes and the convergence row).
+  "restore.dry_run",
+  "restore.refused",
+  "restore.rollback_failed",
+  "recovery.conflict",
+  "recovery.pending",
+  "recovery.degraded",
+  "recovery.generations",
+  "recovery.skipped",
+  "recovery.error",
 ]);
 
 /** True when one audit action label names a durable memory write. */
 export function isWritePathAction(action: string): boolean {
+  if (WRITE_PATH_ACTIONS.has(action)) {
+    return true;
+  }
   if (NON_WRITE_EXTRACT_ACTIONS.has(action) || NON_WRITE_OTHER_ACTIONS.has(action)) {
     return false;
   }

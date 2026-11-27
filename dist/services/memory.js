@@ -91,6 +91,7 @@ export async function status(root) {
         const deferredNotes = Number.parseInt(index.metaGet("consolidation_deferred_notes") ?? "0", 10);
         const kind = index.metaGet("consolidation_auto_kind");
         const retryAt = index.metaGet("consolidation_auto_retry_at");
+        const repairHint = index.metaGet("consolidation_capacity_repair_hint");
         return {
             root,
             stage1: {
@@ -115,6 +116,7 @@ export async function status(root) {
                 ...(kind !== undefined ? { kind } : {}),
                 blocked: kind === "capacity" || kind === "recovery",
                 ...(retryAt !== undefined ? { retryAt } : {}),
+                ...(kind === "capacity" && repairHint !== undefined ? { repairHint } : {}),
                 deferredNotes: Number.isFinite(deferredNotes) && deferredNotes > 0 ? deferredNotes : 0,
             },
         };

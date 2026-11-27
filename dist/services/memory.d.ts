@@ -45,6 +45,10 @@ export interface ConsolidationStatus {
     kind?: string;
     blocked: boolean;
     retryAt?: string;
+    /** R2-P2: actionable repair hint while the trigger is blocked on a
+     *  PRE-EXISTING over-hard document (shrink it, or run a model-enabled
+     *  consolidation). Absent for every other blocked/failed kind. */
+    repairHint?: string;
     /** Remember notes the rule provider deferred at the ad hoc ceiling. */
     deferredNotes: number;
 }

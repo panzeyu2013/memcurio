@@ -24,6 +24,7 @@ import {
   integrationRemember,
   integrationSearch,
   integrationStatus,
+  isRecoveryPending,
 } from "../api.js";
 import type { AgentFinish, AgentTurnMessage, LlmChannel } from "../api.js";
 import { bootGcEnabled, dirtyStoreRoots, dshHome, liveSessions, memcurioBaseRoot, sweepBatch, storeRootsUnder, workspaceStoreRoot } from "./scope.js";
@@ -1466,17 +1467,23 @@ function registerMemoryTools(
         const plan = resolveCitationUsage(runtime.root, [...entries, ...rolloutIds]);
         const refs = collectUsageRefs(runtime, plan);
         if (refs.length === 0) {
-          return JSON.stringify({ counted: 0 });
+          // R2-P3: a citation dropped by the recovery gate must not look like a
+          // normal "nothing to count" answer — the caller reports the degraded
+          // read face instead of a silent zero.
+          return JSON.stringify(isRecoveryPending(runtime.root) ? { counted: 0, degraded: true } : { counted: 0 });
         }
-        const { counted } = await integrationCite(runtime.root, refs, {
+        const cite = await integrationCite(runtime.root, refs, {
           isPaused: () => !gateOpen(),
         });
+        const counted = cite.counted;
         if (counted.length && gateOpen()) {
           // Only the refs the engine actually counted reach the UI timeline:
           // unknown keys are dropped by registerMemoryUsage.
           bridge.tagCitations(runtime.session.id, counted);
         }
-        return JSON.stringify({ counted: counted.length });
+        return JSON.stringify(
+          "degraded" in cite && cite.degraded ? { counted: counted.length, degraded: true } : { counted: counted.length },
+        );
       });
     },
   }));
@@ -3019,7 +3026,14 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
         // A5: remember the empty fingerprint ONLY after a successful empty
         // read; a failed build (the catch above) leaves it undefined so the
         // next step retries.
-        if (runtime.enabled) runtime.emptySummaryFingerprint = fingerprint;
+        //
+        // R2-P1: an empty build caused by a PENDING RECOVERY is not evidence of
+        // an empty store — the renderer deliberately withholds the half-applied
+        // summary. Latching that negative fingerprint stranded the recovered
+        // store for the rest of the window (probe: pending→cleared stayed at 0
+        // injected until memory_summary.md changed). Leave the latch undefined
+        // so the step after recovery injects.
+        if (runtime.enabled && !isRecoveryPending(runtime.root)) runtime.emptySummaryFingerprint = fingerprint;
         return decision;
       }
       runtime.emptySummaryFingerprint = undefined;

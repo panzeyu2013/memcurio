@@ -29,6 +29,10 @@ export interface MemoryListResult {
   entries: MemoryListEntry[];
   nextCursor?: string;
   truncated: boolean;
+  /** Crash recovery is pending: the listing is still served (names are not
+   *  memory content), but the caller must not treat it as a healthy store
+   *  (review R2-P3). */
+  degraded?: boolean;
 }
 
 export interface MemoryReadResult {
@@ -100,6 +104,11 @@ export async function listMemory(
 ): Promise<MemoryListResult> {
   const maxResults = Math.min(opts.maxResults ?? MAX_LIST_RESULTS, MAX_LIST_RESULTS);
   const rel = opts.path ?? "";
+  // R2-P3: the read face degrades on a pending recovery, list did not even look
+  // at the marker. Keep serving names (no half-applied CONTENT leaks through a
+  // directory listing) but flag it and audit the degradation once per face.
+  const degraded = isRecoveryPending(root);
+  if (degraded) auditRecoveryDegrade(root, "list");
   const resolved = resolveStrictPath(root, rel);
   const meta = lstatSync(resolved);
 
@@ -143,6 +152,7 @@ export async function listMemory(
     entries: page,
     nextCursor: truncated ? String(endIndex) : undefined,
     truncated,
+    ...(degraded ? { degraded: true } : {}),
   };
 }
 

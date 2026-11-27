@@ -189,6 +189,15 @@ export declare class MemcurioAdapter {
     /** Workspace listing with a short TTL so a burst of tool events reuses one
      *  walk; the listing only feeds usage counts and refreshes within 5s. */
     private workspaceFiles;
+    /** A4/R1P2: ONE usage registration per interaction for a set of memory
+     *  workspace rels. MEMORY.md is NOT a stage-1 key: a native read/grep of the
+     *  handbook reuses the Task Group blocks it contains, so it goes through the
+     *  same block→citation resolver core/read.ts uses (per-call block cap) and the
+     *  result is merged into a SINGLE registerMemoryUsage call — the same rollout
+     *  named both directly (a rollout_summaries/ read) and by a block citation
+     *  then counts once per interaction. memory_summary.md stays derived routing
+     *  data and never counts. */
+    private registerReadUsage;
     /** Map a read-path file (or citation-bearing text) to stage-1 usage. Paths
      *  must be absolute workspace paths; text is scanned for rollout_summaries/
      *  citations. A directory read (grep/list on a memory folder) counts every
@@ -282,6 +291,26 @@ export declare class MemcurioAdapter {
      *  test distinguish "merged into the in-flight run" from "lost the workspace
      *  lease downstream". */
     maybeConsolidate(): Promise<void>;
+    /** A1-extra: entry-side retention cleanup. Pruned-but-never-selected
+     *  stage-1 rows are dead weight; without this, a consolidation that never
+     *  succeeds (or never runs) grows stage1_outputs unbounded. Idempotent with
+     *  the same call inside the consolidation commit transaction. Deleted rows
+     *  are returned so their summary artifacts go through the A2 prune outbox
+     *  (archive + ledger) instead of being unlinked directly.
+     *  R2-1: callers MUST gate this behind entryRetentionSafety(); it must never
+     *  run over a store whose crash recovery has not converged. */
+    private pruneEntryRetention;
+    /** R2-1: the entry-side retention prune may only run on a recovered store.
+     *  A pending generation's ROLLBACK side may still cite evidence the prune
+     *  would delete; the recovery then restores the citation to a file that is
+     *  already gone and every later model-backed consolidation fails
+     *  deterministically on provenance validation (round-2 review P1-1).
+     *  Recovery runs first (under its own workspace lease); only a store that is
+     *  clean afterwards may be pruned. pending/skipped/error means "unknown",
+     *  never "safe": the destructive step is skipped this pass and the rest of
+     *  the pipeline still runs — runConsolidation's own recovery then parks the
+     *  store as blocked(recovery) exactly as before. */
+    private entryRetentionSafety;
     private runMaybeConsolidate;
     buildStaticContext(workdir: string, budgetTokens?: number): Promise<string>;
     /** Reserved engine API (v2.1): the plugin no longer injects per-turn hits;

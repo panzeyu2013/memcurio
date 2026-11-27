@@ -31,7 +31,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { addAdHocNote } from "../src/core/adhoc.js";
+import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
 import { generationRecoveryOptions, RuleConsolidateProvider, recoverWorkspaceState, runConsolidation, syncArtifacts } from "../src/core/consolidate.js";
+import { MemcurioAdapter } from "../src/engine.js";
 import type { ConsolidatePlan } from "../src/core/consolidate.js";
 import { Index } from "../src/core/db.js";
 import {
@@ -528,5 +530,140 @@ describe("T13: recovery failure aborts the consolidation run", () => {
     } finally {
       idx.close();
     }
+  });
+});
+
+/** R2-1 regression: the engine's entry-side retention prune used to run BEFORE
+ *  crash recovery. A generation crashed between apply(after) and COMMIT leaves
+ *  the after-side handbook on disk; the prune read its citations, deleted the
+ *  evidence only the ROLLBACK (before) side cited, and recovery then restored a
+ *  dangling citation that no model-backed consolidation could ever commit. */
+describe("entry retention prune vs crash recovery (R2-1)", () => {
+  const SUMMARY = ["v1", "", "## User Profile", "", "- profile line", "", "## User preferences", "", "## General Tips", "", "## What's in Memory", "", "- (no memory yet)", ""].join("\n");
+
+  async function seedRetentionRow(rolloutKey: string, sourceUpdatedAt: string): Promise<string> {
+    const idx = await Index.create(indexDb(dir));
+    try {
+      idx.stageRestore({
+        rolloutKey,
+        rawMemory: `raw for ${rolloutKey}`,
+        rolloutSummary: `summary for ${rolloutKey}`,
+        rolloutSlug: rolloutKey.replaceAll("|", "-"),
+        sourceUpdatedAt,
+        checkpointRank: 2,
+        checkpointSourceEvent: "session_end",
+        generatedAt: new Date().toISOString(),
+        lastUsage: null,
+        usageCount: 0,
+        status: "pending",
+      });
+    } finally {
+      idx.close();
+    }
+    const filename = artifactFilenameForId(artifactIdForRolloutKey(rolloutKey));
+    writeWorkspaceText(dir, `rollout_summaries/${filename}`, `evidence for ${rolloutKey}`);
+    return filename;
+  }
+
+  function handbook(entries: Array<{ group: string; file: string }>): string {
+    return entries
+      .map((entry) => [
+        `# Task Group: ${entry.group}`,
+        "scope: test",
+        "applies_to: cwd=all",
+        "",
+        "## Task 1: work",
+        "",
+        "- durable fact",
+        "",
+        "### rollout_summary_files",
+        "",
+        `- rollout_summaries/${entry.file}`,
+        "",
+      ].join("\n"))
+      .join("\n");
+  }
+
+  /** Simulate the T2/T3 window: after-side applied to disk, DB marker never
+   *  committed, only the before/after MEMORY.md sides staged. */
+  function crashAfterApply(id: string, beforeMemory: string, afterMemory: string): void {
+    writeWorkspaceText(dir, "MEMORY.md", afterMemory);
+    writeWorkspaceText(dir, "memory_summary.md", SUMMARY);
+    const generation = prepareGeneration(
+      dir,
+      id,
+      { "MEMORY.md": snapshot(true, beforeMemory), "memory_summary.md": snapshot(true, SUMMARY) },
+      { "MEMORY.md": snapshot(true, afterMemory), "memory_summary.md": snapshot(true, SUMMARY) },
+      {},
+      {},
+      { owner: "dead-writer", seq: 1 },
+    );
+    applyGeneration(dir, generation, "after");
+  }
+
+  test("the engine recovers the pending generation before pruning its rollback evidence", async () => {
+    const keepFile = await seedRetentionRow("test|r2one-keep", new Date().toISOString());
+    const rollbackFile = await seedRetentionRow("test|r2one-rollback", "2020-01-01T00:00:00.000Z");
+    const before = handbook([
+      { group: "keep", file: keepFile },
+      { group: "rollback-only", file: rollbackFile },
+    ]);
+    const after = handbook([{ group: "keep", file: keepFile }]);
+    crashAfterApply("r2one00000000000000000000000000", before, after);
+    expect(isRecoveryPending(dir)).toBe(true);
+
+    const adapter = new MemcurioAdapter({ root: dir });
+    await adapter.maybeConsolidate();
+    adapter.dispose();
+
+    // Recovery ran first (its own audit namespace proves the entry gate), the
+    // rollback restored the rolling-back handbook, and the retention prune no
+    // longer deleted the evidence that side cites.
+    expect(isRecoveryPending(dir)).toBe(false);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const recovered = idx.rawAll<{ ns: string }>(
+        "SELECT ns FROM audit WHERE action = 'recovery.generations'",
+      );
+      expect(recovered.some((row) => row.ns === "pre-prune")).toBe(true);
+      expect(idx.stageGet("test|r2one-rollback")).toBeDefined();
+      expect(idx.stageGet("test|r2one-keep")).toBeDefined();
+    } finally {
+      idx.close();
+    }
+    const memory = readWorkspaceText(dir, "MEMORY.md");
+    expect(memory).toContain(`rollout_summaries/${rollbackFile}`);
+    expect(existsSync(join(dir, "memory", "rollout_summaries", rollbackFile))).toBe(true);
+  });
+
+  test("a store that cannot be recovered skips the destructive prune and parks blocked(recovery)", async () => {
+    const keepFile = await seedRetentionRow("test|r2one-keep2", new Date().toISOString());
+    const rollbackFile = await seedRetentionRow("test|r2one-rollback2", "2020-01-01T00:00:00.000Z");
+    const before = handbook([
+      { group: "keep", file: keepFile },
+      { group: "rollback-only", file: rollbackFile },
+    ]);
+    crashAfterApply("r2one00000000000000000000000001", before, handbook([{ group: "keep", file: keepFile }]));
+    // A hand edit lands between the crash and the next run: the rollback target
+    // is neither side, so recovery parks a blocking conflict and stays pending.
+    writeWorkspaceText(dir, "MEMORY.md", handbook([{ group: "hand", file: keepFile }]));
+    const adapter = new MemcurioAdapter({ root: dir });
+    await adapter.maybeConsolidate();
+    adapter.dispose();
+
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.metaGet("consolidation_auto_kind")).toBe("recovery");
+      const skipped = idx.rawAll<{ detail: string }>(
+        "SELECT detail FROM audit WHERE action = 'prune.failed' AND detail LIKE '%crash recovery is pending%'",
+      );
+      expect(skipped.length).toBeGreaterThan(0);
+      // Nothing destructive ran: the rollback-only evidence is still on disk.
+      expect(idx.stageGet("test|r2one-rollback2")).toBeDefined();
+    } finally {
+      idx.close();
+    }
+    expect(existsSync(join(dir, "memory", "rollout_summaries", rollbackFile))).toBe(true);
+    expect(unresolvedConflictBundles(dir).length).toBeGreaterThan(0);
   });
 });

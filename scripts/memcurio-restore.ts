@@ -1,18 +1,23 @@
 #!/usr/bin/env bun
 /**
- * Operator CLI for the A8 restore surface (MEMORY.md / memory_summary.md).
+ * Operator CLI for the A8 restore surface (MEMORY.md / memory_summary.md) and
+ * the R1R-2 conflict convergence surface.
  *
- * This is deliberately NOT a package bin: restore is an operator action on a
- * live store, not a model tool. Run it from the repository (or from an
- * installed package's source checkout) with bun:
+ * This is deliberately NOT a package bin: both are operator actions on a live
+ * store, not model tools. Run it from the repository (or from an installed
+ * package's source checkout) with bun:
  *
  *   bun scripts/memcurio-restore.ts list  --root <store> [--rel MEMORY.md]
  *   bun scripts/memcurio-restore.ts plan  --root <store> --rel MEMORY.md [--source latest|<entry>]
  *   bun scripts/memcurio-restore.ts apply --root <store> --rel memory_summary.md \
  *       --source <entry> --confirm <sha12> [--dry-run] [--allow-degraded] [--actor ops]
+ *   bun scripts/memcurio-restore.ts conflicts list --root <store> [--json]
+ *   bun scripts/memcurio-restore.ts conflicts resolve --root <store> --id <bundle-id> \
+ *       --resolution rollback-to-before|accept-current [--actor ops] [--json]
  *
- * Exit codes: 0 success, 1 refused/failed (RestoreError), 2 usage error.
+ * Exit codes: 0 success, 1 refused/failed, 2 usage error.
  */
+import { integrationResolveConflict, inspectConflictBundles } from "../src/api.js";
 import { rootDir } from "../src/core/paths.js";
 import {
   RESTORE_RELS,
@@ -22,6 +27,7 @@ import {
   planRestore,
 } from "../src/core/restore.js";
 import type { RestoreHistoryEntry, RestorePlan, RestoreRel, RestoreResult } from "../src/core/restore.js";
+import type { ConflictBundleInfo, ConflictResolution, ConflictResolveResult } from "../src/api.js";
 
 const USAGE = [
   "usage: bun scripts/memcurio-restore.ts <command> [options]",
@@ -30,12 +36,17 @@ const USAGE = [
   "  list    list the state/history ring entries available for restore",
   "  plan    resolve a source + current file into a CAS-bound restore plan",
   "  apply   run the plan under the workspace write lease (requires --confirm)",
+  "  conflicts list     list parked generation-conflict bundles",
+  "  conflicts resolve  converge one bundle to its legal side (--id + --resolution)",
   "",
   "options:",
   "  --root <dir>        store root (default: $MEMCURIO_ROOT or ~/.memcurio)",
   "  --rel <file>        MEMORY.md | memory_summary.md (required for plan/apply)",
   "  --source <name>     \"latest\" or a state/history entry name (default: latest)",
   "  --confirm <sha12>   current file sha256 prefix printed by plan (required for apply)",
+  "  --id <bundle>       conflict bundle id (required for conflicts resolve)",
+  "  --resolution <dir>  rollback-to-before | accept-current (required; the",
+  "                      committed SQLite marker decides which one is legal)",
   "  --actor <name>      operator identity recorded in the audit row (default: operator)",
   "  --dry-run           validate everything inside the lease, write nothing",
   "  --allow-degraded    accept history whose citations exist only as files",
@@ -45,12 +56,16 @@ const USAGE = [
 
 class UsageError extends Error {}
 
+type CliCommand = "list" | "plan" | "apply" | "conflicts.list" | "conflicts.resolve";
+
 interface CliArgs {
-  command: "list" | "plan" | "apply";
+  command: CliCommand;
   root: string;
   rel?: RestoreRel;
   source: string;
   confirm?: string;
+  id?: string;
+  resolution?: ConflictResolution;
   actor?: string;
   dryRun: boolean;
   allowDegraded: boolean;
@@ -75,12 +90,53 @@ function assertRel(value: string | undefined): RestoreRel {
   return value as RestoreRel;
 }
 
+/** One positional command word pair: `conflicts list|resolve` is the only
+ *  two-word command; a stray extra word is a usage error instead of being
+ *  silently ignored. */
+function parseCommand(positionals: readonly string[]): CliCommand {
+  const first = positionals[0];
+  if (first === undefined) {
+    throw new UsageError("missing command");
+  }
+  if (first === "conflicts") {
+    const second = positionals[1];
+    if (second === "list" || second === "resolve") {
+      if (positionals.length > 2) {
+        throw new UsageError(`unexpected argument: ${positionals[2] ?? ""}`);
+      }
+      return second === "list" ? "conflicts.list" : "conflicts.resolve";
+    }
+    throw new UsageError(second === undefined
+      ? "conflicts requires a subcommand (list or resolve)"
+      : `unknown conflicts subcommand: ${second}`);
+  }
+  if (first === "list" || first === "plan" || first === "apply") {
+    if (positionals.length > 1) {
+      throw new UsageError(`unexpected argument: ${positionals[1] ?? ""}`);
+    }
+    return first;
+  }
+  throw new UsageError(`unknown command: ${first}`);
+}
+
+function assertResolution(value: string | undefined): ConflictResolution {
+  if (value === undefined) {
+    throw new UsageError("--resolution is required for conflicts resolve (rollback-to-before or accept-current)");
+  }
+  if (value !== "rollback-to-before" && value !== "accept-current") {
+    throw new UsageError("--resolution must be rollback-to-before or accept-current");
+  }
+  return value;
+}
+
 function parseArgs(argv: string[]): CliArgs {
-  let command: CliArgs["command"] | undefined;
+  const positionals: string[] = [];
   let root: string | undefined;
   let rel: string | undefined;
   let source = "latest";
   let confirm: string | undefined;
+  let id: string | undefined;
+  let resolution: string | undefined;
   let actor: string | undefined;
   let dryRun = false;
   let allowDegraded = false;
@@ -106,6 +162,14 @@ function parseArgs(argv: string[]): CliArgs {
       confirm = takeValue(argv, ++index, "--confirm");
       continue;
     }
+    if (arg === "--id") {
+      id = takeValue(argv, ++index, "--id");
+      continue;
+    }
+    if (arg === "--resolution") {
+      resolution = takeValue(argv, ++index, "--resolution");
+      continue;
+    }
     if (arg === "--actor") {
       actor = takeValue(argv, ++index, "--actor");
       continue;
@@ -125,17 +189,9 @@ function parseArgs(argv: string[]): CliArgs {
     if (arg.startsWith("-")) {
       throw new UsageError(`unknown option: ${arg}`);
     }
-    if (command !== undefined) {
-      throw new UsageError(`unexpected argument: ${arg}`);
-    }
-    if (arg !== "list" && arg !== "plan" && arg !== "apply") {
-      throw new UsageError(`unknown command: ${arg}`);
-    }
-    command = arg;
+    positionals.push(arg);
   }
-  if (command === undefined) {
-    throw new UsageError("missing command");
-  }
+  const command = parseCommand(positionals);
   const args: CliArgs = {
     command,
     root: root?.trim() || rootDir(),
@@ -158,6 +214,15 @@ function parseArgs(argv: string[]): CliArgs {
   }
   if (command === "apply" && !dryRun && args.confirm === undefined) {
     throw new UsageError("--confirm is required for apply (copy it from the plan output)");
+  }
+  if (command === "conflicts.resolve") {
+    if (id === undefined) {
+      throw new UsageError("--id is required for conflicts resolve");
+    }
+    args.id = id;
+    args.resolution = assertResolution(resolution);
+  } else if (id !== undefined || resolution !== undefined) {
+    throw new UsageError("--id/--resolution are only valid for conflicts resolve");
   }
   return args;
 }
@@ -256,6 +321,31 @@ function printResult(result: RestoreResult): void {
   }
 }
 
+function printConflictList(bundles: readonly ConflictBundleInfo[]): void {
+  if (!bundles.length) {
+    console.log("no parked conflict bundles");
+    return;
+  }
+  console.log(`parked conflict bundles (${String(bundles.length)}):`);
+  for (const bundle of bundles) {
+    const state = bundle.blocking ? "blocking" : "non-blocking";
+    const reason = bundle.reason === undefined ? "" : ` reason=${bundle.reason}`;
+    const at = bundle.at === undefined ? "" : ` at=${bundle.at}`;
+    console.log(`  ${bundle.id}  ${state}${reason}${at}`);
+    console.log(`    path ${bundle.path}`);
+  }
+  console.log("  next   conflicts resolve --root <store> --id <id> --resolution rollback-to-before|accept-current");
+}
+
+function printConflictResolve(result: ConflictResolveResult): void {
+  console.log(`conflict resolved (${result.resolution})`);
+  console.log(`  bundle      ${result.id}`);
+  console.log(`  path        ${result.bundlePath}`);
+  console.log(`  written     ${result.written.length ? result.written.join(", ") : "none"}`);
+  console.log(`  kept        ${result.kept.length ? result.kept.join(", ") : "none"}`);
+  console.log(`  unchanged   ${result.unchanged.length ? result.unchanged.join(", ") : "none"}`);
+}
+
 function printError(error: RestoreError, json: boolean): void {
   if (json) {
     console.log(JSON.stringify({ ok: false, code: error.code, message: error.message, details: error.details }, null, 2));
@@ -286,6 +376,41 @@ async function main(argv: string[]): Promise<number> {
     throw err;
   }
   try {
+    if (args.command === "conflicts.list") {
+      const bundles = inspectConflictBundles(args.root);
+      if (args.json) {
+        console.log(JSON.stringify(bundles, null, 2));
+      } else {
+        printConflictList(bundles);
+      }
+      return 0;
+    }
+    if (args.command === "conflicts.resolve") {
+      // parseArgs guarantees both; the guard keeps the script honest if the
+      // parser ever changes without this branch.
+      if (args.id === undefined || args.resolution === undefined) {
+        throw new UsageError("--id and --resolution are required for conflicts resolve");
+      }
+      try {
+        const result = await integrationResolveConflict(
+          args.root,
+          args.id,
+          args.resolution,
+          args.actor === undefined ? {} : { actor: args.actor },
+        );
+        if (args.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          printConflictResolve(result);
+        }
+        return 0;
+      } catch (err) {
+        // The core refuses a direction that contradicts the committed marker;
+        // that is an operator error, not a crash.
+        console.error(`conflict resolution failed: ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+    }
     if (args.command === "list") {
       const entries = listRestoreHistory(args.root, args.rel);
       if (args.json) {

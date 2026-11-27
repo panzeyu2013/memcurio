@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { artifactFilenameForId } from "./artifacts.js";
 import { DEFAULT_MAX_INJECT_TOKENS, evaluateSummary, preferNonGrowingSummary } from "./budget.js";
 import { applyGeneration, discardGeneration, GenerationConflictError, markGenerationCommitted, prepareGeneration, RecoveryPendingError, recoverPendingGenerations, resolveConflictBundle, } from "./generation.js";
-import { ConsolidationContentionError, generationApplyFence, generationRecoveryOptions, generationScope, renderRawMemories, removeBlocksCitingOnly, RuleConsolidateProvider, withWorkspaceWriteLease, } from "./consolidate.js";
+import { ConsolidationContentionError, generationApplyFence, generationRecoveryOptions, generationScope, recordPreWriteHistory, renderRawMemories, removeBlocksCitingOnly, RuleConsolidateProvider, withWorkspaceWriteLease, } from "./consolidate.js";
 import { atomicWrite } from "./transaction.js";
 import { diffWorkspace, listWorkspaceFiles, loadBaseline, readWorkspaceText } from "./workspace.js";
 function snapshotWorkspace(root) {
@@ -194,6 +194,11 @@ injectBudgetTokens) {
                     }
                 }
             }
+            // R2-5: a hard purge overwrites MEMORY.md / memory_summary.md. The
+            // evidence it removes is archived by the prune machinery, but the two
+            // managed documents had no rollback version at all; snapshot them before
+            // the generation writes (origin=purge). Best effort, audited on failure.
+            const historyEntries = await recordPreWriteHistory(root, idx, beforeWorkspace, afterWorkspace, "purge");
             const generation = prepareGeneration(root, randomUUID().replaceAll("-", ""), beforeWorkspace, afterWorkspace, beforeBaseline, baselineAfterWorkspace(afterWorkspace), generationScope(idx, owner));
             generationId = generation.id;
             try {
@@ -220,7 +225,7 @@ injectBudgetTokens) {
                     idx.metaSet("consolidation_generation", generation.id);
                     idx.metaSet("consolidation_generation_seq", String(generation.seq));
                     // Record the operation without re-introducing any purged identifier.
-                    idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}`);
+                    idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}; history=${String(historyEntries.length)}`);
                 });
                 const committed = markGenerationCommitted(root, generation);
                 discardGeneration(root, committed.id);

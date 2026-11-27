@@ -13,6 +13,7 @@ import {
   searchMemory,
 } from "../src/core/search.js";
 import { integrationCite } from "../src/api.js";
+import { markRecoveryPending } from "../src/core/generation.js";
 import { ensureLayout } from "../src/core/paths.js";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
 import { Index } from "../src/core/db.js";
@@ -441,5 +442,32 @@ describe("A4 MEMORY.md block usage resolution", () => {
     }
     // The derived summary still never counts as reuse.
     expect((await integrationCite(dir, ["memory_summary.md:1"])).counted).toEqual([]);
+  });
+});
+
+describe("degraded read face (R2-P3)", () => {
+  test("search surfaces degraded:true instead of a silent empty answer", async () => {
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: x\n\n- cited fact\n");
+    markRecoveryPending(dir, { id: "test-generation", seq: 1, at: new Date().toISOString(), stage: "prepared" });
+    const result = await searchMemory(dir, "cited", 10);
+    expect(result.hits).toEqual([]);
+    expect(result.blocked).toBe(0);
+    expect(result.degraded).toBe(true);
+  });
+
+  test("citation resolution refuses to read provenance from a half-applied handbook", async () => {
+    writeWorkspaceText(
+      dir,
+      "MEMORY.md",
+      ["# Task Group: cited", "", "- cited fact", "", "### rollout_summary_files", "", "- rollout_summaries/x.md", ""].join("\n"),
+    );
+    markRecoveryPending(dir, { id: "test-generation", seq: 1, at: new Date().toISOString(), stage: "prepared" });
+    expect(resolveCitationUsage(dir, ["MEMORY.md:3-3"])).toEqual({ blocks: [], refs: [], droppedBlocks: 0 });
+    // The block→provenance resolver is the other entry point (native tool
+    // reads in engine.ts): it must close the same gate.
+    expect(resolveMemoryUsage(dir, [{ rel: "MEMORY.md" }])).toEqual({ blocks: [], refs: [], droppedBlocks: 0 });
+    // The API gate agrees and reports the degradation.
+    const cited = await integrationCite(dir, ["MEMORY.md:3-3"]);
+    expect(cited).toEqual({ counted: [], degraded: true });
   });
 });

@@ -13,12 +13,14 @@ import { fileURLToPath } from "node:url";
 import {
   NON_WRITE_EXTRACT_ACTIONS as CLIENT_NON_WRITE,
   NON_WRITE_OTHER_ACTIONS as CLIENT_NON_WRITE_OTHER,
-  WRITE_PATH_ACTIONS as CLIENT_PREFIXES,
+  WRITE_PATH_ACTIONS as CLIENT_WRITE_ACTIONS,
+  WRITE_PATH_PREFIXES as CLIENT_PREFIXES,
   isWritePathAction as clientIsWritePathAction,
 } from "../client/ui/model.js";
 import {
   NON_WRITE_EXTRACT_ACTIONS as HOST_NON_WRITE,
   NON_WRITE_OTHER_ACTIONS as HOST_NON_WRITE_OTHER,
+  WRITE_PATH_ACTIONS as HOST_WRITE_ACTIONS,
   WRITE_PATH_PREFIXES as HOST_PREFIXES,
   isWritePathAction as hostIsWritePathAction,
 } from "../src/services/write-path.js";
@@ -26,6 +28,7 @@ import {
 /** Behavior sample: every prefix, every non-write extract action, noise. */
 const SAMPLES = [
   ...HOST_PREFIXES.map((prefix) => `${prefix}staged`),
+  ...HOST_WRITE_ACTIONS,
   ...HOST_NON_WRITE,
   ...HOST_NON_WRITE_OTHER,
   "extract",
@@ -53,6 +56,23 @@ const KNOWN_NO_WRITE_ACTIONS = [
   "consolidate.auto_reprobe",
 ] as const;
 
+/** Every restore./recovery. action the sources emit (review R2-P7): a new one
+ *  must be classified here (write set or non-write set) on purpose. */
+const PINNED_RECOVERY_ACTIONS = [
+  "recovery.conflict",
+  "recovery.conflict_resolved",
+  "recovery.degraded",
+  "recovery.error",
+  "recovery.generations",
+  "recovery.pending",
+  "recovery.skipped",
+  "restore.applied",
+  "restore.dry_run",
+  "restore.refused",
+  "restore.rollback",
+  "restore.rollback_failed",
+] as const;
+
 /** Every write-path-prefixed action the sources emit, extracted below. A new
  *  action under these prefixes fails the extraction test until it is added
  *  here, which forces a conscious classification decision. */
@@ -72,6 +92,9 @@ const PINNED_PREFIX_ACTIONS = [
   "consolidate.auto_unavailable",
   "consolidate.capacity_over_hard",
   "consolidate.capacity_soft",
+  "consolidate.citation_dropped",
+  "consolidate.capacity_repair",
+  "consolidate.capacity_repaired",
   "consolidate.done",
   "consolidate.oversized",
   "consolidate.fallback",
@@ -100,10 +123,24 @@ describe("write-path filter parity (host vs client copy)", () => {
     }
   });
 
-  test("prefix lists and non-write sets are identical", () => {
+  test("prefix lists, exact write actions and non-write sets are identical", () => {
     expect([...CLIENT_PREFIXES]).toEqual([...HOST_PREFIXES]);
+    expect([...CLIENT_WRITE_ACTIONS].sort()).toEqual([...HOST_WRITE_ACTIONS].sort());
     expect([...CLIENT_NON_WRITE].sort()).toEqual([...HOST_NON_WRITE].sort());
     expect([...CLIENT_NON_WRITE_OTHER].sort()).toEqual([...HOST_NON_WRITE_OTHER].sort());
+  });
+
+  test("restore writes and the conflict convergence row are receipts on both copies", () => {
+    // R2-P7: these mutate durable memory but sit outside the prefix families.
+    for (const action of ["restore.applied", "restore.rollback", "recovery.conflict_resolved"]) {
+      expect(hostIsWritePathAction(action)).toBe(true);
+      expect(clientIsWritePathAction(action)).toBe(true);
+    }
+    // Inspection/refusal/bookkeeping rows in the same families stay noise.
+    for (const action of ["restore.dry_run", "restore.refused", "recovery.generations", "recovery.pending"]) {
+      expect(hostIsWritePathAction(action)).toBe(false);
+      expect(clientIsWritePathAction(action)).toBe(false);
+    }
   });
 
   test("both copies classify the same samples the same way", () => {
@@ -131,6 +168,25 @@ describe("write-path filter parity (host vs client copy)", () => {
     for (const action of HOST_NON_WRITE) {
       expect(hostIsWritePathAction(action)).toBe(false);
       expect(clientIsWritePathAction(action)).toBe(false);
+    }
+  });
+
+  test("every restore./recovery. audit action in the sources is deliberately classified", () => {
+    const srcDir = fileURLToPath(new URL("../src/", import.meta.url));
+    const found = new Set<string>();
+    for (const rel of readdirSync(srcDir, { recursive: true }) as string[]) {
+      if (!rel.endsWith(".ts")) {
+        continue;
+      }
+      const text = readFileSync(join(srcDir, rel), "utf8");
+      for (const match of text.matchAll(/"(restore\.[A-Za-z0-9_.]+|recovery\.[A-Za-z0-9_.]+)"/g)) {
+        found.add(match[1] ?? "");
+      }
+    }
+    expect([...found].sort()).toEqual([...PINNED_RECOVERY_ACTIONS].sort());
+    for (const action of found) {
+      const classified = HOST_WRITE_ACTIONS.has(action) || HOST_NON_WRITE_OTHER.has(action);
+      expect({ action, classified }).toEqual({ action, classified: true });
     }
   });
 });

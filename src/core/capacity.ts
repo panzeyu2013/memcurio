@@ -84,6 +84,15 @@ const TASK_GROUP_LINE_RE = /^# Task Group: /;
  *  `- rollout_summaries/<safe-name>.md`, the name bounded to 128 chars. */
 const CITATION_LINE_RE = /^\s*-\s+rollout_summaries\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md)(?:\s|$)/gm;
 
+/** Filename cited by ONE MEMORY.md citation line, or undefined for any other
+ *  line. The single-line twin of the block parser below (same shape): the
+ *  R2-7 stale-citation degrader removes citation LINES, so it must classify
+ *  them with the same regex the keep-set/validator use. */
+export function citationLineFilename(line: string): string | undefined {
+  const match = /^\s*-\s+rollout_summaries\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md)(?:\s|$)/.exec(line);
+  return match?.[1];
+}
+
 /** ONE structural parse of a MEMORY.md handbook. Provenance validation and the
  *  retention keep-set both consume this: a block is cited iff a line inside it
  *  carries a rollout_summaries/<file>.md reference. */
@@ -261,9 +270,25 @@ export function measureWriteCapacity(
   return measureMemoryCapacity(next, previous, opts);
 }
 
+/** Operator-facing repair hint for a rejection caused by a PRE-EXISTING
+ *  over-hard object: the write is refused because the candidate would grow an
+ *  object that is ALREADY above its hard ceiling. That is a store repair
+ *  condition (shrink the object), not a provider bug, and no retry can change
+ *  it. R2-P2: a rule-only store used to park blocked(capacity) forever with a
+ *  bare byte message, so neither the model nor the user learned what to do. */
+export function overHardRepairHint(violation: CapacityViolation): string | undefined {
+  if (violation.currentBytes <= violation.limitBytes) {
+    return undefined;
+  }
+  const object = violation.header ?? violation.rel;
+  return `${object} is already ${String(violation.currentBytes)}B, above its ${String(violation.limitBytes)}B hard ceiling; repair: shrink it below the ceiling (remove stale or duplicate content) or run a model-enabled consolidation that rewrites it`;
+}
+
 /** A hard capacity rejection. Distinct from every provider/transport error so
  *  the engine can park it as blocked(capacity) without consuming the retry
- *  budget (a retry cannot change the input size). */
+ *  budget (a retry cannot change the input size). A rejection on an object that
+ *  was ALREADY over hard additionally carries a repairHint: the operator (or
+ *  the model) must shrink the store, retrying cannot help. */
 export class CapacityError extends Error {
   readonly rel: string;
   readonly code: CapacityCode;
@@ -271,6 +296,9 @@ export class CapacityError extends Error {
   readonly targetBytes: number;
   readonly limitBytes: number;
   readonly header?: string;
+  /** Present when the rejection is a pre-existing over-hard repair condition
+   *  (current object already above its ceiling before this write). */
+  readonly repairHint?: string;
   constructor(violation: CapacityViolation) {
     super(`capacity: ${violation.message}`);
     this.name = "CapacityError";
@@ -281,6 +309,10 @@ export class CapacityError extends Error {
     this.limitBytes = violation.limitBytes;
     if (violation.header !== undefined) {
       this.header = violation.header;
+    }
+    const repairHint = overHardRepairHint(violation);
+    if (repairHint !== undefined) {
+      this.repairHint = repairHint;
     }
   }
 }

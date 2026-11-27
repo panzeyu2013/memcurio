@@ -43,6 +43,10 @@ export interface MemcurioSettings {
     storeRetentionDays: number;
     /** How long a quarantined store stays restorable before it is purged. */
     storeTrashDays: number;
+    /** A10 write-approval cadence (rendered by the settings panel, review R2-6). */
+    writeApproval: WriteApprovalMode;
+    /** A11 subagent extraction policy (rendered by the settings panel). */
+    subagentExtraction: SubagentExtractionMode;
 }
 /** A10 write-approval cadence for memory notes. */
 export type WriteApprovalMode = "off" | "once-per-window" | "always";

@@ -1860,3 +1860,97 @@ describe("A3 keep-set", () => {
     expect(readWorkspaceText(dir, "MEMORY.md")).toContain(`- rollout_summaries/${name}`);
   });
 });
+
+/** R2-7: R1T-2's post-provider keep-set rescued plan-pruned ROWS, but a model
+ *  citation into the final deletion set that is not a plan-pruned row (an
+ *  on-disk orphan, or a tombstoned row) still threw the whole run away — a
+ *  deterministic failure no provider could repair. Citations now degrade. */
+describe("R2-7 stale citation degradation", () => {
+  test("a model citation to an on-disk orphan summary rescues the file instead of failing the run", async () => {
+    const keepFile = await seedRestoredRow("test|r2seven-keep", { sourceUpdatedAt: daysAgo(1) });
+    writeRolloutSummary(dir, keepFile, "kept recap");
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("keep", keepFile));
+    // Orphan: on disk, no stage row, not cited yet -> the plan sweeps it.
+    const orphan = "rollout-orphan-r2seven.md";
+    writeRolloutSummary(dir, orphan, "orphan recap");
+    await addAdHocNote(dir, "trigger work", "remember");
+    const plan = await planConsolidation(dir);
+    expect(plan.prunedArtifactRels).toContain(`rollout_summaries/${orphan}`);
+
+    const keeping: ConsolidateProvider = {
+      name: "echo",
+      async consolidate(): Promise<ConsolidateResult> {
+        return {
+          edits: [{
+            rel: "MEMORY.md",
+            content: `${handbookCiting("keep", keepFile)}\n${handbookCiting("orphan", orphan)}`,
+          }],
+          report: "kept an orphan citation",
+          rejected: [],
+          completed: true,
+        };
+      },
+    };
+    const run = await runConsolidation(dir, keeping, { execute: true });
+    expect(run.applied).toBe(true);
+    expect(readWorkspaceText(dir, "MEMORY.md")).toContain(`rollout_summaries/${orphan}`);
+    expect(existsSync(join(dir, "memory", "rollout_summaries", orphan))).toBe(true);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.pruneLedgerRecent(20).some((row) => row.rel === `rollout_summaries/${orphan}`)).toBe(false);
+      const done = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'consolidate.done'");
+      expect(done[0]?.detail).toContain("citation_rescued=1");
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("a model citation to a tombstoned summary drops the stale citation instead of failing the run", async () => {
+    const keepFile = await seedRestoredRow("test|r2seven-keep2", { sourceUpdatedAt: daysAgo(1) });
+    writeRolloutSummary(dir, keepFile, "kept recap");
+    const tombFile = await seedRestoredRow("test|r2seven-tomb", {
+      sourceUpdatedAt: daysAgo(400),
+      status: "deleted",
+    });
+    writeRolloutSummary(dir, tombFile, "tombstoned recap");
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("keep", keepFile));
+    await addAdHocNote(dir, "trigger work", "remember");
+    const plan = await planConsolidation(dir);
+    expect(plan.prunedArtifactRels).toContain(`rollout_summaries/${tombFile}`);
+
+    const citing: ConsolidateProvider = {
+      name: "echo",
+      async consolidate(): Promise<ConsolidateResult> {
+        return {
+          edits: [{
+            rel: "MEMORY.md",
+            content: `${handbookCiting("keep", keepFile)}\n${handbookCiting("stale", tombFile)}`,
+          }],
+          report: "cited a tombstone",
+          rejected: [],
+          completed: true,
+        };
+      },
+    };
+    const run = await runConsolidation(dir, citing, { execute: true });
+    expect(run.applied).toBe(true);
+    const memory = readWorkspaceText(dir, "MEMORY.md");
+    expect(memory).toContain(`rollout_summaries/${keepFile}`);
+    expect(memory).not.toContain(tombFile);
+    expect(memory).not.toContain("# Task Group: stale");
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const dropped = idx.rawAll<{ detail: string }>(
+        "SELECT detail FROM audit WHERE action = 'consolidate.citation_dropped'",
+      );
+      expect(dropped.length).toBe(1);
+      expect(dropped[0]?.detail).toContain("citations=1");
+      expect(dropped[0]?.detail).toContain("blocks=1");
+      // The DB tombstone wins over the model's citation: the evidence file is
+      // still deleted by the commit's prune outbox.
+      expect(existsSync(join(dir, "memory", "rollout_summaries", tombFile))).toBe(false);
+    } finally {
+      idx.close();
+    }
+  });
+});

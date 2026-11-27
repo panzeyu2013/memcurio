@@ -14,6 +14,15 @@
 /** Write-path action prefixes: only these mutate durable memory. Actions
  *  outside them (adapter.*, integration.*, warn.*) are lifecycle noise. */
 export declare const WRITE_PATH_PREFIXES: readonly ["extract.", "adhoc.", "consolidate.", "prune.", "purge."];
+/** Exact write-path actions outside the prefix families (review R2-P7). These
+ *  mutate durable memory too, but their families also carry notices, so a
+ *  blanket "restore."/"recovery." prefix would raise a write toast for an
+ *  inspection or a failed recovery:
+ *  - restore.applied / restore.rollback rewrite MEMORY.md|memory_summary.md;
+ *  - recovery.conflict_resolved converges a parked half-applied generation.
+ *  Everything else under restore./recovery. is listed in
+ *  {@link NON_WRITE_OTHER_ACTIONS}. */
+export declare const WRITE_PATH_ACTIONS: ReadonlySet<string>;
 /** extract.* rows that are bookkeeping/notices, never durable writes: an
  *  unread badge and a "memory updated" toast for a queue hop or a policy
  *  repair would be a false write notification. */

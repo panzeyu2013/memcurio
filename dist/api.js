@@ -1,7 +1,8 @@
 /** Stable host-integration surface. Harness packages should import only here. */
 import { addAdHocNote } from "./core/adhoc.js";
+import { withWorkspaceWriteLease } from "./core/consolidate.js";
 import { Index } from "./core/db.js";
-import { hasPendingRecovery, inspectConflictBundles, isRecoveryPending, readRecoveryPending } from "./core/generation.js";
+import { hasPendingRecovery, inspectConflictBundles, isRecoveryPending, readRecoveryPending, resolveConflictBundle, } from "./core/generation.js";
 import { publishActivitySafely } from "./core/store-meta.js";
 import { appendLifecycleAudit, planStoreGc, readLifecycleAudit, restoreStore } from "./core/store-gc.js";
 import { renderMemoryContext, renderReadPathInstructions } from "./core/inject.js";
@@ -9,7 +10,22 @@ import { ensureLayout, indexDb } from "./core/paths.js";
 import { listMemory, readMemory } from "./core/read.js";
 import { redactSecrets } from "./core/sanitize.js";
 import { registerMemoryUsage, resolveCitationUsage, searchMemory, usageRefsOfPlan } from "./core/search.js";
-export { clearRecoveryConflict, GenerationConflictError, hasPendingRecovery, inspectConflictBundles, inspectGenerationManifests, isRecoveryPending, readRecoveryPending, RecoveryPendingError, recoverPendingGenerations, unresolvedConflictBundles, } from "./core/generation.js";
+import { status as memoryServiceStatus } from "./services/memory.js";
+/**
+ * Crash-recovery surface.
+ *
+ * `clearRecoveryConflict` is retained for compatibility but is NOT a supported
+ * operator convergence path: it only deletes the parked bundle and clears the
+ * marker, leaving any half-applied target mixed (review R2-2). Resolve a bundle
+ * through {@link integrationResolveConflict} / {@link resolveConflictBundle},
+ * which rewrite the legal side of every target based on the committed marker.
+ *
+ * @deprecated use `integrationResolveConflict` (or core `resolveConflictBundle`).
+ */
+export { clearRecoveryConflict } from "./core/generation.js";
+export { GenerationConflictError, hasPendingRecovery, inspectConflictBundles, inspectGenerationManifests, isRecoveryPending, readRecoveryPending, RecoveryPendingError, recoverPendingGenerations, 
+// R1R-2/R2-2: the convergence primitive an operator (or the CLI) runs.
+resolveConflictBundle, unresolvedConflictBundles, } from "./core/generation.js";
 export { recoverWorkspaceState } from "./core/consolidate.js";
 // A8 restore surface. Restore reuses the generation-recovery helpers above
 // (pending-generation refusal) and withWorkspaceWriteLease; keep those
@@ -44,6 +60,9 @@ export async function integrationSearch(root, query, topK = 10, options = {}) {
             // A per-call scan-budget cutoff is surfaced, not swallowed: the model can
             // narrow the query instead of trusting a silently partial answer.
             ...(result.truncated === undefined ? {} : { truncated: result.truncated }),
+            // R2-P3: an empty answer from a store that is still recovering must be
+            // distinguishable from "no memory matches".
+            ...(result.degraded === undefined ? {} : { degraded: result.degraded }),
         };
     });
 }
@@ -75,10 +94,22 @@ export async function integrationRemember(root, content, kind = "remember", opti
     return withIndex(root, async () => addAdHocNote(root, content, kind, options));
 }
 export async function integrationStatus(root) {
+    // A12/A13 + R2-3: capacity and the deferred note count must be visible on
+    // the model-facing status tool, not only inside the workbench service the
+    // API never called. Read them from the SAME service the workbench uses so
+    // the two hosts cannot disagree; a store whose handbook cannot be measured
+    // (no workspace yet) degrades to the counts-only shape instead of failing
+    // the tool.
+    const serviceFace = await memoryServiceStatus(root).catch(() => undefined);
+    const deferredNotes = serviceFace?.notes.deferred ?? 0;
     return withIndex(root, (index) => {
         const stage1 = index.stageList();
         const notes = index.noteList();
         const jobs = index.extractionList();
+        const lastErrorKind = index.metaGet("consolidation_auto_kind") ?? null;
+        // A parked capacity/recovery attempt means automatic consolidation cannot
+        // converge; surface it next to the deferred counter (R1T-4/R2-3).
+        const blocked = serviceFace?.consolidation.blocked ?? (lastErrorKind === "capacity" || lastErrorKind === "recovery");
         return {
             root,
             stage1: {
@@ -86,7 +117,7 @@ export async function integrationStatus(root) {
                 selected: stage1.filter((row) => row.status === "selected").length,
                 deleted: stage1.filter((row) => row.status === "deleted").length,
             },
-            notes: { total: notes.length, pending: notes.filter((note) => !note.applied).length },
+            notes: { total: notes.length, pending: notes.filter((note) => !note.applied).length, deferred: deferredNotes },
             extraction: {
                 pending: jobs.filter((job) => job.status === "pending").length,
                 processing: jobs.filter((job) => job.status === "processing").length,
@@ -101,8 +132,16 @@ export async function integrationStatus(root) {
                     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
                 })(),
                 retryAt: index.metaGet("consolidation_auto_retry_at") ?? null,
-                lastErrorKind: index.metaGet("consolidation_auto_kind") ?? null,
+                lastErrorKind,
                 paused: index.metaGet("consolidation_auto_exhausted") === "1",
+                blocked,
+                deferredNotes,
+                // R2-P2: when the automatic trigger is parked on an over-hard handbook
+                // the service exposes the one-line repair hint the operator (or model)
+                // needs; forward it without inventing a second source of truth.
+                ...(serviceFace?.consolidation.repairHint === undefined
+                    ? {}
+                    : { repairHint: serviceFace.consolidation.repairHint }),
             },
             // Crash-recovery surface: while recovery is pending every read path is
             // degraded, and each parked conflict bundle blocks further generation
@@ -113,9 +152,31 @@ export async function integrationStatus(root) {
                 generation: index.consolidationGeneration(),
                 conflicts: inspectConflictBundles(root),
             },
+            // MB numbers, not just a boolean: "over the soft cap" is a warning, "over
+            // the hard cap" is why a remember was deferred. Present only when the
+            // handbook could be measured.
+            ...(serviceFace === undefined ? {} : { capacity: serviceFace.capacity }),
             auditCount: index.auditCount(),
         };
     });
+}
+/** Operator convergence of ONE parked conflict bundle (review R1R-2/R2-2).
+ *
+ * Runs under the workspace write lease so a resolution can never interleave
+ * with a live Phase 2 / purge / restore: a bundle is the post-crash state of a
+ * half-applied generation, and the convergence must be the only writer.
+ *
+ * The direction is decided by the committed SQLite marker, never by the
+ * operator: `rollback-to-before` is legal only for a generation the DB did NOT
+ * commit, `accept-current` only for the committed one; the wrong direction is
+ * refused. Hand-edited targets are kept untouched (the operator's bytes win)
+ * and reported in `kept`. Prefer this over the deprecated
+ * {@link clearRecoveryConflict}. */
+export async function integrationResolveConflict(root, id, resolution, options = {}) {
+    if (resolution !== "rollback-to-before" && resolution !== "accept-current") {
+        throw new Error(`invalid conflict resolution: ${JSON.stringify(resolution)} (expected rollback-to-before or accept-current)`);
+    }
+    return withWorkspaceWriteLease(root, () => resolveConflictBundle(root, id, resolution, options));
 }
 /** Revive dead-lettered extraction jobs (operator action). The durable queue
  *  has no automatic revival on purpose: a job that exhausted its retry budget
@@ -156,6 +217,13 @@ export async function integrationCite(root, refs, options = {}) {
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
     return withIndex(root, async (index) => {
+        // R2-P3: a citation resolved against a half-applied handbook would count
+        // provenance that the recovery is about to roll back. Refuse to count and
+        // report the degradation instead of silently inflating usage.
+        if (isRecoveryPending(root)) {
+            index.audit("integration.cite", "-", `${refs.length} ref(s) skipped (recovery pending)`);
+            return { counted: [], degraded: true };
+        }
         const plan = resolveCitationUsage(root, refs);
         const counted = await registerMemoryUsage(root, usageRefsOfPlan(plan), { isPaused: options.isPaused });
         if (options.isPaused?.())

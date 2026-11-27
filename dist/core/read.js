@@ -62,6 +62,12 @@ function displayRel(root, path) {
 export async function listMemory(root, opts = {}) {
     const maxResults = Math.min(opts.maxResults ?? MAX_LIST_RESULTS, MAX_LIST_RESULTS);
     const rel = opts.path ?? "";
+    // R2-P3: the read face degrades on a pending recovery, list did not even look
+    // at the marker. Keep serving names (no half-applied CONTENT leaks through a
+    // directory listing) but flag it and audit the degradation once per face.
+    const degraded = isRecoveryPending(root);
+    if (degraded)
+        auditRecoveryDegrade(root, "list");
     const resolved = resolveStrictPath(root, rel);
     const meta = lstatSync(resolved);
     let entries;
@@ -106,6 +112,7 @@ export async function listMemory(root, opts = {}) {
         entries: page,
         nextCursor: truncated ? String(endIndex) : undefined,
         truncated,
+        ...(degraded ? { degraded: true } : {}),
     };
 }
 /** Read a memory file from a 1-based line offset with optional line and token

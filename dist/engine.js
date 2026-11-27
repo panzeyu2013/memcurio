@@ -4,16 +4,17 @@ import { ConsolidationSummaryError } from "./core/consolidate.js";
 import { resolve } from "node:path";
 import { loadConfig } from "./core/config.js";
 import { pipelineConfig } from "./core/config.js";
-import { ConsolidationContentionError, currentMemoryKeepSet, drainPruneOutbox, LlmLoopConsolidateProvider, RuleConsolidateProvider, runConsolidation, WorkspaceOversizedError } from "./core/consolidate.js";
-import { CAPACITY_BACKOFF_MS, CapacityError } from "./core/capacity.js";
+import { ConsolidationContentionError, currentMemoryKeepSet, drainPruneOutbox, LlmLoopConsolidateProvider, recoverWorkspaceState, RuleConsolidateProvider, runConsolidation, WorkspaceOversizedError } from "./core/consolidate.js";
+import { CAPACITY_BACKOFF_MS, CapacityError, MEMORY_HARD_BYTES } from "./core/capacity.js";
 import { Index } from "./core/db.js";
 import { createEvidenceSnapshot, enqueueExtractionJob, LlmExtractProvider, policyRepairAuditor, processExtractionQueue, ProviderNotConfiguredError, stageSession } from "./core/extract.js";
 import { renderHitBlock, renderStaticContext } from "./core/inject.js";
+import { readLenientText } from "./core/lenient.js";
 import { memoryWorkspace, rootDir as coreRoot, ensureLayout, indexDb } from "./core/paths.js";
-import { searchMemory, registerMemoryUsage } from "./core/search.js";
+import { resolveMemoryUsage, searchMemory, registerMemoryUsage, usageRefsOfPlan } from "./core/search.js";
 import { clearSessionLease, markActivityFailure, publishActivitySafely, readActivityState, readStoreOrigin, recordStoreOrigin, touchSessionLease, touchStoreOriginActivity, writeActivityToken } from "./core/store-meta.js";
 import { hasWorkspaceChanges, listWorkspaceFiles, readWorkspaceText } from "./core/workspace.js";
-import { RecoveryPendingError } from "./core/generation.js";
+import { hasPendingRecovery, isRecoveryPending, RecoveryPendingError } from "./core/generation.js";
 import { WorkerAbortedError, WorkerProviderError, WorkerTimeoutError } from "./core/channel.js";
 /** The codex-style superset of read-only file tools (used as the engine
  * default when the host does not declare a toolPreset). */
@@ -80,6 +81,10 @@ const AUTO_CONSOLIDATE_PAUSE_REPROBE_MS = 6 * 60 * 60 * 1000;
 const AUTO_CONSOLIDATE_RETRY_AT_KEY = "consolidation_auto_retry_at";
 const AUTO_CONSOLIDATE_KIND_KEY = "consolidation_auto_kind";
 const AUTO_CONSOLIDATE_NOTE_RETRY_AT_KEY = "consolidation_note_retry_at";
+/** R2-P2: one actionable operator repair hint persisted while the trigger is
+ *  blocked on a PRE-EXISTING over-hard document (the write only grew it). The
+ *  status/API face reads it; it is cleared when the store is repaired. */
+const CAPACITY_REPAIR_HINT_KEY = "consolidation_capacity_repair_hint";
 /** After a note-urgent run leaves actionable notes unconsumed, the next note
  *  bypass is gated for one hour: a bounded retry instead of re-running on
  *  every turn (the old behaviour) or waiting out the full 6h success cooldown. */
@@ -576,6 +581,35 @@ export class MemcurioAdapter {
         this.workspaceListCache = { at: now, files };
         return files;
     }
+    /** A4/R1P2: ONE usage registration per interaction for a set of memory
+     *  workspace rels. MEMORY.md is NOT a stage-1 key: a native read/grep of the
+     *  handbook reuses the Task Group blocks it contains, so it goes through the
+     *  same block→citation resolver core/read.ts uses (per-call block cap) and the
+     *  result is merged into a SINGLE registerMemoryUsage call — the same rollout
+     *  named both directly (a rollout_summaries/ read) and by a block citation
+     *  then counts once per interaction. memory_summary.md stays derived routing
+     *  data and never counts. */
+    async registerReadUsage(rels) {
+        if (rels.length === 0) {
+            return;
+        }
+        const refs = new Set();
+        for (const rel of rels) {
+            if (rel !== "MEMORY.md") {
+                refs.add(rel);
+            }
+        }
+        if (rels.includes("MEMORY.md")) {
+            const plan = resolveMemoryUsage(this.root, [{ rel: "MEMORY.md" }]);
+            for (const ref of usageRefsOfPlan(plan)) {
+                refs.add(ref);
+            }
+        }
+        if (refs.size === 0) {
+            return;
+        }
+        await registerMemoryUsage(this.root, [...refs]);
+    }
     /** Map a read-path file (or citation-bearing text) to stage-1 usage. Paths
      *  must be absolute workspace paths; text is scanned for rollout_summaries/
      *  citations. A directory read (grep/list on a memory folder) counts every
@@ -588,10 +622,10 @@ export class MemcurioAdapter {
         }
         const children = this.workspaceFiles().filter((r) => r === rel || r.startsWith(`${rel}/`));
         if (children.length > 0) {
-            await registerMemoryUsage(this.root, children);
+            await this.registerReadUsage(children);
             return;
         }
-        await registerMemoryUsage(this.root, [rel]);
+        await this.registerReadUsage([rel]);
     }
     /** Batched single-walk usage registration: resolve every candidate against
      *  one workspace listing and ONE Index open/close (one registerMemoryUsage
@@ -626,7 +660,7 @@ export class MemcurioAdapter {
         if (rels.length === 0) {
             return;
         }
-        await registerMemoryUsage(this.root, rels);
+        await this.registerReadUsage(rels);
     }
     /** Entry-side retention recycle: stagePruneRetention (db.ts) atomically
      *  recycles deleted rows and never-selected pending rows older than
@@ -1158,6 +1192,105 @@ export class MemcurioAdapter {
         CONSOLIDATION_IN_FLIGHT.set(this.root, run);
         return run;
     }
+    /** A1-extra: entry-side retention cleanup. Pruned-but-never-selected
+     *  stage-1 rows are dead weight; without this, a consolidation that never
+     *  succeeds (or never runs) grows stage1_outputs unbounded. Idempotent with
+     *  the same call inside the consolidation commit transaction. Deleted rows
+     *  are returned so their summary artifacts go through the A2 prune outbox
+     *  (archive + ledger) instead of being unlinked directly.
+     *  R2-1: callers MUST gate this behind entryRetentionSafety(); it must never
+     *  run over a store whose crash recovery has not converged. */
+    pruneEntryRetention(idx, cfg) {
+        idx.metaDelete("retention_skipped_recovery");
+        // A3/R1T-3: the citation keep-set is read LENIENTLY. A handbook that
+        // exists but cannot be read in full (oversized hand edit) means the
+        // citations are UNKNOWN, not empty: every destructive retention step
+        // is skipped for this round and the skip is audited, instead of
+        // deleting the very rows/files the strict reader failed to see.
+        const keepSet = currentMemoryKeepSet(this.root);
+        if (keepSet.degraded) {
+            if (idx.metaGet("retention_skipped_degraded") !== "1") {
+                idx.audit("prune.failed", "MEMORY.md", `retention skipped: handbook exists but is not fully readable${keepSet.oversized ? " (oversized)" : ""}; keep-set unknown, nothing deleted`);
+                idx.metaSet("retention_skipped_degraded", "1");
+            }
+        }
+        else {
+            idx.metaDelete("retention_skipped_degraded");
+            // A3 keep-set: rollout summaries cited by the current handbook are
+            // load-bearing evidence and survive the age window even when their
+            // selected_for_phase2 flag was reset by re-extraction.
+            const citedFilenames = keepSet.filenames;
+            const keepKeys = citedFilenames.length > 0 ? idx.stageKeysForArtifactFilenames(citedFilenames) : [];
+            const pruned = this.stagePruneRetentionWithRows(idx, cfg.maxUnusedDays, keepKeys);
+            // Codex storage.rs:80 prune_rollout_summaries keep-set discipline:
+            // the DB's artifact-filename set IS the keep-set, and every
+            // rollout_summaries file outside it (row age-pruned, explicitly
+            // deleted, or lost in a crash between the row DELETE and the
+            // unlink) is an orphan that would keep stale MEMORY.md citations
+            // alive forever. A file cited by MEMORY.md is never an orphan (A3).
+            const keepFilenames = new Set([...idx.stageArtifactFilenames(), ...citedFilenames]);
+            const deletionRels = new Set();
+            for (const row of pruned) {
+                if (row.artifact_filename) {
+                    deletionRels.add(`rollout_summaries/${row.artifact_filename}`);
+                }
+            }
+            for (const rel of listWorkspaceFiles(this.root, "rollout_summaries")) {
+                if (!keepFilenames.has(rel.slice("rollout_summaries/".length))) {
+                    deletionRels.add(rel);
+                }
+            }
+            if (pruned.length > 0 || deletionRels.size > 0) {
+                // A2: the entry-side prune used to unlink directly, bypassing the
+                // outbox/archive/ledger (review R1T-1). Route it through the same
+                // two-phase path as the commit: stage durably, then drain (archive
+                // copy + ledger row + real audit numbers).
+                const batchId = randomUUID().replaceAll("-", "");
+                idx.withTransaction(() => {
+                    idx.pruneOutboxStage(batchId, [...deletionRels]);
+                });
+                const drained = drainPruneOutbox(this.root, idx, { retentionDays: cfg.resourceRetentionDays });
+                idx.audit("prune.retention", "-", `rows=${String(pruned.length)}, staged=${String(deletionRels.size)}, deleted=${String(drained.deleted.length)}, archived=${String(drained.archived.length)}, failed=${String(drained.failed.length)}, pending=${String(drained.pending)}`);
+                for (const failure of drained.failed) {
+                    idx.audit("prune.failed", failure.rel, failure.error.slice(0, 300));
+                }
+            }
+        }
+    }
+    /** R2-1: the entry-side retention prune may only run on a recovered store.
+     *  A pending generation's ROLLBACK side may still cite evidence the prune
+     *  would delete; the recovery then restores the citation to a file that is
+     *  already gone and every later model-backed consolidation fails
+     *  deterministically on provenance validation (round-2 review P1-1).
+     *  Recovery runs first (under its own workspace lease); only a store that is
+     *  clean afterwards may be pruned. pending/skipped/error means "unknown",
+     *  never "safe": the destructive step is skipped this pass and the rest of
+     *  the pipeline still runs — runConsolidation's own recovery then parks the
+     *  store as blocked(recovery) exactly as before. */
+    async entryRetentionSafety() {
+        const root = this.root;
+        let pending;
+        try {
+            pending = isRecoveryPending(root) || hasPendingRecovery(root);
+        }
+        catch {
+            // An unreadable recovery state is "unknown", never "safe".
+            return false;
+        }
+        if (!pending) {
+            return true;
+        }
+        const outcome = await recoverWorkspaceState(root, { reason: "pre-prune" });
+        if (outcome.status !== "clean" && outcome.status !== "recovered") {
+            return false;
+        }
+        try {
+            return !isRecoveryPending(root) && !hasPendingRecovery(root);
+        }
+        catch {
+            return false;
+        }
+    }
     async runMaybeConsolidate() {
         const root = this.root;
         if (this.isPaused()) {
@@ -1171,6 +1304,12 @@ export class MemcurioAdapter {
         const modelChannel = this.modelChannel();
         const usableChannel = modelChannel && typeof modelChannel.agent === "function" ? modelChannel : undefined;
         const actionableNote = (note) => !note.applied && (usableChannel !== undefined || note.kind === "remember");
+        // R2-1: crash recovery must run BEFORE the destructive entry-side retention
+        // prune. A pending generation's rollback side can still cite evidence this
+        // prune would delete; the rollback then restores a dangling citation and
+        // every later model-backed consolidation fails deterministically on
+        // provenance validation (round-2 review P1-1).
+        const entryPruneSafe = await this.entryRetentionSafety();
         try {
             // The pipeline config is loaded before the entry prune: the retention
             // recycle needs maxUnusedDays to also drop never-selected rows whose
@@ -1192,64 +1331,42 @@ export class MemcurioAdapter {
                 // workspace diff then surfaces the deletion and removes dependent
                 // MEMORY.md blocks (codex-style).
                 try {
-                    // A3/R1T-3: the citation keep-set is read LENIENTLY. A handbook that
-                    // exists but cannot be read in full (oversized hand edit) means the
-                    // citations are UNKNOWN, not empty: every destructive retention step
-                    // is skipped for this round and the skip is audited, instead of
-                    // deleting the very rows/files the strict reader failed to see.
-                    const keepSet = currentMemoryKeepSet(root);
-                    if (keepSet.degraded) {
-                        if (idx.metaGet("retention_skipped_degraded") !== "1") {
-                            idx.audit("prune.failed", "MEMORY.md", `retention skipped: handbook exists but is not fully readable${keepSet.oversized ? " (oversized)" : ""}; keep-set unknown, nothing deleted`);
-                            idx.metaSet("retention_skipped_degraded", "1");
-                        }
+                    if (entryPruneSafe) {
+                        this.pruneEntryRetention(idx, cfg);
                     }
-                    else {
-                        idx.metaDelete("retention_skipped_degraded");
-                        // A3 keep-set: rollout summaries cited by the current handbook are
-                        // load-bearing evidence and survive the age window even when their
-                        // selected_for_phase2 flag was reset by re-extraction.
-                        const citedFilenames = keepSet.filenames;
-                        const keepKeys = citedFilenames.length > 0 ? idx.stageKeysForArtifactFilenames(citedFilenames) : [];
-                        const pruned = this.stagePruneRetentionWithRows(idx, cfg.maxUnusedDays, keepKeys);
-                        // Codex storage.rs:80 prune_rollout_summaries keep-set discipline:
-                        // the DB's artifact-filename set IS the keep-set, and every
-                        // rollout_summaries file outside it (row age-pruned, explicitly
-                        // deleted, or lost in a crash between the row DELETE and the
-                        // unlink) is an orphan that would keep stale MEMORY.md citations
-                        // alive forever. A file cited by MEMORY.md is never an orphan (A3).
-                        const keepFilenames = new Set([...idx.stageArtifactFilenames(), ...citedFilenames]);
-                        const deletionRels = new Set();
-                        for (const row of pruned) {
-                            if (row.artifact_filename) {
-                                deletionRels.add(`rollout_summaries/${row.artifact_filename}`);
-                            }
-                        }
-                        for (const rel of listWorkspaceFiles(root, "rollout_summaries")) {
-                            if (!keepFilenames.has(rel.slice("rollout_summaries/".length))) {
-                                deletionRels.add(rel);
-                            }
-                        }
-                        if (pruned.length > 0 || deletionRels.size > 0) {
-                            // A2: the entry-side prune used to unlink directly, bypassing the
-                            // outbox/archive/ledger (review R1T-1). Route it through the same
-                            // two-phase path as the commit: stage durably, then drain (archive
-                            // copy + ledger row + real audit numbers).
-                            const batchId = randomUUID().replaceAll("-", "");
-                            idx.withTransaction(() => {
-                                idx.pruneOutboxStage(batchId, [...deletionRels]);
-                            });
-                            const drained = drainPruneOutbox(root, idx, { retentionDays: cfg.resourceRetentionDays });
-                            idx.audit("prune.retention", "-", `rows=${String(pruned.length)}, staged=${String(deletionRels.size)}, deleted=${String(drained.deleted.length)}, archived=${String(drained.archived.length)}, failed=${String(drained.failed.length)}, pending=${String(drained.pending)}`);
-                            for (const failure of drained.failed) {
-                                idx.audit("prune.failed", failure.rel, failure.error.slice(0, 300));
-                            }
-                        }
+                    else if (idx.metaGet("retention_skipped_recovery") !== "1") {
+                        idx.metaSet("retention_skipped_recovery", "1");
+                        idx.audit("prune.failed", "-", "entry retention skipped: crash recovery is pending; no evidence deleted this pass (R2-1)");
                     }
                 }
                 catch {
                     // best effort: retention cleanup must never block consolidation
                     // scheduling or surface a failure to the host event path.
+                }
+                // R2-P2 repair-aware resume: a store parked on a pre-existing over-hard
+                // document must retry as soon as the operator shrinks it, not after the
+                // six-hour capacity backoff (which would look like a dead store). The
+                // probe is a lenient READ (never a write) and only runs while the
+                // repair hint is still pending.
+                if (idx.metaGet(CAPACITY_REPAIR_HINT_KEY) !== undefined && idx.metaGet(AUTO_CONSOLIDATE_KIND_KEY) === "capacity") {
+                    let repaired = true;
+                    try {
+                        const memory = readLenientText(root, "MEMORY.md");
+                        repaired = memory.missing || memory.bytes <= MEMORY_HARD_BYTES;
+                    }
+                    catch {
+                        // "unknown" is not "repaired": keep the blocked state.
+                        repaired = false;
+                    }
+                    if (repaired) {
+                        idx.metaDelete(CAPACITY_REPAIR_HINT_KEY);
+                        idx.metaDelete(AUTO_CONSOLIDATE_KIND_KEY);
+                        idx.metaDelete(AUTO_CONSOLIDATE_RETRY_AT_KEY);
+                        idx.metaDelete("consolidation_auto_failed");
+                        idx.metaDelete(AUTO_CONSOLIDATE_EXHAUSTED_KEY);
+                        idx.metaSet(AUTO_CONSOLIDATE_ATTEMPTS_KEY, "0");
+                        idx.audit("consolidate.capacity_repaired", "-", "MEMORY.md is back under the hard ceiling; automatic consolidation resumed");
+                    }
                 }
                 const last = idx.metaGet("consolidation_auto_last");
                 const failed = idx.metaGet("consolidation_auto_failed");
@@ -1455,6 +1572,8 @@ export class MemcurioAdapter {
                 idx3.metaDelete(AUTO_CONSOLIDATE_ATTEMPTS_KEY);
                 idx3.metaDelete(AUTO_CONSOLIDATE_RETRY_AT_KEY);
                 idx3.metaDelete(AUTO_CONSOLIDATE_KIND_KEY);
+                // R2-P2: a successful run proves the store is no longer repair-blocked.
+                idx3.metaDelete(CAPACITY_REPAIR_HINT_KEY);
                 // The pause flag must not outlive the failure: a successful run resumes
                 // the automatic trigger and re-arms the one-shot audit for the next
                 // pause (otherwise the store would report paused forever).
@@ -1598,13 +1717,24 @@ export class MemcurioAdapter {
                 // NOT touch the attempts brake: incrementing would silently exhaust the
                 // pause budget on a condition only an operator/model edit can fix, and
                 // clearing it would erase an honest failure history.
+                //
+                // R2-P2: when the rejected object was ALREADY over its hard ceiling the
+                // store is a repair condition (shrink the handbook), not a provider
+                // failure: persist one actionable repairHint for the status/API face so
+                // the model/user is not left with a bare byte message and a store that
+                // retries the same deterministic failure forever.
+                const repairHint = err.repairHint;
                 try {
                     const idx = await Index.create(indexDb(root));
                     try {
                         idx.metaSet("consolidation_auto_failed", new Date().toISOString());
                         idx.metaSet(AUTO_CONSOLIDATE_KIND_KEY, "capacity");
                         idx.metaSet(AUTO_CONSOLIDATE_RETRY_AT_KEY, new Date(Date.now() + CAPACITY_BACKOFF_MS).toISOString());
-                        idx.audit("consolidate.auto_capacity_blocked", "-", `blocked(capacity) retry_in=${String(Math.round(CAPACITY_BACKOFF_MS / 3_600_000))}h: ${String(err).slice(0, 240)}`);
+                        if (repairHint !== undefined && idx.metaGet(CAPACITY_REPAIR_HINT_KEY) !== repairHint) {
+                            idx.metaSet(CAPACITY_REPAIR_HINT_KEY, repairHint);
+                            idx.audit("consolidate.capacity_repair", "-", repairHint.slice(0, 300));
+                        }
+                        idx.audit("consolidate.auto_capacity_blocked", "-", `blocked(capacity)${repairHint !== undefined ? " repair=1" : ""} retry_in=${String(Math.round(CAPACITY_BACKOFF_MS / 3_600_000))}h: ${String(err).slice(0, 240)}`);
                     }
                     finally {
                         idx.close();
@@ -1613,7 +1743,7 @@ export class MemcurioAdapter {
                 catch {
                     // best effort
                 }
-                this.log("warn", "automatic consolidation blocked by capacity", { error: String(err) });
+                this.log("warn", "automatic consolidation blocked by capacity", { error: String(err), repair: repairHint });
                 return;
             }
             const kind = MemcurioAdapter.failureKindOf(err);

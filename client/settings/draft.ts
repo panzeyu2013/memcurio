@@ -8,11 +8,15 @@
  * keep every draft instead of resetting the inputs.
  */
 import {
+  DEFAULT_SUBAGENT_EXTRACTION,
+  DEFAULT_WRITE_APPROVAL,
   ERROR_KEYS,
   type HiddenSettingsField,
   type MemcurioSettingsController,
   type SaveOutcome,
   type SettingsErrorCode,
+  type SubagentExtractionChoice,
+  type WriteApprovalChoice,
 } from "./controller.js";
 
 export type RouteMode = "default" | "pin";
@@ -55,6 +59,22 @@ export interface ToolsFace {
   dirty: boolean;
 }
 
+/** A10 cadence face (advanced zone, staged in the same atomic Save plan). */
+export interface WriteApprovalFace {
+  value: WriteApprovalChoice;
+  baseValue: WriteApprovalChoice;
+  overridden: boolean;
+  dirty: boolean;
+}
+
+/** A11 subagent extraction face (advanced zone). */
+export interface SubagentExtractionFace {
+  value: SubagentExtractionChoice;
+  baseValue: SubagentExtractionChoice;
+  overridden: boolean;
+  dirty: boolean;
+}
+
 export interface FormShell {
   writable: boolean;
   dirty: boolean;
@@ -78,11 +98,26 @@ type BudgetDraft = { kind: "budget"; text: string };
 type ScopeDraft = { kind: "scope"; value: "workspace" | "global" };
 type RouteDraft = { kind: "route"; mode: RouteMode; provider: string; model: string };
 type ToolsDraft = { kind: "tools"; value: boolean };
-type Draft = BudgetDraft | ScopeDraft | RouteDraft | ToolsDraft;
+type WriteApprovalDraft = { kind: "writeApproval"; value: WriteApprovalChoice };
+type SubagentExtractionDraft = { kind: "subagentExtraction"; value: SubagentExtractionChoice };
+type Draft = BudgetDraft | ScopeDraft | RouteDraft | ToolsDraft | WriteApprovalDraft | SubagentExtractionDraft;
 
-type DraftKey = "injectBudgetTokens" | "scope" | "route" | "registerTools";
+type DraftKey =
+  | "injectBudgetTokens"
+  | "scope"
+  | "route"
+  | "registerTools"
+  | "writeApproval"
+  | "subagentExtraction";
 
-const DRAFT_KEYS: readonly DraftKey[] = ["injectBudgetTokens", "scope", "route", "registerTools"];
+const DRAFT_KEYS: readonly DraftKey[] = [
+  "injectBudgetTokens",
+  "scope",
+  "route",
+  "registerTools",
+  "writeApproval",
+  "subagentExtraction",
+];
 
 interface Plan {
   ops: Array<{ op: "set"; path: string[]; value: unknown } | { op: "unset"; path: string[] }>;
@@ -221,6 +256,37 @@ export class SettingsFormModel {
     };
   }
 
+  /** A10 write-approval cadence (advanced zone). */
+  writeApproval(): WriteApprovalFace {
+    const face = this.controller.face();
+    const draft = this.drafts.get("writeApproval");
+    const plan = this.plan();
+    const baseValue = face.base.writeApproval ?? DEFAULT_WRITE_APPROVAL;
+    const value = draft?.kind === "writeApproval" ? draft.value : (face.value.writeApproval ?? baseValue);
+    return {
+      value,
+      baseValue,
+      overridden: plan.overridden.has("writeApproval"),
+      dirty: plan.dirty.has("writeApproval"),
+    };
+  }
+
+  /** A11 subagent extraction policy (advanced zone). */
+  subagentExtraction(): SubagentExtractionFace {
+    const face = this.controller.face();
+    const draft = this.drafts.get("subagentExtraction");
+    const plan = this.plan();
+    const baseValue = face.base.subagentExtraction ?? DEFAULT_SUBAGENT_EXTRACTION;
+    const value =
+      draft?.kind === "subagentExtraction" ? draft.value : (face.value.subagentExtraction ?? baseValue);
+    return {
+      value,
+      baseValue,
+      overridden: plan.overridden.has("subagentExtraction"),
+      dirty: plan.dirty.has("subagentExtraction"),
+    };
+  }
+
   route(): RouteFace {
     const face = this.controller.face();
     const draft = this.drafts.get("route");
@@ -288,6 +354,14 @@ export class SettingsFormModel {
     this.stage({ kind: "tools", value });
   }
 
+  editWriteApproval(value: WriteApprovalChoice): void {
+    this.stage({ kind: "writeApproval", value });
+  }
+
+  editSubagentExtraction(value: SubagentExtractionChoice): void {
+    this.stage({ kind: "subagentExtraction", value });
+  }
+
   editRouteMode(mode: RouteMode): void {
     const current = this.route();
     this.stage({ kind: "route", mode, provider: current.provider, model: current.model });
@@ -320,6 +394,14 @@ export class SettingsFormModel {
     }
     if (key === "registerTools") {
       this.stage({ kind: "tools", value: face.base.registerTools });
+      return;
+    }
+    if (key === "writeApproval") {
+      this.stage({ kind: "writeApproval", value: face.base.writeApproval ?? DEFAULT_WRITE_APPROVAL });
+      return;
+    }
+    if (key === "subagentExtraction") {
+      this.stage({ kind: "subagentExtraction", value: face.base.subagentExtraction ?? DEFAULT_SUBAGENT_EXTRACTION });
       return;
     }
     const base = routePair(face.base.provider, face.base.model);
@@ -542,6 +624,51 @@ export class SettingsFormModel {
       }
     } else if (face.overridden.includes("registerTools")) {
       plan.overridden.add("registerTools");
+    }
+
+    // R2-6: the two A10/A11 select fields live in the advanced zone but stage
+    // through the SAME atomic plan; a value equal to the deployment default is
+    // written as an unset (inheritance), never as a pinned duplicate.
+    const writeApprovalDraft = this.drafts.get("writeApproval");
+    if (writeApprovalDraft?.kind === "writeApproval") {
+      const stored = face.overridden.includes("writeApproval");
+      const baseValue = face.base.writeApproval ?? DEFAULT_WRITE_APPROVAL;
+      const value = writeApprovalDraft.value;
+      if (value === baseValue) {
+        if (stored) {
+          plan.ops.push({ op: "unset", path: ["writeApproval"] });
+          plan.dirty.add("writeApproval");
+        }
+      } else if (value !== (face.value.writeApproval ?? baseValue)) {
+        plan.ops.push({ op: "set", path: ["writeApproval"], value });
+        plan.dirty.add("writeApproval");
+        plan.overridden.add("writeApproval");
+      } else if (stored) {
+        plan.overridden.add("writeApproval");
+      }
+    } else if (face.overridden.includes("writeApproval")) {
+      plan.overridden.add("writeApproval");
+    }
+
+    const subagentExtractionDraft = this.drafts.get("subagentExtraction");
+    if (subagentExtractionDraft?.kind === "subagentExtraction") {
+      const stored = face.overridden.includes("subagentExtraction");
+      const baseValue = face.base.subagentExtraction ?? DEFAULT_SUBAGENT_EXTRACTION;
+      const value = subagentExtractionDraft.value;
+      if (value === baseValue) {
+        if (stored) {
+          plan.ops.push({ op: "unset", path: ["subagentExtraction"] });
+          plan.dirty.add("subagentExtraction");
+        }
+      } else if (value !== (face.value.subagentExtraction ?? baseValue)) {
+        plan.ops.push({ op: "set", path: ["subagentExtraction"], value });
+        plan.dirty.add("subagentExtraction");
+        plan.overridden.add("subagentExtraction");
+      } else if (stored) {
+        plan.overridden.add("subagentExtraction");
+      }
+    } else if (face.overridden.includes("subagentExtraction")) {
+      plan.overridden.add("subagentExtraction");
     }
 
     const routeDraft = this.drafts.get("route");

@@ -2,8 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { addAdHocNote } from "../src/core/adhoc.js";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
-import { WORKSPACE_WRITE_LEASE_KEY } from "../src/core/consolidate.js";
+import { RuleConsolidateProvider, runConsolidation, WORKSPACE_WRITE_LEASE_KEY } from "../src/core/consolidate.js";
 import { Index } from "../src/core/db.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
 import {
@@ -490,5 +491,52 @@ describe("restore fences", () => {
     symlinkSync(target, join(root, "state", "history", "restore-20260101T000000000Z-MEMORY.md"));
     expect(listRestoreHistory(root)).toHaveLength(0);
     await expectRestoreError(planRestore(root, "MEMORY.md", "latest"), "source-missing");
+  });
+});
+
+/** R2-5: recordHistoryEntry used to have restore as its only caller, so a
+ *  consolidation commit or a hard purge left no rollback version at all. The
+ *  production writers now snapshot the pre-image (origin=consolidate / purge)
+ *  before their destructive write. */
+describe("history production writers (R2-5)", () => {
+  test("a consolidation commit records the pre-image and restore rolls it back", async () => {
+    const root = store({});
+    const artifact = await stageRollout(root, "test|r2five");
+    writeWorkspaceText(root, `rollout_summaries/${artifact}`, "recap");
+    const pre = memoryBlock(artifact);
+    writeWorkspaceText(root, "MEMORY.md", pre);
+    writeWorkspaceText(root, "memory_summary.md", SUMMARY);
+    await addAdHocNote(root, "durable fact from the session", "remember");
+
+    const run = await runConsolidation(root, new RuleConsolidateProvider(), { execute: true });
+    expect(run.applied).toBe(true);
+    expect(readWorkspaceText(root, "MEMORY.md")).not.toBe(pre);
+
+    const history = listRestoreHistory(root, "MEMORY.md");
+    const entry = history.find((item) => item.origin === "consolidate");
+    expect(entry).toBeDefined();
+    // A consolidation that changed the summary snapshots it too.
+    if (readWorkspaceText(root, "memory_summary.md") !== SUMMARY) {
+      expect(listRestoreHistory(root, "memory_summary.md").some((item) => item.origin === "consolidate")).toBe(true);
+    }
+
+    const plan = await planRestore(root, "MEMORY.md", entry?.entry as string);
+    expect(plan.provenance.ok).toBe(true);
+    const result = await executeRestore(root, plan, { confirm: plan.confirm, actor: "operator" });
+    expect(result.status).toBe("applied");
+    expect(readWorkspaceText(root, "MEMORY.md")).toBe(pre);
+    expect(await auditActions(root)).toContain("restore.applied");
+  });
+
+  test("a no-op consolidation adds no history entry", async () => {
+    const root = store({});
+    await addAdHocNote(root, "durable fact", "remember");
+    await runConsolidation(root, new RuleConsolidateProvider(), { execute: true });
+    const beforeMemory = listRestoreHistory(root, "MEMORY.md").length;
+    const beforeSummary = listRestoreHistory(root, "memory_summary.md").length;
+    const run = await runConsolidation(root, new RuleConsolidateProvider(), { execute: true });
+    expect(run.applied).toBe(false);
+    expect(listRestoreHistory(root, "MEMORY.md").length).toBe(beforeMemory);
+    expect(listRestoreHistory(root, "memory_summary.md").length).toBe(beforeSummary);
   });
 });
