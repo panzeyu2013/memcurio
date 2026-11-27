@@ -119,6 +119,14 @@ export interface ConsolidatePlan {
         artifactId: string;
         artifactFilename: string;
     }>;
+    /** Store-relative rollout_summaries/ files this plan wants removed from disk
+     *  after a successful commit (plan-pruned rows, explicitly deleted rows, and
+     *  orphan files). The artifact sync never unlinks them; the commit stages
+     *  them in the prune outbox and drains archive+ledger after COMMIT (A2). */
+    prunedArtifactRels?: string[];
+    /** True when the current handbook could not be read in full: the plan must
+     *  not prune by citation this round (fail-safe, review R1T-3). */
+    keepSetDegraded?: boolean;
     /** Expected artifact contents after sync: raw_memories.md + rollout summaries. */
     artifacts: Record<string, string>;
     notes: AdHocNoteRow[];
@@ -187,6 +195,12 @@ export declare function planConsolidation(root: string, cfg?: Partial<PipelineCo
  *  purgeRollout, so a caller that skips the lease interleaves writes with an
  *  active consolidation. */
 export declare function syncArtifacts(root: string, plan: ConsolidatePlan, scope: GenerationScope, recovery: GenerationRecoveryOptions): void;
+/** Recovery options that treat ONE owner as dead. The caller still holds the
+ *  workspace write lease under that owner, so no other writer may be alive and
+ *  its own manifest can be rolled back safely; the default isLeaseLive would
+ *  otherwise classify the caller itself as a live writer and turn the
+ *  "immediate rollback" into a no-op (review R1R-3). */
+export declare function ownerDeadRecoveryOptions(recovery: GenerationRecoveryOptions, owner: string): GenerationRecoveryOptions;
 export interface ConsolidateInput {
     workspace: Record<string, string>;
     diff: WorkspaceDiff[];
@@ -200,6 +214,11 @@ export interface ConsolidateInput {
      *  provider sees the workspace (codex-style): the agent must remove
      *  MEMORY.md content supported only by these resources. */
     prunedResources?: string[];
+    /** Store-relative rollout_summaries/ files the retention plan will delete
+     *  after this run when the provider does not keep their citations. The agent
+     *  is told which evidence is going away so it can remove memory supported
+     *  only by them (A2/R1T-1: the files are still on disk during the run). */
+    prunedSummaries?: string[];
     /** Injection budget the read path will apply to memory_summary.md. The
      *  writer must fit inside the body share of exactly this number; the engine
      *  passes the live value, tests may omit it (default applied by the runner). */
@@ -219,6 +238,10 @@ export interface ConsolidateResult {
     /** Note files the provider actually incorporated. Notes omitted here stay
      * pending so a provider cannot acknowledge work it ignored. */
     consumedNoteFilenames?: string[];
+    /** Remember notes the deterministic writer could not fit under the ad hoc
+     *  capacity ceiling. They stay pending and the engine surfaces the deferral
+     *  instead of blocking the whole store (A12/A13 fail-soft, review R1T-4). */
+    deferredNoteFilenames?: string[];
     /** False means the provider failed or exhausted its loop; no partial edits
      *  may be committed even if it accumulated tool writes before failing. */
     completed?: boolean;
@@ -227,6 +250,7 @@ export interface ConsolidateProvider {
     readonly name: string;
     consolidate(input: ConsolidateInput): Promise<ConsolidateResult>;
 }
+export declare const ADHOC_GROUP = "# Task Group: ad hoc (memcurio remember)";
 /** Deterministic consolidation for tests and for runs without an LLM. Never
  *  invents facts and never deletes memory mechanically: remember notes are
  *  applied, forget/update notes are left pending (agent-only), and pruning
@@ -278,10 +302,29 @@ export interface ConsolidationRunResult {
  *  let the keep-set protect a different set of rollouts than the validator
  *  accepts, which is exactly the drift review C3 called out. */
 export declare function parseCitations(content: string): string[];
+/** Citation keep-set state of the CURRENT on-disk MEMORY.md (A3). */
+export interface MemoryKeepSet {
+    /** rollout_summaries/<file>.md filenames the handbook cites. */
+    filenames: string[];
+    /** True when the handbook EXISTS but could not be read in full (oversized
+     *  hand edit, directory, permission/IO error): the citation set is UNKNOWN,
+     *  not empty. Destructive retention must be skipped for this round instead of
+     *  deleting citations it merely failed to see (review R1T-3). */
+    degraded: boolean;
+    /** True when MEMORY.md is above the strict workspace limit (a lenient
+     *  head+tail read may have missed citations in the omitted middle). */
+    oversized: boolean;
+}
+/** Read the current handbook with the LENIENT reader and parse its citations.
+ *  A strict read made an oversized/unreadable handbook look like "no citations",
+ *  which then deleted cited rows and their files. Here the failure is explicit:
+ *  `degraded` means "do not prune by citation this round". */
+export declare function currentMemoryKeepSet(root: string): MemoryKeepSet;
 /** Rollout summary filenames cited by the CURRENT on-disk MEMORY.md (A3
  *  keep-set). The engine's entry-side retention recycle and orphan sweep use
- *  this so every prune path shares the single parser above. An unreadable
- *  handbook protects nothing (the normal read path reports the error). */
+ *  this so every prune path shares the single parser above. A degraded
+ *  (partially unreadable) handbook returns only the citations it could see;
+ *  callers MUST consult {@link MemoryKeepSet.degraded} before deleting. */
 export declare function currentMemoryCitations(root: string): string[];
 /** Codex-style extension-resource retention: the ELIGIBILITY SCAN for markdown
  *  resources under extensions/<name>/resources/ that are older than the
@@ -396,7 +439,7 @@ export declare const WORKSPACE_WRITE_LEASE_MS: number;
 /** Recovery inputs for the current SQLite connection: the committed (id, seq)
  * generation marker is authoritative for forward-vs-rollback, and the lease
  * probe fences a manifest whose writer may still be alive. */
-export declare function generationRecoveryOptions(idx: Index): GenerationRecoveryOptions;
+export declare function generationRecoveryOptions(idx: Index, preOwnerIsDead?: string): GenerationRecoveryOptions;
 /** Reserve the next sequence for a generation prepared under the lease. Only
  * the lease holder may allocate, so two writers can never claim one seq. */
 export declare function generationScope(idx: Index, owner: string): GenerationScope;

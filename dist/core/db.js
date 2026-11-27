@@ -456,11 +456,21 @@ export class Index {
      *  rollout_key. Unknown filenames (hand-written or already pruned rows) are
      *  skipped: they cannot protect a row that does not exist. */
     stageKeysForArtifactFilenames(filenames) {
+        // One query per chunk instead of one per citation (review P2-5: the keep-set
+        // resolution ran an N+1 point query for every citation in the handbook).
+        const unique = [...new Set(filenames)].filter((name) => typeof name === "string" && name.length > 0);
         const keys = [];
-        for (const filename of filenames) {
-            const row = this.driver.get("SELECT rollout_key FROM stage1_outputs WHERE artifact_filename = ?", [filename]);
-            if (row?.rollout_key) {
-                keys.push(row.rollout_key);
+        const seen = new Set();
+        const chunkSize = 400;
+        for (let start = 0; start < unique.length; start += chunkSize) {
+            const chunk = unique.slice(start, start + chunkSize);
+            const placeholders = chunk.map(() => "?").join(",");
+            const rows = this.driver.all(`SELECT rollout_key FROM stage1_outputs WHERE artifact_filename IN (${placeholders})`, chunk);
+            for (const row of rows) {
+                if (row.rollout_key && !seen.has(row.rollout_key)) {
+                    seen.add(row.rollout_key);
+                    keys.push(row.rollout_key);
+                }
             }
         }
         return keys;
@@ -536,6 +546,21 @@ export class Index {
     }
     pruneLedgerCount() {
         return this.driver.get("SELECT COUNT(*) AS c FROM prune_ledger")?.c ?? 0;
+    }
+    /** Bound the ledger like the audit table (review P2-6): every physical
+     *  deletion appends a row forever otherwise. Oldest rows are dropped beyond
+     *  `maxRows`; a batch of 255 recent rows is kept as the steady-state slack so
+     *  this never runs on every insert. */
+    pruneLedgerPrune(maxRows = 20_000) {
+        const capped = Math.max(1, Math.floor(maxRows));
+        const count = this.pruneLedgerCount();
+        if (count <= capped + 255) {
+            return 0;
+        }
+        this.driver.run(`DELETE FROM prune_ledger WHERE rowid IN (
+         SELECT rowid FROM prune_ledger ORDER BY rowid DESC LIMIT -1 OFFSET ?
+       )`, [capped]);
+        return this.driver.get("SELECT changes() AS c")?.c ?? 0;
     }
     pruneLedgerRecent(limit = 20) {
         const capped = Math.max(1, Math.min(Math.floor(limit), 200));

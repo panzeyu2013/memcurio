@@ -11,6 +11,7 @@ import {
   prepareGeneration,
   RecoveryPendingError,
   recoverPendingGenerations,
+  resolveConflictBundle,
 } from "./generation.js";
 import type { GenerationFileSnapshot } from "./generation.js";
 import {
@@ -147,11 +148,10 @@ export async function purgeRollout(
     // read the workspace it plans to delete from; if recovery cannot make the
     // store safe the purge aborts (review S2).
     try {
-      const recovery = recoverPendingGenerations(root, generationRecoveryOptions(idx));
+      const recovery = recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
       if (recovery.recovered.length > 0) {
         idx.audit("recovery.generations", "-", recovery.recovered.join("; ").slice(0, 3_000));
       }
-      idx.metaDelete("recovery_pending");
     } catch (recoveryErr) {
       if (recoveryErr instanceof RecoveryPendingError) {
         idx.audit("recovery.pending", "-", String(recoveryErr).slice(0, 300));
@@ -282,13 +282,11 @@ export async function purgeRollout(
           auditRows += idx.purgeAuditExact([sessionId]);
           idx.metaSet("consolidation_generation", generation.id);
           idx.metaSet("consolidation_generation_seq", String(generation.seq));
-          idx.metaSet("recovery_pending", generation.id);
           // Record the operation without re-introducing any purged identifier.
           idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}`);
         });
         const committed = markGenerationCommitted(root, generation);
         discardGeneration(root, committed.id);
-        idx.metaDelete("recovery_pending");
         generationId = undefined;
         return {
           rolloutKey,
@@ -303,11 +301,21 @@ export async function purgeRollout(
       } catch (err) {
         if (err instanceof GenerationConflictError) {
           idx.audit("recovery.conflict", err.detail.rel, `parked ${err.detail.bundlePath}: ${err.detail.reason}`.slice(0, 3_000));
+          // The purge generation was never committed (apply runs before the
+          // transaction): converge the parked bundle so a hand edit cannot
+          // leave the store degraded with a mixed generation (R1R-2/R1R-3).
+          try {
+            await resolveConflictBundle(root, err.detail.id, "rollback-to-before", {
+              bundlePath: err.detail.bundlePath,
+              actor: "purge",
+            });
+          } catch {
+            // leave the bundle for the operator
+          }
         }
         if (!(err instanceof ConsolidationContentionError)) {
           try {
-            recoverPendingGenerations(root, generationRecoveryOptions(idx));
-            idx.metaDelete("recovery_pending");
+            recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
           } catch {
             // Keep the manifest and its degradation marker for the next
             // adoption/sweep; the original failure below wins.
@@ -318,8 +326,7 @@ export async function purgeRollout(
     } finally {
       if (generationId) {
         try {
-          recoverPendingGenerations(root, generationRecoveryOptions(idx));
-          idx.metaDelete("recovery_pending");
+          recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
         } catch {
           // Preserve the manifest for the next consolidation recovery.
         }

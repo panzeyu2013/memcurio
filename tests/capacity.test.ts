@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -47,6 +47,31 @@ function group(header: string, bodyBytes: number, citations: string[] = ["rollou
 
 function padded(totalBytes: number): string {
   return "y".repeat(totalBytes);
+}
+
+/** Seed one stage-1 row (artifact file name derived from the rollout key) so a
+ *  retention test can observe the row and its rollout-summary file. */
+async function seedRow(root: string, rolloutKey: string, sourceUpdatedAt: string, status: "pending" | "deleted" = "pending"): Promise<string> {
+  const artifactFilename = artifactFilenameForId(artifactIdForRolloutKey(rolloutKey));
+  const idx = await Index.create(indexDb(root));
+  try {
+    idx.stageRestore({
+      rolloutKey,
+      rawMemory: `raw for ${rolloutKey}`,
+      rolloutSummary: `summary for ${rolloutKey}`,
+      rolloutSlug: rolloutKey.replaceAll("|", "-"),
+      sourceUpdatedAt,
+      checkpointRank: 2,
+      checkpointSourceEvent: "session_end",
+      generatedAt: daysAgo(1),
+      lastUsage: null,
+      usageCount: 0,
+      status,
+    });
+  } finally {
+    idx.close();
+  }
+  return artifactFilename;
 }
 
 describe("parseMemoryGroups / citations (shared parser)", () => {
@@ -225,6 +250,31 @@ describe("A13 summary fail-soft", () => {
     expect(shrinkSummaryIndexToBudget(noIndex, 1)).toBe(noIndex);
     expect(shrinkSummaryIndexToBudget("", 10)).toBe("");
   });
+
+  test("never drops a model-written topic index line (P2-4)", () => {
+    const engineLine = '- payments: see MEMORY.md "# Task Group: payments"';
+    const modelLine = "- Deploys go through the staging cluster first";
+    const summary = [
+      "v1",
+      "",
+      "## User Profile",
+      "",
+      `Stable traits ${"p".repeat(2000)}`,
+      "",
+      "## What's in Memory",
+      "",
+      "### ad hoc",
+      "",
+      engineLine,
+      modelLine,
+      "",
+    ].join("\n");
+    const fitted = shrinkSummaryIndexToBudget(summary, 120);
+    // Capacity fail-soft may drop the engine routing bullet, never the model's
+    // hand-written topic line (A13 keeps knowledge, drops routing detail).
+    expect(fitted).not.toContain(engineLine);
+    expect(fitted).toContain(modelLine);
+  });
 });
 
 describe("A12 provider write_file gate", () => {
@@ -320,7 +370,7 @@ describe("A12/A13 commit gate and engine blocked(capacity)", () => {
     }
   });
 
-  test("automatic consolidation parks as blocked(capacity) with a 6h backoff and keeps the attempts brake", async () => {
+  test("rule-only remember writes fail soft at the ad hoc ceiling instead of blocking the store", async () => {
     const adapter = new MemcurioAdapter({ durableQueue: true });
     for (let i = 0; i < 40; i += 1) {
       await addAdHocNote(dir, `remember fact ${String(i)} ${"z".repeat(900)}`, "remember");
@@ -328,17 +378,85 @@ describe("A12/A13 commit gate and engine blocked(capacity)", () => {
     await adapter.maybeConsolidate();
     const idx = await Index.create(indexDb(dir));
     try {
-      expect(idx.metaGet("consolidation_auto_kind")).toBe("capacity");
-      const retryAt = Date.parse(idx.metaGet("consolidation_auto_retry_at") ?? "");
-      expect(Number.isFinite(retryAt)).toBe(true);
-      expect(retryAt - Date.now()).toBeGreaterThan(5.5 * 60 * 60 * 1000);
-      expect(retryAt - Date.now()).toBeLessThanOrEqual(6 * 60 * 60 * 1000 + 60_000);
-      // The attempts brake is neither incremented nor cleared.
+      // R1T-4: the deterministic writer has no model that could move ad-hoc
+      // facts into Task Groups. A full ad hoc group used to throw CapacityError
+      // on EVERY later run and park the store as blocked(capacity) forever.
+      // Now the notes that fit are committed, the rest stay pending and the
+      // deferral is visible (meta + audit), with no blocked state and no
+      // attempts consumed.
+      expect(idx.metaGet("consolidation_auto_kind")).toBeUndefined();
       expect(idx.metaGet("consolidation_auto_attempts")).toBeUndefined();
-      expect(idx.auditRecent(30).map((row) => String(row.action))).toContain("consolidate.auto_capacity_blocked");
+      const deferred = Number.parseInt(idx.metaGet("consolidation_deferred_notes") ?? "0", 10);
+      expect(deferred).toBeGreaterThan(0);
+      expect(idx.noteList().filter((note) => !note.applied).length).toBeGreaterThanOrEqual(deferred);
+      const actions = idx.auditRecent(40).map((row) => String(row.action));
+      expect(actions).toContain("consolidate.capacity_soft");
+      expect(actions).toContain("consolidate.done");
     } finally {
       idx.close();
     }
+    const memory = readWorkspaceText(dir, "MEMORY.md");
+    expect(memory).toContain(ADHOC_HEADER);
+    const state = await memoryStatus(dir);
+    // The user-visible surfaces report the deferral instead of silence.
+    expect(state.consolidation.deferredNotes).toBeGreaterThan(0);
+    expect(state.notes.deferred).toBeGreaterThan(0);
+    // The group sits just under its hard ceiling (the next note would exceed
+    // it), which is exactly why the remaining notes were deferred.
+    expect(state.capacity.adhocBytes).toBeGreaterThan(ADHOC_SOFT_BYTES);
+    expect(state.capacity.adhocHardBytes).toBe(ADHOC_HARD_BYTES);
+    expect(state.consolidation.blocked).toBe(false);
+  });
+
+  test("a >1MiB handbook does not let the entry prune delete cited evidence (R1T-3)", async () => {
+    const adapter = new MemcurioAdapter({ durableQueue: true });
+    const citedFile = await seedRow(dir, "test|cited-oversized", daysAgo(400));
+    writeRolloutSummary(dir, citedFile, "cited recap");
+    // A hand-edited handbook above the strict reader limit that still cites the
+    // old row. The strict keep-set used to return [] here, so the entry prune
+    // deleted the cited row and its file.
+    writeFileSync(
+      join(dir, "memory", "MEMORY.md"),
+      `# Task Group: cited\nscope: test\napplies_to: cwd=all\n\n## Task 1: work\n\n- fact\n\n### rollout_summary_files\n\n- rollout_summaries/${citedFile}\n\n${"x".repeat(1024 * 1024 + 128)}`,
+    );
+    await adapter.maybeConsolidate();
+    const idx = await Index.create(indexDb(dir));
+    try {
+      // Fail-safe: the citation set is unknown, nothing destructive ran.
+      expect(idx.stageGet("test|cited-oversized")).toBeDefined();
+      expect(idx.auditRecent(40).map((row) => String(row.action))).toContain("prune.failed");
+      const skipped = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'prune.failed'");
+      expect(skipped.some((row) => row.detail.includes("retention skipped"))).toBe(true);
+    } finally {
+      idx.close();
+    }
+    expect(existsSync(join(dir, "memory", "rollout_summaries", citedFile))).toBe(true);
+  });
+
+  test("a >1MiB MEMORY.md parks auto consolidation as blocked(capacity) without burning attempts (R1P-5)", async () => {
+    const adapter = new MemcurioAdapter({ durableQueue: true });
+    writeFileSync(join(dir, "memory", "MEMORY.md"), "x".repeat(1024 * 1024 + 1));
+    await addAdHocNote(dir, "trigger work", "remember");
+    await adapter.maybeConsolidate();
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.metaGet("consolidation_auto_kind")).toBe("capacity");
+      const retryAt = Date.parse(idx.metaGet("consolidation_auto_retry_at") ?? "");
+      expect(retryAt - Date.now()).toBeGreaterThan(5.5 * 60 * 60 * 1000);
+      // Acceptance brake untouched: a deterministic repair condition must not
+      // exhaust the pause budget (it used to take 3 "unknown" failures).
+      expect(idx.metaGet("consolidation_auto_attempts")).toBeUndefined();
+      const actions = idx.auditRecent(40).map((row) => String(row.action));
+      expect(actions).toContain("consolidate.auto_capacity_blocked");
+      expect(actions).toContain("consolidate.oversized");
+    } finally {
+      idx.close();
+    }
+    const state = await memoryStatus(dir);
+    expect(state.consolidation.blocked).toBe(true);
+    expect(state.consolidation.kind).toBe("capacity");
+    expect(state.capacity.unreadable).toBe(true);
+    expect(state.capacity.bytes).toBe(1024 * 1024 + 1);
   });
 
   test("the state surface reports the MEMORY.md capacity report", async () => {

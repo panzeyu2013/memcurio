@@ -11,7 +11,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 
 import { atomicWrite, withFileLock } from "./transaction.js";
 import { assertWorkspaceRel, MAX_WORKSPACE_FILE_BYTES } from "./workspace.js";
@@ -429,6 +429,14 @@ export function prepareGeneration(
 }
 
 function readStagedSnapshot(root: string, manifest: GenerationManifest, target: GenerationTarget, direction: GenerationDirection): GenerationFileSnapshot {
+  return readStagedSnapshotAt(generationPath(root, manifest.id), manifest, target, direction);
+}
+
+/** Read one staged side relative to an explicit generation directory. A
+ *  conflict bundle carries the original generation directory under
+ *  <bundle>/generation, so resolving a parked generation must not assume
+ *  state/consolidation/<id> still exists. */
+function readStagedSnapshotAt(baseDir: string, manifest: GenerationManifest, target: GenerationTarget, direction: GenerationDirection): GenerationFileSnapshot {
   const side = target[direction];
   if (!side.present) {
     return emptySnapshot();
@@ -436,8 +444,8 @@ function readStagedSnapshot(root: string, manifest: GenerationManifest, target: 
   if (!side.path) {
     throw new Error(`generation ${manifest.id} is missing staged content for ${target.kind}/${target.rel}`);
   }
-  const absolute = resolve(generationPath(root, manifest.id), side.path);
-  const base = resolve(generationPath(root, manifest.id));
+  const absolute = resolve(baseDir, side.path);
+  const base = resolve(baseDir);
   if (absolute !== base && !absolute.startsWith(`${base}/`)) {
     throw new Error(`generation ${manifest.id} contains an unsafe staged path`);
   }
@@ -685,12 +693,24 @@ export function discardGeneration(root: string, id: string): void {
 // -------------------------------------------------------------- inspecting
 
 function parseManifest(root: string, id: string): GenerationManifest | undefined {
-  let value: unknown;
   try {
-    value = JSON.parse(readFileSync(manifestPath(root, id), "utf-8"));
+    return parseManifestValue(JSON.parse(readFileSync(manifestPath(root, id), "utf-8")), id);
   } catch {
     return undefined;
   }
+}
+
+/** Read a manifest that no longer lives under state/consolidation (a generation
+ *  parked in a conflict bundle keeps its manifest under <bundle>/generation/). */
+function parseManifestAt(directory: string, id: string): GenerationManifest | undefined {
+  try {
+    return parseManifestValue(JSON.parse(readFileSync(join(directory, "manifest.json"), "utf-8")), id);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseManifestValue(value: unknown, id: string): GenerationManifest | undefined {
   if (!value || typeof value !== "object") {
     return undefined;
   }
@@ -888,6 +908,160 @@ export function clearRecoveryConflict(root: string, id: string): boolean {
   rmSync(bundle, { recursive: true, force: true });
   refreshRecoveryMarker(root);
   return true;
+}
+
+export type ConflictResolution = "rollback-to-before" | "accept-current";
+
+export interface ConflictResolveResult {
+  id: string;
+  resolution: ConflictResolution;
+  /** Durable path of the removed bundle (for the audit/receipt). */
+  bundlePath: string;
+  /** "<kind>/<rel>" targets rewritten to the resolved side. */
+  written: string[];
+  /** Targets whose on-disk bytes are neither the before nor the after side (a
+   *  hand edit, symlink or oversized file): never overwritten by a resolution,
+   *  reported so the operator knows they remain divergent. */
+  kept: string[];
+  /** Targets already on the resolved side. */
+  unchanged: string[];
+}
+
+function locateConflictBundle(root: string, id: string, explicit?: string): string {
+  const base = resolve(conflictRoot(root));
+  const candidates: string[] = [];
+  if (explicit !== undefined) {
+    candidates.push(resolve(explicit));
+  } else {
+    if (!MANIFEST_ID_RE.test(id)) {
+      throw new Error(`invalid conflict bundle id: ${JSON.stringify(id)}`);
+    }
+    candidates.push(join(base, id));
+    try {
+      for (const name of readdirSync(base)) {
+        if (name !== id && name.startsWith(`${id}-`)) {
+          candidates.push(join(base, name));
+        }
+      }
+    } catch {
+      // no conflict directory: the explicit candidate below reports not-found
+    }
+  }
+  for (const candidate of candidates) {
+    const inside = candidate === base || candidate.startsWith(`${base}${sep}`);
+    if (inside && existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(`conflict bundle ${JSON.stringify(id)} not found under ${base}`);
+}
+
+/** Write one resolved side of a parked generation to its target under the same
+ *  per-target lock every workspace writer uses. The caller proved the target is
+ *  a regular file (never a symlink) before choosing it. */
+function writeResolvedTarget(root: string, kind: GenerationTargetKind, rel: string, snapshot: GenerationFileSnapshot): void {
+  withFileLock(targetLockPath(root, kind, rel), () => {
+    if (snapshot.present) {
+      if (kind === "workspace") {
+        atomicWrite(resolveWorkspacePath(root, rel), snapshot.content);
+      } else {
+        writeBaselineSnapshot(root, rel, snapshot);
+      }
+      return;
+    }
+    deleteLexicalWorkspaceTarget(root, kind, rel);
+  });
+}
+
+/**
+ * Converge ONE parked conflict bundle (review R1R-2). A mid-apply hand edit used
+ * to leave a mixed generation behind: the earlier targets kept the after side,
+ * the conflicting target kept the hand edit and the bundle blocked the store
+ * forever. The bundle still carries the full manifest and BOTH staged sides, so
+ * a resolution is deterministic:
+ *
+ * - rollback-to-before (only for a generation the database did NOT commit):
+ *   every target still on the after side is restored to before; hand-edited
+ *   targets are kept untouched (the operator bytes are never overwritten); the
+ *   bundle and the degradation marker are removed.
+ * - accept-current (only for the committed generation, e.g. a forward recovery
+ *   that hit a hand edit): every target still on the before side is advanced to
+ *   after; hand-edited targets are kept and reported.
+ *
+ * The database marker decides which one is legal: rolling back a committed
+ * generation (or forwarding an uncommitted one) would contradict SQLite, so the
+ * wrong choice is refused instead of silently corrupting the store.
+ */
+export async function resolveConflictBundle(
+  root: string,
+  id: string,
+  resolution: ConflictResolution,
+  opts: { bundlePath?: string; actor?: string } = {},
+): Promise<ConflictResolveResult> {
+  const bundlePath = locateConflictBundle(root, id, opts.bundlePath);
+  const generationDir = join(bundlePath, "generation");
+  const manifest = parseManifestAt(generationDir, id);
+  if (!manifest) {
+    throw new Error(
+      `conflict bundle ${id} has no readable manifest (${bundlePath}); inspect the directory and remove it by hand`,
+    );
+  }
+  const idx = await Index.create(indexDb(root));
+  try {
+    const marker = idx.consolidationGeneration();
+    const committed = marker.id === manifest.id && marker.seq === manifest.seq;
+    if (committed && resolution !== "accept-current") {
+      throw new Error(
+        `generation ${id} is the generation the database committed; rolling it back would contradict the SQLite marker. Use accept-current.`,
+      );
+    }
+    if (!committed && resolution !== "rollback-to-before") {
+      throw new Error(
+        `generation ${id} was never committed by the database; there is no after side to accept. Use rollback-to-before.`,
+      );
+    }
+    const result: ConflictResolveResult = { id, resolution, bundlePath, written: [], kept: [], unchanged: [] };
+    const targets = [...manifest.targets].sort((a, b) => `${a.kind}/${a.rel}`.localeCompare(`${b.kind}/${b.rel}`));
+    for (const target of targets) {
+      const before = readStagedSnapshotAt(generationDir, manifest, target, "before");
+      const after = readStagedSnapshotAt(generationDir, manifest, target, "after");
+      const desired = resolution === "rollback-to-before" ? before : after;
+      const expected = resolution === "rollback-to-before" ? after : before;
+      const label = `${target.kind}/${target.rel}`;
+      const current = readCurrentTarget(root, target.kind, target.rel);
+      if (!current.regular) {
+        result.kept.push(label);
+        continue;
+      }
+      const currentHash = hashSnapshot(current.snapshot);
+      if (currentHash === hashSnapshot(desired)) {
+        result.unchanged.push(label);
+        continue;
+      }
+      if (currentHash !== hashSnapshot(expected)) {
+        // A hand edit (or other foreign bytes): the operator content wins over
+        // an automatic resolution; report it instead of overwriting it.
+        result.kept.push(label);
+        continue;
+      }
+      writeResolvedTarget(root, target.kind, target.rel, desired);
+      result.written.push(label);
+    }
+    rmSync(bundlePath, { recursive: true, force: true });
+    refreshRecoveryMarker(root);
+    try {
+      idx.audit(
+        "recovery.conflict_resolved",
+        resolution,
+        `id=${id}; written=${String(result.written.length)}; kept=${String(result.kept.length)}; actor=${opts.actor ?? "operator"}`,
+      );
+    } catch {
+      // Diagnostics must never fail a resolution whose writes already converged.
+    }
+    return result;
+  } finally {
+    idx.close();
+  }
 }
 
 /** Recompute the read-face marker from what is actually on disk: a pending

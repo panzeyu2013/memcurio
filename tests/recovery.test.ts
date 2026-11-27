@@ -31,7 +31,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { addAdHocNote } from "../src/core/adhoc.js";
-import { RuleConsolidateProvider, recoverWorkspaceState, runConsolidation, syncArtifacts } from "../src/core/consolidate.js";
+import { generationRecoveryOptions, RuleConsolidateProvider, recoverWorkspaceState, runConsolidation, syncArtifacts } from "../src/core/consolidate.js";
 import type { ConsolidatePlan } from "../src/core/consolidate.js";
 import { Index } from "../src/core/db.js";
 import {
@@ -370,6 +370,45 @@ describe("T11: lease fencing", () => {
     }
     expect(pending?.result.skipped).toEqual(["babababababababababababababababa:skip-lease"]);
     expect(readWorkspaceText(dir, "MEMORY.md")).toBe("old memory\n");
+  });
+
+  test("R1R-3: an owner-held lease does not fence its own failed generation (immediate rollback)", async () => {
+    seedStore();
+    const generation = prepareMemoryChange("acacacacacacacacacacacacacacacac", 1, "own-writer");
+    // The commit apply fails after the first (only) target was written; the
+    // database has no commit for this generation.
+    expect(() => applyGeneration(dir, generation, "after", { failAfter: 1 })).toThrow(/injected generation failure/);
+    // One target was written before the injected failure: a half-applied
+    // generation the immediate rollback must converge.
+    expect(readWorkspaceText(dir, "MEMORY.md") !== "old memory\n" || readWorkspaceText(dir, "memory_summary.md") !== "old summary\n").toBe(true);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.consolidationAcquire("workspace", "own-writer", new Date().toISOString(), 60_000)).toBe(true);
+      // The plain options treat the CALLER's live lease as a live writer and
+      // skip its own manifest — the "immediate rollback" was a no-op.
+      let skipped: RecoveryPendingError | undefined;
+      try {
+        recoverPendingGenerations(dir, generationRecoveryOptions(idx));
+      } catch (err) {
+        if (err instanceof RecoveryPendingError) {
+          skipped = err;
+        } else {
+          throw err;
+        }
+      }
+      expect(skipped?.result.skipped).toEqual([`${generation.id}:skip-lease`]);
+      expect(existsSync(join(dir, "state", "consolidation", generation.id))).toBe(true);
+      // Owner-dead options (used by every failure path under the live lease)
+      // roll the generation back immediately.
+      const result = recoverPendingGenerations(dir, generationRecoveryOptions(idx, "own-writer"));
+      expect(result.recovered).toContain(`${generation.id}:rollback`);
+      expect(readWorkspaceText(dir, "MEMORY.md")).toBe("old memory\n");
+      expect(readWorkspaceText(dir, "memory_summary.md")).toBe("old summary\n");
+      expect(isRecoveryPending(dir)).toBe(false);
+    } finally {
+      idx.consolidationRelease("workspace", "own-writer");
+      idx.close();
+    }
   });
 
   test("the apply fence stops writing when the lease is lost (ContentionError 后不写)", () => {

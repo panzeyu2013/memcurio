@@ -202,9 +202,9 @@ describe("planConsolidation", () => {
 });
 
 describe("syncArtifacts", () => {
-  test("writes raw_memories and summaries, deletes pruned ones", async () => {
+  test("writes raw_memories and summaries but defers pruned deletions to the commit outbox", async () => {
     await stageSession(dir, snapshot, new Provider(stage1({})));
-    // Prune the row first so its summary must be removed.
+    // Prune the row first so its summary is a plan deletion.
     const idx = await Index.create(indexDb(dir));
     try {
       idx.stageMarkDeleted(["test|s1"]);
@@ -213,9 +213,13 @@ describe("syncArtifacts", () => {
     }
     writeRolloutSummary(dir, "old.md", "stale recap\n");
     const plan = await planConsolidation(dir);
+    expect(plan.prunedArtifactRels).toContain("rollout_summaries/old.md");
     syncArtifactInputs(plan);
-    expect(rolloutSlugs(dir)).toEqual([]);
+    // R1T-1: the artifact sync must NOT unlink a plan-pruned summary before the
+    // provider runs; the commit drains it (archive + ledger) after COMMIT.
+    expect(rolloutSlugs(dir)).toEqual(["old.md"]);
     expect(readWorkspaceText(dir, "raw_memories.md")).toBe("# Raw Memories\n\nNo raw memories yet.\n");
+    expect(existsSync(join(dir, "memory", "rollout_summaries", "old.md"))).toBe(true);
     // Materializing inputs never advances the baseline: only a consolidation
     // commit does (Codex parity).
     expect(loadBaseline(dir)["raw_memories.md"]).toBeUndefined();
@@ -1499,6 +1503,128 @@ describe("A2 two-phase prune", () => {
       );
     } finally {
       idx.close();
+    }
+  });
+
+  test("R1T-1: a plan-pruned rollout summary survives a failing provider; nothing is staged or ledgered", async () => {
+    const artifactFilename = await seedRestoredRow("test|pruned-failure", { sourceUpdatedAt: daysAgo(400) });
+    writeRolloutSummary(dir, artifactFilename, "old recap body");
+    await addAdHocNote(dir, "trigger work", "remember");
+    const failing: ConsolidateProvider = {
+      name: "boom",
+      async consolidate(): Promise<ConsolidateResult> {
+        throw new Error("provider exploded");
+      },
+    };
+    await expect(runConsolidation(dir, failing, { execute: true })).rejects.toThrow(/provider exploded/);
+    // The artifact sync used to unlink this file BEFORE the provider, leaving
+    // "file gone, row pending, no audit" when the provider failed.
+    expect(existsSync(join(dir, "memory", "rollout_summaries", artifactFilename))).toBe(true);
+    expect(readWorkspaceText(dir, `rollout_summaries/${artifactFilename}`)).toBe("old recap body");
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.stageGet("test|pruned-failure")?.status).not.toBe("deleted");
+      expect(idx.pruneOutboxCount()).toBe(0);
+      expect(idx.pruneLedgerCount()).toBe(0);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("R1T-1: a successful run deletes a plan-pruned rollout summary through the outbox with an archive and ledger row", async () => {
+    const artifactFilename = await seedRestoredRow("test|pruned-success", { sourceUpdatedAt: daysAgo(400) });
+    writeRolloutSummary(dir, artifactFilename, "old recap body");
+    await addAdHocNote(dir, "trigger work", "remember");
+    await runConsolidation(dir, new RuleConsolidateProvider(), { execute: true });
+    const rel = `rollout_summaries/${artifactFilename}`;
+    expect(existsSync(join(dir, "memory", "rollout_summaries", artifactFilename))).toBe(false);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const entry = idx.pruneLedgerRecent(20).find((row) => row.rel === rel);
+      expect(entry).toBeDefined();
+      expect(entry?.archiveRel).not.toBeNull();
+      expect(readFileSync(join(dir, entry?.archiveRel ?? ""), "utf-8")).toBe("old recap body");
+      expect(idx.pruneOutboxCount()).toBe(0);
+      const pruneDone = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'prune.done'");
+      expect(pruneDone.some((row) => row.detail.includes("artifacts=1"))).toBe(true);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("R1T-2: keeping a citation to a plan-pruned summary rescues its row and file instead of failing the run", async () => {
+    const artifactFilename = await seedRestoredRow("test|rescued", { sourceUpdatedAt: daysAgo(400) });
+    writeRolloutSummary(dir, artifactFilename, "rescued recap");
+    await addAdHocNote(dir, "trigger work", "remember");
+    const keeping: ConsolidateProvider = {
+      name: "echo",
+      async consolidate(): Promise<ConsolidateResult> {
+        return {
+          edits: [{ rel: "MEMORY.md", content: handbookCiting("rescued", artifactFilename) }],
+          report: "kept the citation",
+          rejected: [],
+          completed: true,
+        };
+      },
+    };
+    // The pre-provider diff says the file is pruned; the post-provider keep-set
+    // says the model kept it. Validation used to throw "removed by this
+    // consolidation" and lose the whole run.
+    const run = await runConsolidation(dir, keeping, { execute: true });
+    expect(run.applied).toBe(true);
+    expect(readWorkspaceText(dir, "MEMORY.md")).toContain(`rollout_summaries/${artifactFilename}`);
+    expect(existsSync(join(dir, "memory", "rollout_summaries", artifactFilename))).toBe(true);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.stageGet("test|rescued")?.status).not.toBe("deleted");
+      expect(idx.pruneLedgerRecent(20).some((row) => row.rel === `rollout_summaries/${artifactFilename}`)).toBe(false);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("a symlinked prune candidate is reported failed, never deleted or ledgered (P2-10)", () => {
+    writeWorkspaceText(dir, "rollout_summaries/real.md", "real recap");
+    mkdirSync(join(dir, "memory", "rollout_summaries"), { recursive: true });
+    symlinkSync("real.md", join(dir, "memory", "rollout_summaries", "link.md"));
+    const outcome = deletePrunableResources(dir, ["rollout_summaries/link.md"], { generationId: "g" });
+    expect(outcome.failed).toHaveLength(1);
+    expect(outcome.deleted).toEqual([]);
+    expect(outcome.missing).toEqual([]);
+    // The symlink and its target are both untouched.
+    expect(existsSync(join(dir, "memory", "rollout_summaries", "link.md"))).toBe(true);
+    expect(readWorkspaceText(dir, "rollout_summaries/real.md")).toBe("real recap");
+  });
+
+  test("a commit with nothing to prune writes no prune.done receipt (P2-7)", async () => {
+    await addAdHocNote(dir, "trigger work", "remember");
+    await runConsolidation(dir, new RuleConsolidateProvider(), { execute: true });
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.rawAll<{ action: string }>("SELECT action FROM audit").map((row) => row.action)).not.toContain(
+        "prune.done",
+      );
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("a recovered outbox whose only rows are artifacts still audits prune.recovered (P2-8)", async () => {
+    await addAdHocNote(dir, "trigger work", "remember");
+    const idx = await Index.create(indexDb(dir));
+    try {
+      idx.pruneOutboxStage("crashed-artifacts", ["rollout_summaries/already-gone.md"]);
+    } finally {
+      idx.close();
+    }
+    await runConsolidation(dir, new RuleConsolidateProvider(), { execute: true });
+    const after = await Index.create(indexDb(dir));
+    try {
+      const recovered = after.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'prune.recovered'");
+      expect(recovered.some((row) => row.detail.includes("artifacts=1"))).toBe(true);
+      expect(after.pruneOutboxCount()).toBe(0);
+    } finally {
+      after.close();
     }
   });
 

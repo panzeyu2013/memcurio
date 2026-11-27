@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
@@ -346,6 +346,18 @@ describe("restore error paths", () => {
     recordHistoryEntry(root, "MEMORY.md", "restored\n", { origin: "prune" });
     mkdirSync(join(root, "memory", "MEMORY.md"));
     await expectRestoreError(planRestore(root, "MEMORY.md", "latest"), "current-unreadable");
+  });
+
+  test("refuses a symlinked current document instead of following its target (R1R-4)", async () => {
+    const root = store({ "raw_memories.md": "raw projection (machine rendered)\n" });
+    // resolveWorkspacePath realpaths the final component, so this link used to
+    // become the "current MEMORY.md": the CAS hash covered raw_memories.md and
+    // the restore wrote into it while the audit named MEMORY.md.
+    symlinkSync("raw_memories.md", join(root, "memory", "MEMORY.md"));
+    recordHistoryEntry(root, "MEMORY.md", "restored handbook\n", { origin: "prune" });
+    await expectRestoreError(planRestore(root, "MEMORY.md", "latest"), "current-unreadable");
+    expect(readWorkspaceText(root, "raw_memories.md")).toBe("raw projection (machine rendered)\n");
+    expect(lstatSync(join(root, "memory", "MEMORY.md")).isSymbolicLink()).toBe(true);
   });
 
   test("validates history writes and explicit source names", async () => {

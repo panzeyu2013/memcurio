@@ -17,6 +17,13 @@ export interface MemoryReadResult {
      *  Equal to `startLineNumber` only when the first returned line alone exceeds
      *  `maxTokens` (retry with a larger cap). */
     nextLineOffset?: number;
+    /** The content was WITHHELD by the injection scan: `content` is a
+     *  placeholder, never real memory. Callers that count reuse (usage)
+     *  telemetry must not count this read. */
+    blocked?: boolean;
+    /** Crash recovery is pending and `content` is a degradation placeholder, not
+     *  file content. Usage telemetry must not count this read either. */
+    degraded?: boolean;
 }
 /** List memory workspace entries under an optional path (codex
  *  memories/list semantics): directories and files, hidden entries and

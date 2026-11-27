@@ -10,6 +10,8 @@
  */
 import { Index } from "../core/db.js";
 import {
+  ADHOC_HARD_BYTES,
+  ADHOC_SOFT_BYTES,
   GROUP_COUNT_HARD,
   GROUP_COUNT_SOFT,
   GROUP_HARD_BYTES,
@@ -18,10 +20,11 @@ import {
   MEMORY_SOFT_BYTES,
   measureMemoryCapacity,
 } from "../core/capacity.js";
+import { ADHOC_GROUP } from "../core/consolidate.js";
+import { readLenientText } from "../core/lenient.js";
 import { indexDb } from "../core/paths.js";
 import { listMemory, readMemory } from "../core/read.js";
 import { searchMemory } from "../core/search.js";
-import { readWorkspaceText } from "../core/workspace.js";
 
 export interface SearchHit {
   rel: string;
@@ -53,29 +56,65 @@ export interface CapacityStatus {
   overSoft: boolean;
   overHard: boolean;
   softWarnings: string[];
+  /** The ad-hoc remember group is measured against its own ceiling (P2-1: the
+   *  status used to apply the 8KB Task-Group soft cap to it and reported a
+   *  spurious warning at 9KB). */
+  adhocBytes: number;
+  adhocSoftBytes: number;
+  adhocHardBytes: number;
+  adhocOverHard: boolean;
+  /** True when MEMORY.md exists but could not be read in full (oversized hand
+   *  edit): the numbers are a bounded approximation, not the whole file. */
+  unreadable: boolean;
+}
+
+/** The automatic consolidation trigger's parked state (blocked(capacity) /
+ *  recovery pending). Surfaced so a full store is visible to the user instead
+ *  of silently not applying remembers (review R1T-4). */
+export interface ConsolidationStatus {
+  /** Last parked kind written by the engine ("capacity", "internal", ...). */
+  kind?: string;
+  blocked: boolean;
+  retryAt?: string;
+  /** Remember notes the rule provider deferred at the ad hoc ceiling. */
+  deferredNotes: number;
 }
 
 export interface StatusResult {
   root: string;
   stage1: { pending: number; selected: number; deleted: number };
-  notes: { total: number; pending: number };
+  notes: { total: number; pending: number; deferred: number };
   extraction: { pending: number; processing: number; blocked: number; dead: number };
   auditCount: number;
   capacity: CapacityStatus;
+  consolidation: ConsolidationStatus;
 }
 
 /** Measure MEMORY.md for the state surface. An unreadable (e.g. oversized)
- *  handbook reports 0 bytes rather than failing the whole status call. */
+ *  handbook is measured leniently and flagged, never silently reported as 0
+ *  bytes (an oversized handbook used to look like an empty store). */
 function capacityStatus(root: string): CapacityStatus {
   let memory = "";
+  let unreadable = false;
+  let declaredBytes = 0;
   try {
-    memory = readWorkspaceText(root, "MEMORY.md");
+    const read = readLenientText(root, "MEMORY.md");
+    memory = read.text;
+    unreadable = read.truncated;
+    declaredBytes = read.bytes;
   } catch {
-    memory = "";
+    // Exists but no reader can serve it (directory/permission): report the
+    // capacity numbers as unknown-but-flagged rather than failing status.
+    unreadable = true;
   }
-  const measured = measureMemoryCapacity(memory);
+  const measured = measureMemoryCapacity(memory, "", { adhocHeader: ADHOC_GROUP });
+  // A truncated lenient read only saw head+tail; the on-disk size is the real
+  // byte count and is what the hard gate compares against.
+  const bytes = unreadable ? declaredBytes : measured.bytes;
+  const adhoc = measured.parse.groups.find((group) => group.adhoc);
+  const adhocBytes = adhoc?.bytes ?? 0;
   return {
-    bytes: measured.bytes,
+    bytes,
     softBytes: MEMORY_SOFT_BYTES,
     hardBytes: MEMORY_HARD_BYTES,
     groups: measured.groups,
@@ -84,8 +123,13 @@ function capacityStatus(root: string): CapacityStatus {
     groupCountSoft: GROUP_COUNT_SOFT,
     groupCountHard: GROUP_COUNT_HARD,
     overSoft: measured.soft.length > 0,
-    overHard: measured.bytes > MEMORY_HARD_BYTES,
+    overHard: bytes > MEMORY_HARD_BYTES,
     softWarnings: measured.soft,
+    adhocBytes,
+    adhocSoftBytes: ADHOC_SOFT_BYTES,
+    adhocHardBytes: ADHOC_HARD_BYTES,
+    adhocOverHard: adhocBytes > ADHOC_HARD_BYTES,
+    unreadable,
   };
 }
 
@@ -129,6 +173,9 @@ export async function status(root: string): Promise<StatusResult> {
     const stage1 = index.stageList();
     const notes = index.noteList();
     const jobs = index.extractionList();
+    const deferredNotes = Number.parseInt(index.metaGet("consolidation_deferred_notes") ?? "0", 10);
+    const kind = index.metaGet("consolidation_auto_kind");
+    const retryAt = index.metaGet("consolidation_auto_retry_at");
     return {
       root,
       stage1: {
@@ -136,7 +183,11 @@ export async function status(root: string): Promise<StatusResult> {
         selected: stage1.filter((row) => row.status === "selected").length,
         deleted: stage1.filter((row) => row.status === "deleted").length,
       },
-      notes: { total: notes.length, pending: notes.filter((note) => !note.applied).length },
+      notes: {
+        total: notes.length,
+        pending: notes.filter((note) => !note.applied).length,
+        deferred: Number.isFinite(deferredNotes) && deferredNotes > 0 ? deferredNotes : 0,
+      },
       extraction: {
         pending: jobs.filter((job) => job.status === "pending").length,
         processing: jobs.filter((job) => job.status === "processing").length,
@@ -145,6 +196,12 @@ export async function status(root: string): Promise<StatusResult> {
       },
       auditCount: index.auditCount(),
       capacity: capacityStatus(root),
+      consolidation: {
+        ...(kind !== undefined ? { kind } : {}),
+        blocked: kind === "capacity" || kind === "recovery",
+        ...(retryAt !== undefined ? { retryAt } : {}),
+        deferredNotes: Number.isFinite(deferredNotes) && deferredNotes > 0 ? deferredNotes : 0,
+      },
     };
   } finally {
     index.close();

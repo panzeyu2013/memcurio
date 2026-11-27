@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { artifactFilenameForId } from "./artifacts.js";
 import { DEFAULT_MAX_INJECT_TOKENS, evaluateSummary, preferNonGrowingSummary } from "./budget.js";
-import { applyGeneration, discardGeneration, GenerationConflictError, markGenerationCommitted, prepareGeneration, RecoveryPendingError, recoverPendingGenerations, } from "./generation.js";
+import { applyGeneration, discardGeneration, GenerationConflictError, markGenerationCommitted, prepareGeneration, RecoveryPendingError, recoverPendingGenerations, resolveConflictBundle, } from "./generation.js";
 import { ConsolidationContentionError, generationApplyFence, generationRecoveryOptions, generationScope, renderRawMemories, removeBlocksCitingOnly, RuleConsolidateProvider, withWorkspaceWriteLease, } from "./consolidate.js";
 import { atomicWrite } from "./transaction.js";
 import { diffWorkspace, listWorkspaceFiles, loadBaseline, readWorkspaceText } from "./workspace.js";
@@ -95,11 +95,10 @@ injectBudgetTokens) {
         // read the workspace it plans to delete from; if recovery cannot make the
         // store safe the purge aborts (review S2).
         try {
-            const recovery = recoverPendingGenerations(root, generationRecoveryOptions(idx));
+            const recovery = recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
             if (recovery.recovered.length > 0) {
                 idx.audit("recovery.generations", "-", recovery.recovered.join("; ").slice(0, 3_000));
             }
-            idx.metaDelete("recovery_pending");
         }
         catch (recoveryErr) {
             if (recoveryErr instanceof RecoveryPendingError) {
@@ -220,13 +219,11 @@ injectBudgetTokens) {
                     auditRows += idx.purgeAuditExact([sessionId]);
                     idx.metaSet("consolidation_generation", generation.id);
                     idx.metaSet("consolidation_generation_seq", String(generation.seq));
-                    idx.metaSet("recovery_pending", generation.id);
                     // Record the operation without re-introducing any purged identifier.
                     idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}`);
                 });
                 const committed = markGenerationCommitted(root, generation);
                 discardGeneration(root, committed.id);
-                idx.metaDelete("recovery_pending");
                 generationId = undefined;
                 return {
                     rolloutKey,
@@ -242,11 +239,22 @@ injectBudgetTokens) {
             catch (err) {
                 if (err instanceof GenerationConflictError) {
                     idx.audit("recovery.conflict", err.detail.rel, `parked ${err.detail.bundlePath}: ${err.detail.reason}`.slice(0, 3_000));
+                    // The purge generation was never committed (apply runs before the
+                    // transaction): converge the parked bundle so a hand edit cannot
+                    // leave the store degraded with a mixed generation (R1R-2/R1R-3).
+                    try {
+                        await resolveConflictBundle(root, err.detail.id, "rollback-to-before", {
+                            bundlePath: err.detail.bundlePath,
+                            actor: "purge",
+                        });
+                    }
+                    catch {
+                        // leave the bundle for the operator
+                    }
                 }
                 if (!(err instanceof ConsolidationContentionError)) {
                     try {
-                        recoverPendingGenerations(root, generationRecoveryOptions(idx));
-                        idx.metaDelete("recovery_pending");
+                        recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
                     }
                     catch {
                         // Keep the manifest and its degradation marker for the next
@@ -259,8 +267,7 @@ injectBudgetTokens) {
         finally {
             if (generationId) {
                 try {
-                    recoverPendingGenerations(root, generationRecoveryOptions(idx));
-                    idx.metaDelete("recovery_pending");
+                    recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
                 }
                 catch {
                     // Preserve the manifest for the next consolidation recovery.

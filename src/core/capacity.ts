@@ -310,9 +310,25 @@ export function shrinkSummaryIndexToBudget(summary: string, maxTokens: number): 
     .slice(idx)
     .split("\n")
     .slice(1);
+  // Only ENGINE-style routing bullets are droppable: "- <group>: see
+  // MEMORY.md ...", the collapsed "- older topics ..." tail and the empty
+  // placeholder. A model-written topic index ("- Payments: ...") is hand
+  // knowledge in the injected summary and must never be trimmed as capacity
+  // filler (review P2-4: this used to drop any "- " line).
+  const isEngineRoutingLine = (line: string): boolean => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("- ")) {
+      return false;
+    }
+    return (
+      trimmed.includes("see MEMORY.md") ||
+      trimmed.startsWith("- (no memory yet") ||
+      trimmed.startsWith("- older topics")
+    );
+  };
   const bullets: number[] = [];
   for (let i = 0; i < tailLines.length; i += 1) {
-    if ((tailLines[i] ?? "").trim().startsWith("- ")) {
+    if (isEngineRoutingLine(tailLines[i] ?? "")) {
       bullets.push(i);
     }
   }

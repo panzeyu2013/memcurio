@@ -15,6 +15,7 @@ export declare function integrationSearch(root: string, query: string, topK?: nu
     trackUsage?: boolean;
     isPaused?: () => boolean;
 }): Promise<{
+    truncated?: boolean | undefined;
     hits: {
         content: string;
         rel: string;
@@ -96,7 +97,12 @@ export declare function integrationContext(root: string, budgetTokens?: number):
 /** Native citation telemetry: register the structured refs a `memory_cite`
  *  tool call carries (memory-file locators and/or bare rollout ids) and audit
  *  the outcome. Returns the rollout keys actually counted (unknown refs are
- *  dropped by registerMemoryUsage). */
+ *  dropped by registerMemoryUsage). `MEMORY.md:l-l` / `MEMORY.md` entries are
+ *  expanded to the Task Group blocks they cover here as well, so a caller
+ *  outside the plugin's own memory_cite handler (a host integration, a future
+ *  tool) counts the block provenance instead of a key registerMemoryUsage
+ *  would drop as a bare workspace path. The 8-block per-call cap still bounds
+ *  one broad citation. */
 export declare function integrationCite(root: string, refs: readonly string[], options?: {
     isPaused?: () => boolean;
 }): Promise<{

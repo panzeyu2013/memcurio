@@ -40,6 +40,13 @@ export interface MemoryReadResult {
    *  Equal to `startLineNumber` only when the first returned line alone exceeds
    *  `maxTokens` (retry with a larger cap). */
   nextLineOffset?: number;
+  /** The content was WITHHELD by the injection scan: `content` is a
+   *  placeholder, never real memory. Callers that count reuse (usage)
+   *  telemetry must not count this read. */
+  blocked?: boolean;
+  /** Crash recovery is pending and `content` is a degradation placeholder, not
+   *  file content. Usage telemetry must not count this read either. */
+  degraded?: boolean;
 }
 
 /** Resolve a workspace-relative memory path the codex way: no parent/root
@@ -166,6 +173,7 @@ export async function readMemory(
       startLineNumber: Math.max(1, opts.lineOffset ?? 1),
       content: RECOVERY_PENDING_READ,
       truncated: true,
+      degraded: true,
     };
   }
   const resolved = resolveStrictPath(root, opts.path);
@@ -280,6 +288,7 @@ export async function readMemory(
       startLineNumber: start,
       content: "(memcurio memory read blocked by injection scan)",
       truncated: true,
+      blocked: true,
     };
   }
   return {

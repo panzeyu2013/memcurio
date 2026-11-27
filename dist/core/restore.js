@@ -32,7 +32,7 @@ import { loadConfig } from "./config.js";
 import { withWorkspaceWriteLease } from "./consolidate.js";
 import { Index } from "./db.js";
 import { inspectGenerationManifests, isRecoveryPending, readRecoveryPending, unresolvedConflictBundles } from "./generation.js";
-import { configPath, indexDb, resolveWorkspacePath } from "./paths.js";
+import { configPath, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
 import { atomicWrite } from "./transaction.js";
 import { utf8ByteLength } from "./utf8.js";
@@ -524,18 +524,22 @@ function collectBlockers(root) {
     return { blockers, kind };
 }
 function readCurrentSnapshot(root, rel) {
-    let path;
-    try {
-        path = resolveWorkspacePath(root, rel);
-    }
-    catch (err) {
-        throw new RestoreError("current-unreadable", `current ${rel} path is unsafe: ${String(err)}`);
-    }
+    // Resolve LEXICALLY first (`memory/<rel>`), never through the realpath helper:
+    // resolveWorkspacePath follows a symlinked final component, so a hand-placed
+    // `MEMORY.md -> raw_memories.md` link would be accepted as "the current
+    // MEMORY.md", the CAS hash would be computed on its target and the restore
+    // write would land in raw_memories.md while the audit named MEMORY.md (review
+    // R1R-4). The generation protocol never follows a symlinked target either:
+    // park it as unreadable so the operator has to remove the link first.
+    const lexical = join(memoryWorkspace(root), rel);
     let present;
     try {
-        const stat = lstatSync(path);
+        const stat = lstatSync(lexical);
         present = true;
-        if (!stat.isFile() && !stat.isSymbolicLink()) {
+        if (stat.isSymbolicLink()) {
+            throw new RestoreError("current-unreadable", `current ${rel} is a symlink (never followed)`);
+        }
+        if (!stat.isFile()) {
             throw new RestoreError("current-unreadable", `current ${rel} is not a regular file`);
         }
     }

@@ -8,7 +8,7 @@ import { renderMemoryContext, renderReadPathInstructions } from "./core/inject.j
 import { ensureLayout, indexDb } from "./core/paths.js";
 import { listMemory, readMemory } from "./core/read.js";
 import { redactSecrets } from "./core/sanitize.js";
-import { registerMemoryUsage, searchMemory } from "./core/search.js";
+import { registerMemoryUsage, resolveCitationUsage, searchMemory, usageRefsOfPlan } from "./core/search.js";
 export { clearRecoveryConflict, GenerationConflictError, hasPendingRecovery, inspectConflictBundles, inspectGenerationManifests, isRecoveryPending, readRecoveryPending, RecoveryPendingError, recoverPendingGenerations, unresolvedConflictBundles, } from "./core/generation.js";
 export { recoverWorkspaceState } from "./core/consolidate.js";
 // A8 restore surface. Restore reuses the generation-recovery helpers above
@@ -41,6 +41,9 @@ export async function integrationSearch(root, query, topK = 10, options = {}) {
                 content: hit.content.length > 500 ? `${hit.content.slice(0, 500)}…` : hit.content,
             })),
             blocked: result.blocked,
+            // A per-call scan-budget cutoff is surfaced, not swallowed: the model can
+            // narrow the query instead of trusting a silently partial answer.
+            ...(result.truncated === undefined ? {} : { truncated: result.truncated }),
         };
     });
 }
@@ -143,12 +146,18 @@ export async function integrationContext(root, budgetTokens) {
 /** Native citation telemetry: register the structured refs a `memory_cite`
  *  tool call carries (memory-file locators and/or bare rollout ids) and audit
  *  the outcome. Returns the rollout keys actually counted (unknown refs are
- *  dropped by registerMemoryUsage). */
+ *  dropped by registerMemoryUsage). `MEMORY.md:l-l` / `MEMORY.md` entries are
+ *  expanded to the Task Group blocks they cover here as well, so a caller
+ *  outside the plugin's own memory_cite handler (a host integration, a future
+ *  tool) counts the block provenance instead of a key registerMemoryUsage
+ *  would drop as a bare workspace path. The 8-block per-call cap still bounds
+ *  one broad citation. */
 export async function integrationCite(root, refs, options = {}) {
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
     return withIndex(root, async (index) => {
-        const counted = await registerMemoryUsage(root, refs, { isPaused: options.isPaused });
+        const plan = resolveCitationUsage(root, refs);
+        const counted = await registerMemoryUsage(root, usageRefsOfPlan(plan), { isPaused: options.isPaused });
         if (options.isPaused?.())
             throw new Error("memcurio: memory is disabled for this workspace");
         index.audit("integration.cite", "-", `${refs.length} ref(s) -> ${counted.length} counted`);

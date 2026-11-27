@@ -12,6 +12,7 @@ import {
   resolveMemoryUsage,
   searchMemory,
 } from "../src/core/search.js";
+import { integrationCite } from "../src/api.js";
 import { ensureLayout } from "../src/core/paths.js";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
 import { Index } from "../src/core/db.js";
@@ -310,6 +311,21 @@ describe("A6 top-K and lenient scan", () => {
       idx.close();
     }
   });
+
+  test("an exhausted per-call scan budget is surfaced and audited, not silent (P2)", async () => {
+    writeWorkspaceText(dir, "skills/a/SKILL.md", "- budget-token alpha\n");
+    writeWorkspaceText(dir, "skills/b/SKILL.md", "- budget-token beta\n");
+    const { hits, truncated } = await searchMemory(dir, "budget-token", 10, { maxScanBytes: 1 });
+    expect(truncated).toBe(true);
+    expect(hits).toHaveLength(0);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const row = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='warn.search_skip'")[0];
+      expect(row?.detail).toContain("scan budget");
+    } finally {
+      idx.close();
+    }
+  });
 });
 
 describe("A4 MEMORY.md block usage resolution", () => {
@@ -382,5 +398,48 @@ describe("A4 MEMORY.md block usage resolution", () => {
     const plan = resolveMemoryUsage(dir, [{ rel: "MEMORY.md" }]);
     expect(plan.blocks).toHaveLength(8);
     expect(plan.droppedBlocks).toBe(4);
+  });
+
+  test("integrationCite expands MEMORY.md citations for callers outside the plugin (P2)", async () => {
+    const artifactFilename = artifactFilenameForId(artifactIdForRolloutKey("test|cite-block"));
+    writeRolloutSummary(dir, artifactFilename, "cited fact\n");
+    const idx = await Index.create(indexDb(dir));
+    try {
+      idx.stageUpsert({
+        rolloutKey: "test|cite-block",
+        rawMemory: "x",
+        rolloutSummary: "y",
+        rolloutSlug: "cite-block",
+        sourceUpdatedAt: "2026-08-10T00:00:00.000Z",
+      });
+    } finally {
+      idx.close();
+    }
+    writeWorkspaceText(
+      dir,
+      "MEMORY.md",
+      [
+        "# Task Group: cited",
+        "",
+        "- cited fact",
+        "",
+        "### rollout_summary_files",
+        "",
+        "- rollout_summaries/" + artifactFilename,
+        "",
+      ].join("\n"),
+    );
+    // A non-plugin caller cites the MEMORY.md line range (not the rollout file):
+    // the api expands it to the block's provenance instead of dropping it.
+    const result = await integrationCite(dir, ["MEMORY.md:3-3"]);
+    expect(result.counted).toEqual(["test|cite-block"]);
+    const check = await Index.create(indexDb(dir));
+    try {
+      expect(check.stageGet("test|cite-block")?.usageCount).toBe(1);
+    } finally {
+      check.close();
+    }
+    // The derived summary still never counts as reuse.
+    expect((await integrationCite(dir, ["memory_summary.md:1"])).counted).toEqual([]);
   });
 });

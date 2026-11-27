@@ -19,6 +19,8 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { addAdHocNote } from "../src/core/adhoc.js";
+import { RuleConsolidateProvider, runConsolidation } from "../src/core/consolidate.js";
 import { Index } from "../src/core/db.js";
 import { isRecoveryPending, prepareGeneration, readRecoveryPending } from "../src/core/generation.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
@@ -267,6 +269,44 @@ console.log(JSON.stringify(outcome));
     // The committed generation was finished, not rolled back.
     expect(existsSync(join(dir, "state", "consolidation", committed.id ?? ""))).toBe(false);
     expect((await storeGeneration()).id).toBe(committed.id);
+  }, 40_000);
+
+  test("R1R-1: SIGKILL after the artifact sync apply -> rollback, never a committed-without-marker block", async () => {
+    const result = await crashChild(
+      `${prelude()}
+const { syncArtifacts, withWorkspaceWriteLease, generationScope, generationRecoveryOptions } = await import(${JSON.stringify(CONSOLIDATE)});
+const plan = { selected: [], pruned: [], artifacts: { "raw_memories.md": ${JSON.stringify("# Raw Memories\n\nmerged projection\n")} }, notes: [], diff: [], preview: "p", changed: true };
+await withWorkspaceWriteLease(root, (idx, renew, owner) => {
+  syncArtifacts(root, plan, generationScope(idx, owner), generationRecoveryOptions(idx));
+});
+console.log("survived sync");
+`,
+      "after-apply",
+    );
+    expect(result.signal).toBe("SIGKILL");
+    expect(isRecoveryPending(dir)).toBe(true);
+    // The artifact sync has no SQLite commit of its own: a "committed" manifest
+    // it cannot authenticate used to block recovery forever (review R1R-1).
+    expect(readRecoveryPending(dir)?.stage).toBe("prepared");
+    expect(readWorkspaceText(dir, "raw_memories.md")).toBe("# Raw Memories\n\nmerged projection\n");
+    // A fresh process rolls the artifact side back (artifacts are recomputable).
+    // The crashed writer's lease is a zombie until the TTL, so expire it exactly
+    // like the next sweep does.
+    await expireWorkspaceLease();
+    const stdout = await runChild(`${prelude()}
+const outcome = await (await import(${JSON.stringify(CONSOLIDATE)})).recoverWorkspaceState(root, { reason: "adoption" });
+console.log(JSON.stringify(outcome));
+`);
+    const outcome = JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}") as { status: string; conflicts: string[] };
+    expect(outcome.status).toBe("recovered");
+    expect(outcome.conflicts).toEqual([]);
+    expect(readWorkspaceText(dir, "raw_memories.md")).toBe("");
+    expect(isRecoveryPending(dir)).toBe(false);
+    // Not wedged: a normal consolidation converges instead of reporting
+    // "committed-without-authenticated-marker".
+    await addAdHocNote(dir, "a remembered fact", "remember");
+    await runConsolidation(dir, new RuleConsolidateProvider(), { execute: true });
+    expect(readWorkspaceText(dir, "MEMORY.md")).toContain("a remembered fact");
   }, 40_000);
 
   test("T12: SIGKILL during recovery -> the next pass converges", async () => {

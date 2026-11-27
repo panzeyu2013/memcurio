@@ -364,8 +364,13 @@ export async function searchMemory(
   root: string,
   query: string,
   topK: number,
-  opts: { trackUsage?: boolean; isPaused?: () => boolean } = {},
-): Promise<{ hits: MemoryHit[]; blocked: number }> {
+  opts: {
+    trackUsage?: boolean;
+    isPaused?: () => boolean;
+    /** Internal/testing override of the per-call scan budget. */
+    maxScanBytes?: number;
+  } = {},
+): Promise<{ hits: MemoryHit[]; blocked: number; truncated?: boolean }> {
   const limit = clampSearchTopK(topK);
   const hits: MemoryHit[] = [];
   let blocked = 0;
@@ -400,6 +405,8 @@ export async function searchMemory(
   let lineCount = 0;
   let scannedBytes = 0;
   const skipped: string[] = [];
+  const maxScanBytes = opts.maxScanBytes ?? MAX_SEARCH_SCAN_BYTES;
+  let scanCapped = false;
   const scan = (rel: string, text: string, pending: boolean): void => {
     const lines = text.split("\n");
     for (let i = 0; i < lines.length; i++) {
@@ -446,10 +453,15 @@ export async function searchMemory(
       skipped.push(`${rel} (unreadable)`);
       continue;
     }
-    scannedBytes += text.length;
-    if (scannedBytes > MAX_SEARCH_SCAN_BYTES) {
+    if (scannedBytes + text.length > maxScanBytes) {
+      // The per-call scan budget is exhausted. Stop BEFORE scanning this file
+      // and record it in the same audit row as the skipped/unreadable entries,
+      // so a truncated answer is visible instead of silently partial.
+      skipped.push(`${rel} (scan budget ${String(scannedBytes)}B of ${String(maxScanBytes)}B)`);
+      scanCapped = true;
       break;
     }
+    scannedBytes += text.length;
     scan(rel, text, false);
   }
   // Unapplied ad-hoc notes are searchable too: a note the agent just wrote
@@ -544,13 +556,19 @@ export async function searchMemory(
     }
     if (locators.length > 0) {
       const plan = resolveMemoryUsage(root, locators);
-      await registerMemoryUsage(root, usageRefsOfPlan(plan), { isPaused: opts.isPaused });
+      // Telemetry is evidence, not the answer: a busy store loses one usage
+      // tick, never the search results the model asked for.
+      try {
+        await registerMemoryUsage(root, usageRefsOfPlan(plan), { isPaused: opts.isPaused });
+      } catch {
+        void 0;
+      }
     }
   }
   if (skipped.length > 0) {
     await auditSearchSkips(root, skipped);
   }
-  return { hits, blocked };
+  return { hits, blocked, ...(scanCapped ? { truncated: true } : {}) };
 }
 
 /** Unicode ranges whose scripts have no word separators (Han, kana, Hangul).

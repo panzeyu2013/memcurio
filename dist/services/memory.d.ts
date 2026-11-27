@@ -26,6 +26,27 @@ export interface CapacityStatus {
     overSoft: boolean;
     overHard: boolean;
     softWarnings: string[];
+    /** The ad-hoc remember group is measured against its own ceiling (P2-1: the
+     *  status used to apply the 8KB Task-Group soft cap to it and reported a
+     *  spurious warning at 9KB). */
+    adhocBytes: number;
+    adhocSoftBytes: number;
+    adhocHardBytes: number;
+    adhocOverHard: boolean;
+    /** True when MEMORY.md exists but could not be read in full (oversized hand
+     *  edit): the numbers are a bounded approximation, not the whole file. */
+    unreadable: boolean;
+}
+/** The automatic consolidation trigger's parked state (blocked(capacity) /
+ *  recovery pending). Surfaced so a full store is visible to the user instead
+ *  of silently not applying remembers (review R1T-4). */
+export interface ConsolidationStatus {
+    /** Last parked kind written by the engine ("capacity", "internal", ...). */
+    kind?: string;
+    blocked: boolean;
+    retryAt?: string;
+    /** Remember notes the rule provider deferred at the ad hoc ceiling. */
+    deferredNotes: number;
 }
 export interface StatusResult {
     root: string;
@@ -37,6 +58,7 @@ export interface StatusResult {
     notes: {
         total: number;
         pending: number;
+        deferred: number;
     };
     extraction: {
         pending: number;
@@ -46,6 +68,7 @@ export interface StatusResult {
     };
     auditCount: number;
     capacity: CapacityStatus;
+    consolidation: ConsolidationStatus;
 }
 /** Search the memory workspace (redacted, injection-filtered, 500-char
  *  truncated hits). Workbench previews opt out of usage telemetry

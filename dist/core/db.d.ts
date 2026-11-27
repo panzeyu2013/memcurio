@@ -184,6 +184,11 @@ export declare class Index {
     }): boolean;
     pruneLedgerHas(generationId: string, rel: string): boolean;
     pruneLedgerCount(): number;
+    /** Bound the ledger like the audit table (review P2-6): every physical
+     *  deletion appends a row forever otherwise. Oldest rows are dropped beyond
+     *  `maxRows`; a batch of 255 recent rows is kept as the steady-state slack so
+     *  this never runs on every insert. */
+    pruneLedgerPrune(maxRows?: number): number;
     pruneLedgerRecent(limit?: number): PruneLedgerRow[];
     noteAdd(n: {
         id: string;

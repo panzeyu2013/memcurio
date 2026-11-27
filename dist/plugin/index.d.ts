@@ -94,7 +94,7 @@ interface SessionRuntime {
      *  window (the INIT-window semantics are unchanged). */
     emptySummaryFingerprint?: string;
     /** A11: header-derived subagent classification (feature-detected; false when
-     *  the host does not publish parentSession/delegationDepth/origin). */
+     *  the host does not publish origin/delegationDepth). */
     isSubagent: boolean;
     /** A4 per-turn usage de-duplication: a MEMORY.md block and its rollout refs
      *  count once per turn even when search + read + cite all mention them. */
@@ -102,12 +102,22 @@ interface SessionRuntime {
         blocks: Set<string>;
         refs: Set<string>;
     };
-    /** A10 per-context-window write approval. A decision is reused for the rest
-     *  of the window in once-per-window mode and never across windows; an
-     *  in-flight ask is shared so concurrent writes cannot double-prompt. */
+    /** A10 per-context-window write approval. In once-per-window mode a decision
+     *  spans the rest of the window and never crosses into the next one. A grant
+     *  is scoped to the KIND the host approved (host grants apply only to the
+     *  requested action), so it can never authorize a different write action; an
+     *  in-flight ask is shared only by concurrent writes of that same kind. */
     writeApproval: {
-        state?: "granted" | "denied";
-        inFlight?: Promise<"granted" | "denied" | "unavailable">;
+        window?: {
+            state: "granted";
+            kind: MemoryWriteKind;
+        } | {
+            state: "denied";
+        };
+        inFlight?: {
+            kind: MemoryWriteKind;
+            decision: Promise<"granted" | "denied" | "unavailable">;
+        };
     };
     route?: {
         provider: string;
@@ -142,12 +152,25 @@ export declare const MEMCURIO_READ_PATH_ORDER = 2950;
  *  system-prompt update by this name instead of shipping the whole prompt, so
  *  the browser half's GUIDE_SECTION_NAME must carry the same string. */
 export declare const MEMCURIO_READ_PATH_SECTION = "memcurio-read-path";
-/** A11: is this session a subagent child? Feature-detects the durable header
- *  fields the host publishes (0.2.x SessionHeader): origin "subagent",
- *  delegationDepth > 0, or a parentSession link. A fork without any of those is
- *  NOT classified as a subagent (ordinary forks share the parent's memory
- *  budget and extraction policy). */
+/** A11: is this session a subagent child? Feature-detects the durable
+ *  classification the host publishes (0.2.x SessionHeader): origin "subagent"
+ *  or delegationDepth > 0. A bare `parentSession` link is deliberately NOT
+ *  evidence — the host documents that presence alone does not classify a
+ *  Session as a subagent (ordinary forks may retain their source id), and
+ *  misclassifying one would quarter its injection budget, fail-close its
+ *  destructive writes and skip its extraction. Ordinary forks therefore keep
+ *  the parent's budget and extraction policy. */
 export declare function isSubagentSession(session: Session): boolean;
+/** One once-per-window approval decision. A host grant names the action it
+ *  was asked for (`memory_remember:<kind>`), so a granted window is reusable
+ *  only for a repeat of that same kind; a denial closes the window for every
+ *  write. */
+export type WriteApprovalWindow = {
+    state: "granted";
+    kind: "remember" | "forget" | "update";
+} | {
+    state: "denied";
+};
 /** A10 write-approval policy inputs (pure; exported for the policy-table tests). */
 export interface WriteApprovalFacts {
     mode: WriteApprovalMode;
@@ -156,7 +179,7 @@ export interface WriteApprovalFacts {
     hasChannel: boolean;
     policy: "ask" | "never";
     isSubagent: boolean;
-    windowState?: "granted" | "denied";
+    window?: WriteApprovalWindow;
 }
 /** A10 closed verdict for one memory write. */
 export type WriteApprovalVerdict = {
@@ -176,14 +199,16 @@ export type WriteApprovalVerdict = {
  * writes its own audit row. Destructive forget/update writes fail closed
  * unless an interactive answerer approved them — absence of a channel is NOT
  * permission, and the self-written audit is evidence, never an approval. An
- * explicit denial keeps that window closed for destructive writes.
+ * explicit denial keeps that window closed for every write; a granted window
+ * covers only a repeat of the kind the host was asked to approve.
  */
 export declare function writeApprovalVerdict(facts: WriteApprovalFacts): WriteApprovalVerdict;
 /** A4: turn a resolved usage plan into the refs this call may count, enforcing
  *  the per-turn de-duplication (same block/rollout once per turn) and the
- *  per-call caps (8 blocks, 8 citations per block, 32 refs overall). The turn
+ *  per-CALL caps (8 blocks, 8 citations per block, 32 refs overall). The turn
  *  sets are MARKED here, so a later cite in the same turn cannot double-count a
- *  block a search/read already counted. */
+ *  block a search/read already counted; the caps count this call's additions
+ *  only, so a broad second call in the same turn still gets its own window. */
 export declare function collectUsageRefs(runtime: SessionRuntime, plan: MemoryUsagePlan): string[];
 /** One memory note kind (mirrors AdHocNote["kind"] without importing core). */
 export type MemoryWriteKind = "remember" | "forget" | "update";

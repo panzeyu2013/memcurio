@@ -6,7 +6,9 @@
  * tests cover the pure table plus the host integration: never / no-channel /
  * subagent / nested subagent / concurrent windows, and the destructive
  * forget-update fail-closed rule (absence of an approval channel is NOT
- * permission; audit rows are evidence, never approval).
+ * permission; audit rows are evidence, never approval). A once-per-window
+ * grant is scoped to the host-requested action (kind), so additive consent
+ * can never be replayed for a destructive write.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
@@ -143,11 +145,15 @@ describe("A10 writeApprovalVerdict policy table", () => {
       { ...destructive, policy: "never" as const },
       { ...destructive, isSubagent: true },
       { ...destructive, mode: "off" as const },
-      { ...destructive, windowState: "denied" as const },
+      { ...destructive, window: { state: "denied" as const } },
     ]) {
       expect(plugin.writeApprovalVerdict(facts).decision).toBe("reject");
     }
-    expect(plugin.writeApprovalVerdict({ ...destructive, windowState: "granted" }).decision).toBe("allow");
+    // A once-per-window grant is scoped to the requested action: it may cover
+    // a repeat of its own kind, never a different write.
+    expect(plugin.writeApprovalVerdict({ ...destructive, window: { state: "granted", kind: "forget" } }).decision).toBe("allow");
+    expect(plugin.writeApprovalVerdict({ ...destructive, window: { state: "granted", kind: "update" } }).decision).toBe("ask");
+    expect(plugin.writeApprovalVerdict({ ...destructive, window: { state: "granted", kind: "remember" } }).decision).toBe("ask");
     expect(plugin.writeApprovalVerdict({ ...destructive, mode: "always" }).decision).toBe("ask");
     expect(plugin.writeApprovalVerdict({ ...base, kind: "update", mode: "once-per-window" }).decision).toBe("ask");
   });
@@ -202,28 +208,80 @@ describe("A10 approval integration", () => {
     await h.dispose();
   });
 
-  test("ask + allow: destructive write needs one host grant per window", async () => {
+  test("a once-per-window grant covers its own action only, never a different write", async () => {
     const h = await setup("approval-grant", { answer: () => "allowed-once" });
     h.openTurn();
     const first = await h.exec("forget");
     expect(first.isError).toBe(false);
     expect(h.asked).toEqual(["memory_remember:forget"]);
-    // Same window: the cached grant is reused, no second prompt.
-    expect((await h.exec("update")).isError).toBe(false);
+    // Same window AND same action: the cached grant is reused, no second prompt.
+    expect((await h.exec("forget")).isError).toBe(false);
     expect(h.asked).toHaveLength(1);
+    // A different destructive action is a different host request
+    // (memory_remember:update): the grant may not authorize it.
+    expect((await h.exec("update")).isError).toBe(false);
+    expect(h.asked).toEqual(["memory_remember:forget", "memory_remember:update"]);
     // A new context window starts a new cadence: the host is asked again.
     await h.newWindow();
     expect((await h.exec("forget")).isError).toBe(false);
-    expect(h.asked).toHaveLength(2);
+    expect(h.asked).toHaveLength(3);
     const idx = await Index.create(indexDb(h.root));
     try {
-      expect(idx.noteList().map((note) => note.kind)).toEqual(["forget", "update", "forget"]);
+      expect(idx.noteList().map((note) => note.kind)).toEqual(["forget", "forget", "update", "forget"]);
     } finally {
       idx.close();
     }
     await h.dispose();
   });
 
+  test("a granted additive remember never authorizes a later destructive forget (R1P-1)", async () => {
+    const h = await setup("approval-kind-reuse", { answer: () => "allowed-once" });
+    h.openTurn();
+    // Additive remember asks and is granted; the host grant names
+    // memory_remember:remember, NOT a blanket permission for memory writes.
+    expect((await h.exec("remember")).isError).toBe(false);
+    expect(h.asked).toEqual(["memory_remember:remember"]);
+    // The destructive forget must ask for its OWN action instead of reusing
+    // the remember grant (this used to slip through without a second prompt).
+    expect((await h.exec("forget")).isError).toBe(false);
+    expect(h.asked).toEqual(["memory_remember:remember", "memory_remember:forget"]);
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      const kinds = idx.noteList().map((note) => note.kind);
+      expect(kinds).toContain("remember");
+      expect(kinds).toContain("forget");
+    } finally {
+      idx.close();
+    }
+    await h.dispose();
+  });
+
+  test("concurrent additive and destructive writes do not share one host prompt", async () => {
+    const h = await setup("approval-kind-single-flight", {
+      answer: () => new Promise<string>((resolve) => setTimeout(() => resolve("allowed-once"), 20)),
+    });
+    h.openTurn();
+    const [remember, forget] = await Promise.all([h.exec("remember"), h.exec("forget")]);
+    expect(remember.isError).toBe(false);
+    expect(forget.isError).toBe(false);
+    // Different requested actions cannot share an in-flight decision, so each
+    // write gets the prompt its own action requires.
+    expect(h.asked.slice().sort()).toEqual(["memory_remember:forget", "memory_remember:remember"]);
+    await h.dispose();
+  });
+
+  test("an ordinary fork (parentSession only) is not fail-closed as a subagent (R1P-2)", async () => {
+    const h = await setup("approval-fork", {
+      answer: () => "allowed-once",
+      headerMeta: { parentSession: "parent-session" },
+    });
+    h.openTurn();
+    // A fork carrying only its source id is NOT a subagent: it keeps the
+    // interactive channel and asks normally instead of failing closed.
+    expect((await h.exec("forget")).isError).toBe(false);
+    expect(h.asked).toEqual(["memory_remember:forget"]);
+    await h.dispose();
+  });
   test("explicit denial fails the write and keeps the window closed", async () => {
     const h = await setup("approval-denied", { answer: () => "rejected" });
     h.openTurn();

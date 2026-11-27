@@ -1278,5 +1278,55 @@ describe("prune outbox and ledger (A2)", () => {
       second.close();
     }
   });
+
+  test("the ledger is bounded like the audit table (P2-6)", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      for (let i = 0; i < 400; i += 1) {
+        idx.pruneLedgerRecord({ generationId: `gen-${String(i)}`, rel: `rollout_summaries/${String(i)}.md`, bytes: i });
+      }
+      expect(idx.pruneLedgerCount()).toBe(400);
+      // Below the cap: nothing removed.
+      expect(idx.pruneLedgerPrune(300)).toBe(0);
+      expect(idx.pruneLedgerCount()).toBe(400);
+      // Above the cap: oldest rows go, the most recent survive.
+      const removed = idx.pruneLedgerPrune(100);
+      expect(removed).toBeGreaterThanOrEqual(400 - 100 - 255);
+      expect(idx.pruneLedgerCount()).toBeLessThanOrEqual(100);
+      expect(idx.pruneLedgerHas("gen-399", "rollout_summaries/399.md")).toBe(true);
+      expect(idx.pruneLedgerHas("gen-0", "rollout_summaries/0.md")).toBe(false);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("the keep-set resolution is one batched lookup, not N+1 (P2-5)", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      const filenames: string[] = [];
+      for (let i = 0; i < 5; i += 1) {
+        const artifactFilename = artifactFilenameForId(artifactIdForRolloutKey(`batch|${String(i)}`));
+        idx.stageRestore({
+          rolloutKey: `batch|${String(i)}`,
+          rawMemory: "raw",
+          rolloutSummary: "summary",
+          rolloutSlug: `batch-${String(i)}`,
+          sourceUpdatedAt: daysAgo(1),
+          checkpointRank: 1,
+          checkpointSourceEvent: "session_end",
+          generatedAt: daysAgo(1),
+          lastUsage: null,
+          usageCount: 0,
+          status: "pending",
+        });
+        filenames.push(artifactFilename);
+      }
+      const keys = idx.stageKeysForArtifactFilenames([...filenames, "unknown-row.md", filenames[0] as string]);
+      expect(keys.sort()).toEqual(["batch|0", "batch|1", "batch|2", "batch|3", "batch|4"]);
+      expect(idx.stageKeysForArtifactFilenames([])).toEqual([]);
+    } finally {
+      idx.close();
+    }
+  });
 });
 

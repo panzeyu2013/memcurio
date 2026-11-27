@@ -13,10 +13,12 @@ import {
   readRecoveryPending,
   RecoveryPendingError,
   recoverPendingGenerations,
+  resolveConflictBundle,
   unresolvedConflictBundles,
 } from "../src/core/generation.js";
+import { Index } from "../src/core/db.js";
 import type { GenerationRecoveryOptions, GenerationRecoveryResult, GenerationScope } from "../src/core/generation.js";
-import { ensureLayout } from "../src/core/paths.js";
+import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { readWorkspaceText, writeWorkspaceText } from "../src/core/workspace.js";
 
 let root: string;
@@ -412,5 +414,95 @@ describe("generation content guard", () => {
     expect(readFileSync(outside, "utf-8")).toBe("outside\n");
     expect(unresolvedConflictBundles(root)).toHaveLength(1);
     clearRecoveryConflict(root, generation.id);
+  });
+});
+describe("conflict resolution (R1R-2)", () => {
+  const CONFLICT_ID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+  function stageConflictingGeneration(): void {
+    writeWorkspaceText(root, "MEMORY.md", "old memory\n");
+    writeWorkspaceText(root, "memory_summary.md", "old summary\n");
+    const generation = prepareGeneration(
+      root,
+      CONFLICT_ID,
+      { "MEMORY.md": snapshot(true, "old memory\n"), "memory_summary.md": snapshot(true, "old summary\n") },
+      { "MEMORY.md": snapshot(true, "new memory\n"), "memory_summary.md": snapshot(true, "new summary\n") },
+      {},
+      {},
+      scope(2),
+    );
+    // Targets sort by their "kind/rel" label, so memory_summary.md is applied
+    // first and the hand edit on MEMORY.md parks the generation mid-apply (the
+    // exact mixed generation review R1R-2 probe D reproduced).
+    writeWorkspaceText(root, "MEMORY.md", "hand memory\n");
+    expect(() => applyGeneration(root, generation, "after")).toThrow(GenerationConflictError);
+  }
+
+  test("rollback-to-before converges a mid-apply hand edit: applied side undone, hand edit kept, block cleared", async () => {
+    root = mkdtempSync(join("/tmp", "memcurio-generation-"));
+    ensureLayout(root);
+    stageConflictingGeneration();
+    // Partial apply really happened: the summary side was written before the
+    // hand edit on MEMORY.md parked the generation.
+    expect(readWorkspaceText(root, "memory_summary.md")).toBe("new summary\n");
+    expect(readWorkspaceText(root, "MEMORY.md")).toBe("hand memory\n");
+    expect(inspectConflictBundles(root)[0]?.blocking).toBe(true);
+    const resolved = await resolveConflictBundle(root, CONFLICT_ID, "rollback-to-before");
+    expect(resolved.written).toContain("workspace/memory_summary.md");
+    expect(resolved.kept).toContain("workspace/MEMORY.md");
+    expect(readWorkspaceText(root, "memory_summary.md")).toBe("old summary\n");
+    expect(readWorkspaceText(root, "MEMORY.md")).toBe("hand memory\n");
+    expect(unresolvedConflictBundles(root)).toEqual([]);
+    expect(isRecoveryPending(root)).toBe(false);
+    const idx = await Index.create(indexDb(root));
+    try {
+      expect(idx.auditRecent(10).map((row) => String(row.action))).toContain("recovery.conflict_resolved");
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("accept-current finishes the committed generation and never overwrites the hand edit", async () => {
+    root = mkdtempSync(join("/tmp", "memcurio-generation-"));
+    ensureLayout(root);
+    stageConflictingGeneration();
+    // The database committed this generation before the conflict: a forward
+    // recovery must be able to finish it instead of pretending it never ran.
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.withTransaction(() => {
+        idx.metaSet("consolidation_generation", CONFLICT_ID);
+        idx.metaSet("consolidation_generation_seq", "2");
+      });
+    } finally {
+      idx.close();
+    }
+    const resolved = await resolveConflictBundle(root, CONFLICT_ID, "accept-current");
+    expect(resolved.kept).toContain("workspace/MEMORY.md");
+    // The summary side was already applied; the hand-written MEMORY.md wins.
+    expect(readWorkspaceText(root, "MEMORY.md")).toBe("hand memory\n");
+    expect(readWorkspaceText(root, "memory_summary.md")).toBe("new summary\n");
+    expect(unresolvedConflictBundles(root)).toEqual([]);
+    expect(isRecoveryPending(root)).toBe(false);
+  });
+
+  test("the database marker decides which resolution is legal", async () => {
+    root = mkdtempSync(join("/tmp", "memcurio-generation-"));
+    ensureLayout(root);
+    stageConflictingGeneration();
+    await expect(resolveConflictBundle(root, CONFLICT_ID, "accept-current")).rejects.toThrow(/never committed/);
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.withTransaction(() => {
+        idx.metaSet("consolidation_generation", CONFLICT_ID);
+        idx.metaSet("consolidation_generation_seq", "2");
+      });
+    } finally {
+      idx.close();
+    }
+    await expect(resolveConflictBundle(root, CONFLICT_ID, "rollback-to-before")).rejects.toThrow(/database committed/);
+    const resolved = await resolveConflictBundle(root, CONFLICT_ID, "accept-current");
+    expect(resolved.kept).toContain("workspace/MEMORY.md");
+    expect(resolved.unchanged).toContain("workspace/memory_summary.md");
   });
 });

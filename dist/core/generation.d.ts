@@ -203,6 +203,44 @@ export declare function hasPendingRecovery(root: string): boolean;
  * bundle yet — restore.ts only refuses while one is pending. The CLI/API
  * surface for inspecting + resolving state/conflicts belongs to A8/A7 docs. */
 export declare function clearRecoveryConflict(root: string, id: string): boolean;
+export type ConflictResolution = "rollback-to-before" | "accept-current";
+export interface ConflictResolveResult {
+    id: string;
+    resolution: ConflictResolution;
+    /** Durable path of the removed bundle (for the audit/receipt). */
+    bundlePath: string;
+    /** "<kind>/<rel>" targets rewritten to the resolved side. */
+    written: string[];
+    /** Targets whose on-disk bytes are neither the before nor the after side (a
+     *  hand edit, symlink or oversized file): never overwritten by a resolution,
+     *  reported so the operator knows they remain divergent. */
+    kept: string[];
+    /** Targets already on the resolved side. */
+    unchanged: string[];
+}
+/**
+ * Converge ONE parked conflict bundle (review R1R-2). A mid-apply hand edit used
+ * to leave a mixed generation behind: the earlier targets kept the after side,
+ * the conflicting target kept the hand edit and the bundle blocked the store
+ * forever. The bundle still carries the full manifest and BOTH staged sides, so
+ * a resolution is deterministic:
+ *
+ * - rollback-to-before (only for a generation the database did NOT commit):
+ *   every target still on the after side is restored to before; hand-edited
+ *   targets are kept untouched (the operator bytes are never overwritten); the
+ *   bundle and the degradation marker are removed.
+ * - accept-current (only for the committed generation, e.g. a forward recovery
+ *   that hit a hand edit): every target still on the before side is advanced to
+ *   after; hand-edited targets are kept and reported.
+ *
+ * The database marker decides which one is legal: rolling back a committed
+ * generation (or forwarding an uncommitted one) would contradict SQLite, so the
+ * wrong choice is refused instead of silently corrupting the store.
+ */
+export declare function resolveConflictBundle(root: string, id: string, resolution: ConflictResolution, opts?: {
+    bundlePath?: string;
+    actor?: string;
+}): Promise<ConflictResolveResult>;
 /** Recompute the read-face marker from what is actually on disk: a pending
  * manifest, an unresolved conflict bundle, or nothing (clear). */
 export declare function refreshRecoveryMarker(root: string): void;

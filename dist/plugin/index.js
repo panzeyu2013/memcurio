@@ -302,20 +302,21 @@ function isMemcurioInjectionMessage(message) {
     const legacy = source;
     return legacy.kind === "plugin" && legacy.plugin === "@memcurio/dsh-plugin";
 }
-/** A11: is this session a subagent child? Feature-detects the durable header
- *  fields the host publishes (0.2.x SessionHeader): origin "subagent",
- *  delegationDepth > 0, or a parentSession link. A fork without any of those is
- *  NOT classified as a subagent (ordinary forks share the parent's memory
- *  budget and extraction policy). */
+/** A11: is this session a subagent child? Feature-detects the durable
+ *  classification the host publishes (0.2.x SessionHeader): origin "subagent"
+ *  or delegationDepth > 0. A bare `parentSession` link is deliberately NOT
+ *  evidence — the host documents that presence alone does not classify a
+ *  Session as a subagent (ordinary forks may retain their source id), and
+ *  misclassifying one would quarter its injection budget, fail-close its
+ *  destructive writes and skip its extraction. Ordinary forks therefore keep
+ *  the parent's budget and extraction policy. */
 export function isSubagentSession(session) {
     const header = session.header;
     if (header === undefined)
         return false;
     if (header.origin === "subagent")
         return true;
-    if (typeof header.delegationDepth === "number" && header.delegationDepth > 0)
-        return true;
-    return header.parentSession !== undefined;
+    return typeof header.delegationDepth === "number" && header.delegationDepth > 0;
 }
 /** Seqs of this plugin's injected summary messages that are still on the
  *  model-visible surface. A surface replacement (compaction) removes the
@@ -409,7 +410,8 @@ function summaryFingerprint(root) {
  * writes its own audit row. Destructive forget/update writes fail closed
  * unless an interactive answerer approved them — absence of a channel is NOT
  * permission, and the self-written audit is evidence, never an approval. An
- * explicit denial keeps that window closed for destructive writes.
+ * explicit denial keeps that window closed for every write; a granted window
+ * covers only a repeat of the kind the host was asked to approve.
  */
 export function writeApprovalVerdict(facts) {
     const additive = facts.kind === "remember";
@@ -436,11 +438,15 @@ export function writeApprovalVerdict(facts) {
             : reject("memory write rejected: the session approval policy is never");
     }
     if (facts.mode === "once-per-window") {
-        if (facts.windowState === "granted") {
-            return allow(additive ? "allow:additive:window-granted" : "allow:destructive:window-granted");
-        }
-        if (facts.windowState === "denied") {
+        if (facts.window?.state === "denied") {
             return reject("memory write rejected: the user declined memory writes for this context window");
+        }
+        // A host approval applies ONLY to the action it requested. Reusing an
+        // additive remember grant for a destructive forget/update would launder
+        // consent the user never gave; the window may reuse a grant only for a
+        // repeat of the very kind that was approved.
+        if (facts.window?.state === "granted" && facts.window.kind === facts.kind) {
+            return allow(additive ? "allow:additive:window-granted" : "allow:destructive:window-granted");
         }
     }
     return { decision: "ask" };
@@ -454,11 +460,13 @@ function usageRefName(ref) {
 }
 /** A4: turn a resolved usage plan into the refs this call may count, enforcing
  *  the per-turn de-duplication (same block/rollout once per turn) and the
- *  per-call caps (8 blocks, 8 citations per block, 32 refs overall). The turn
+ *  per-CALL caps (8 blocks, 8 citations per block, 32 refs overall). The turn
  *  sets are MARKED here, so a later cite in the same turn cannot double-count a
- *  block a search/read already counted. */
+ *  block a search/read already counted; the caps count this call's additions
+ *  only, so a broad second call in the same turn still gets its own window. */
 export function collectUsageRefs(runtime, plan) {
     const refs = [];
+    let blocksThisCall = 0;
     const push = (ref) => {
         const name = usageRefName(ref);
         if (!name || runtime.usageTurn.refs.has(name))
@@ -472,8 +480,9 @@ export function collectUsageRefs(runtime, plan) {
             break;
         if (runtime.usageTurn.blocks.has(block.key))
             continue;
-        if (runtime.usageTurn.blocks.size >= MAX_USAGE_BLOCKS_PER_CALL)
+        if (blocksThisCall >= MAX_USAGE_BLOCKS_PER_CALL)
             break;
+        blocksThisCall += 1;
         runtime.usageTurn.blocks.add(block.key);
         for (const ref of block.refs) {
             if (!push(ref))
@@ -497,7 +506,7 @@ export async function resolveWriteApproval(context, runtime, exec, kind) {
         hasChannel: context.hasChannel,
         policy: context.policy,
         isSubagent: runtime.isSubagent,
-        ...(runtime.writeApproval.state === undefined ? {} : { windowState: runtime.writeApproval.state }),
+        ...(runtime.writeApproval.window === undefined ? {} : { window: runtime.writeApproval.window }),
     });
     if (verdict.decision === "allow") {
         await context.audit(runtime, kind, verdict.audit);
@@ -510,7 +519,7 @@ export async function resolveWriteApproval(context, runtime, exec, kind) {
     const outcome = await context.ask(runtime, exec, kind);
     if (outcome === "granted") {
         if (context.mode === "once-per-window")
-            runtime.writeApproval.state = "granted";
+            runtime.writeApproval.window = { state: "granted", kind };
         await context.audit(runtime, kind, "allow:host-approved");
         return { decision: "allow" };
     }
@@ -520,7 +529,7 @@ export async function resolveWriteApproval(context, runtime, exec, kind) {
         return { decision: "allow" };
     }
     if (outcome === "denied" && context.mode === "once-per-window")
-        runtime.writeApproval.state = "denied";
+        runtime.writeApproval.window = { state: "denied" };
     await context.audit(runtime, kind, outcome === "unavailable" ? "reject:no-answerer" : "reject:host-denied");
     return {
         decision: "reject",
@@ -582,14 +591,17 @@ function messageEvidence(message) {
 }
 /** Shared compaction/end handling for the live event path AND the seed
  *  replay: prune the shadowed evidence and record the summary, paired by
- *  compactionId (summary/end arrive as separate events). */
-async function settleCompaction(runtime, sessionId, compactionId) {
+ *  compactionId (summary/end arrive as separate events). `collectEvidence`
+ *  is false for an extraction-skipped subagent: its compaction summary is
+ *  model context, not Phase-1 evidence (A11). */
+async function settleCompaction(runtime, sessionId, compactionId, collectEvidence = true) {
     const compaction = runtime.pendingCompactions.get(compactionId);
     runtime.pendingCompactions.delete(compactionId);
     if (!compaction)
         return;
     pruneShadowedEvidence(runtime.adapter, sessionId, compaction.shadowedSeqs);
-    await runtime.adapter.sessionCompacted(sessionId, compaction.summary);
+    if (collectEvidence)
+        await runtime.adapter.sessionCompacted(sessionId, compaction.summary);
 }
 /** Remove the evidence parts a compaction shadows. Their content survives in
  *  the compaction summary and the replacement message, so pruning keeps the
@@ -1019,7 +1031,14 @@ writeApproval, gate) {
                 { trackUsage: false, isPaused: () => !gateOpen() });
                 const locators = usageLocatorsForHits(result.hits);
                 if (locators.length > 0) {
-                    await registerUsagePlan(runtime, resolveMemoryUsage(runtime.root, locators), () => !gateOpen());
+                    // Telemetry must never turn a successful search into a tool error: a
+                    // busy/locked store loses one usage tick, not the answer.
+                    try {
+                        await registerUsagePlan(runtime, resolveMemoryUsage(runtime.root, locators), () => !gateOpen());
+                    }
+                    catch (error) {
+                        ctx.logger.warn("memcurio: memory search telemetry failed: %s", String(error));
+                    }
                 }
                 return JSON.stringify(result);
             });
@@ -1070,11 +1089,26 @@ writeApproval, gate) {
                     isPaused: () => !gateOpen(),
                 });
                 const text = JSON.stringify(read);
-                if (read.content !== "" && (rel === "MEMORY.md" || rel.startsWith("rollout_summaries/"))) {
+                // A4/R1P-4: only a read the model actually RECEIVED counts as reuse.
+                // A blocked-by-injection-scan placeholder and a crash-recovery
+                // placeholder are withheld content, so they never bump usage — the
+                // core read reports both states instead of leaving the plugin to
+                // recognize the placeholder text.
+                if (read.content !== "" &&
+                    read.blocked !== true &&
+                    read.degraded !== true &&
+                    (rel === "MEMORY.md" || rel.startsWith("rollout_summaries/"))) {
                     const returnedLines = read.content.split("\n").length;
-                    await registerUsagePlan(runtime, resolveMemoryUsage(runtime.root, [
-                        { rel, line: read.startLineNumber, lineEnd: read.startLineNumber + Math.max(0, returnedLines - 1) },
-                    ]), () => !gateOpen());
+                    try {
+                        await registerUsagePlan(runtime, resolveMemoryUsage(runtime.root, [
+                            { rel, line: read.startLineNumber, lineEnd: read.startLineNumber + Math.max(0, returnedLines - 1) },
+                        ]), () => !gateOpen());
+                    }
+                    catch (error) {
+                        // Telemetry is evidence, not the answer: a busy store must not
+                        // turn a successful read into a tool error.
+                        ctx.logger.warn("memcurio: memory read telemetry failed: %s", String(error));
+                    }
                 }
                 if (rel && gateOpen()) {
                     bridge.tagToolReadHits(runtime.session.id, "memory_read", [rel]);
@@ -1326,13 +1360,16 @@ export function apply(ctx, config = {}) {
             void 0;
         }
     };
-    /** A10: ask the host for one write approval (single-flight per window, so
-     *  concurrent writes cannot double-prompt). Any throw (no open turn, audit
-     *  commit failure) degrades to unavailable, never to a grant. */
+    /** A10: ask the host for one write approval. Concurrent writes of the SAME
+     *  kind share one prompt (single-flight), but a different kind must ask on
+     *  its own: a host grant only covers the action it requested, so answering
+     *  a forget with an in-flight remember decision would launder consent. Any
+     *  throw (no open turn, audit commit failure) degrades to unavailable, never
+     *  to a grant. */
     const askWriteApproval = async (runtime, exec, kind) => {
         const inFlight = runtime.writeApproval.inFlight;
-        if (inFlight !== undefined)
-            return inFlight;
+        if (inFlight !== undefined && inFlight.kind === kind)
+            return inFlight.decision;
         const decision = (async () => {
             const service = approvalService;
             if (service?.request === undefined)
@@ -1357,12 +1394,12 @@ export function apply(ctx, config = {}) {
                 return "unavailable";
             }
         })();
-        runtime.writeApproval.inFlight = decision;
+        runtime.writeApproval.inFlight = { kind, decision };
         try {
             return await decision;
         }
         finally {
-            if (runtime.writeApproval.inFlight === decision)
+            if (runtime.writeApproval.inFlight?.decision === decision)
                 runtime.writeApproval.inFlight = undefined;
         }
     };
@@ -1924,8 +1961,10 @@ export function apply(ctx, config = {}) {
                 toolCalls.set(event.data.callId, { name: event.data.name, arguments: parsed });
             }
             else if (event.type === "tool/result") {
-                // Rebuild tool telemetry + tool evidence for pre-restart activity.
-                if (event.data.error === undefined) {
+                // Rebuild tool telemetry + tool evidence for pre-restart activity. An
+                // extraction-skipped subagent contributes none of it (A11): the live
+                // path already skips adapter.toolExecuted, so the replay must too.
+                if (event.data.error === undefined && !extractionSkipped(runtime)) {
                     const call = toolCalls.get(toolCallIdOf(event.data.message));
                     if (call) {
                         const details = toolDetails(call.arguments);
@@ -1945,7 +1984,7 @@ export function apply(ctx, config = {}) {
             }
             else if (event.type === "compaction/end") {
                 if (event.data.error === undefined) {
-                    await settleCompaction(runtime, session.id, event.data.compactionId);
+                    await settleCompaction(runtime, session.id, event.data.compactionId, !extractionSkipped(runtime));
                 }
             }
             else if (event.type === "compaction/prune") {
@@ -2266,12 +2305,17 @@ export function apply(ctx, config = {}) {
             runtime.retirement = retirement;
             return retirement;
         }
-        // The final checkpoint (sessionEnded) is durable and event-lane. The
-        // worker lane then drains pending extractions within the retire budget;
-        // automatic Phase 2 is store-scoped and keeps running on the plugin lane.
-        const ended = enqueue(runtime, async () => {
-            await runtime.adapter.sessionEnded(runtime.session.id);
-        }, warn);
+        // A11: an extraction-skipped subagent collected no evidence at all, so a
+        // session_end checkpoint would enqueue an EMPTY extraction job (a wasted
+        // model call, an audit row and possibly an empty rollout summary). Skip
+        // both the checkpoint and the drain; abort/dispose/lease release below
+        // still run, so retirement stays bounded and the store is left dormant.
+        const skipped = extractionSkipped(runtime);
+        const ended = skipped
+            ? Promise.resolve()
+            : enqueue(runtime, async () => {
+                await runtime.adapter.sessionEnded(runtime.session.id);
+            }, warn);
         // The wall-clock budget starts at RETIRE ENTRY so an in-flight turn/end
         // worker task queued ahead of the drain is bounded too; on expiry the
         // runtime abort cancels in-flight model calls so dispose (and DSH
@@ -2290,7 +2334,11 @@ export function apply(ctx, config = {}) {
                 const work = (async () => {
                     if (runtime.abort.signal.aborted)
                         return;
-                    await runtime.adapter.processPendingExtractions(8, Date.now() + DSH_RETIRE_WORK_BUDGET_MS - DSH_RETIRE_DRAIN_MARGIN_MS);
+                    // A skipped subagent owns no Phase-1 evidence; leave store-scoped
+                    // jobs to a live session or the dormant sweep.
+                    if (!skipped) {
+                        await runtime.adapter.processPendingExtractions(8, Date.now() + DSH_RETIRE_WORK_BUDGET_MS - DSH_RETIRE_DRAIN_MARGIN_MS);
+                    }
                     // Phase 2 deliberately does NOT run here: it is store-scoped work on
                     // the plugin lane (turn-end / dormant sweep) with its own abort, so a
                     // retiring session can neither starve it with the 30s budget nor
@@ -2441,6 +2489,13 @@ export function apply(ctx, config = {}) {
             // A4: close this turn's usage de-duplication window.
             runtime.usageTurn.blocks.clear();
             runtime.usageTurn.refs.clear();
+            // A11: an extraction-skipped subagent collected no evidence, so there is
+            // no idle checkpoint to persist and no Phase-1 work it owns to drain. A
+            // call to sessionIdle would only be a no-op today; skipping it keeps the
+            // skip contract closed instead of relying on the engine's empty-state
+            // early return.
+            if (extractionSkipped(runtime))
+                return;
             // The idle checkpoint is a fast durable write (event lane, awaited by
             // flush); the model drain and the codex-style automatic Phase-2
             // consolidation run detached on the worker lane so a slow extraction
@@ -2452,11 +2507,6 @@ export function apply(ctx, config = {}) {
                 await idle.catch(() => undefined);
                 if (!runtime.enabled)
                     return;
-                // A11: an extraction-skipped subagent queues no Phase-1 drain work.
-                if (extractionSkipped(runtime)) {
-                    await bridge.refresh(runtime.root).catch(warn);
-                    return;
-                }
                 await runtime.adapter.processPendingExtractions();
                 if (!runtime.enabled)
                     return;
@@ -2487,7 +2537,7 @@ export function apply(ctx, config = {}) {
                 void enqueue(runtime, async () => {
                     if (!runtime.enabled)
                         return;
-                    await settleCompaction(runtime, session.id, event.data.compactionId);
+                    await settleCompaction(runtime, session.id, event.data.compactionId, !extractionSkipped(runtime));
                 }, warn);
             }
         }

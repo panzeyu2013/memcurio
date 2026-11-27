@@ -125,6 +125,7 @@ export async function readMemory(root, opts) {
             startLineNumber: Math.max(1, opts.lineOffset ?? 1),
             content: RECOVERY_PENDING_READ,
             truncated: true,
+            degraded: true,
         };
     }
     const resolved = resolveStrictPath(root, opts.path);
@@ -236,6 +237,7 @@ export async function readMemory(root, opts) {
             startLineNumber: start,
             content: "(memcurio memory read blocked by injection scan)",
             truncated: true,
+            blocked: true,
         };
     }
     return {

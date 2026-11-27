@@ -122,7 +122,10 @@ export declare function usageRefsOfPlan(plan: MemoryUsagePlan): string[];
 export declare function searchMemory(root: string, query: string, topK: number, opts?: {
     trackUsage?: boolean;
     isPaused?: () => boolean;
+    /** Internal/testing override of the per-call scan budget. */
+    maxScanBytes?: number;
 }): Promise<{
     hits: MemoryHit[];
     blocked: number;
+    truncated?: boolean;
 }>;
