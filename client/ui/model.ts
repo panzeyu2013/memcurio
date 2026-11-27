@@ -136,6 +136,11 @@ export const NON_WRITE_OTHER_ACTIONS: ReadonlySet<string> = new Set([
   "consolidate.auto_contended",
   "consolidate.auto_exhausted",
   "consolidate.auto_reprobe",
+  "consolidate.auto_capacity_blocked",
+  "consolidate.capacity_over_hard",
+  "consolidate.capacity_soft",
+  "consolidate.oversized",
+  "prune.failed",
 ]);
 
 /** True for an action that actually changed stored memory (defensive client

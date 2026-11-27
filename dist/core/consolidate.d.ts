@@ -1,5 +1,6 @@
 import { Index } from "./db.js";
 import type { AdHocNoteRow } from "./db.js";
+import type { GenerationRecoveryOptions, GenerationScope } from "./generation.js";
 import type { LlmChannel } from "./channel.js";
 import type { WorkspaceDiff } from "./workspace.js";
 export interface PipelineConfig {
@@ -110,6 +111,14 @@ export interface ConsolidatePlan {
         artifactId: string;
         artifactFilename: string;
     }>;
+    /** Rows that fell outside the selection window but are CITED by the current
+     *  handbook: their artifact files are kept and their rows stay pending (A3).
+     *  Optional so hand-built plans in tests stay simple. */
+    keptReferenced?: Array<{
+        rolloutKey: string;
+        artifactId: string;
+        artifactFilename: string;
+    }>;
     /** Expected artifact contents after sync: raw_memories.md + rollout summaries. */
     artifacts: Record<string, string>;
     notes: AdHocNoteRow[];
@@ -177,7 +186,7 @@ export declare function planConsolidation(root: string, cfg?: Partial<PipelineCo
  *  does); it shares the generation-protocol stage with runConsolidation and
  *  purgeRollout, so a caller that skips the lease interleaves writes with an
  *  active consolidation. */
-export declare function syncArtifacts(root: string, plan: ConsolidatePlan): void;
+export declare function syncArtifacts(root: string, plan: ConsolidatePlan, scope: GenerationScope, recovery: GenerationRecoveryOptions): void;
 export interface ConsolidateInput {
     workspace: Record<string, string>;
     diff: WorkspaceDiff[];
@@ -263,24 +272,164 @@ export interface ConsolidationRunResult {
     applied: boolean;
     message: string;
 }
-/** Codex-style extension-resource retention: remove markdown resources under
- *  extensions/<name>/resources/ that are older than the retention window.
+/** Citations (rollout_summaries/<file>.md filenames) referenced by a MEMORY.md
+ *  handbook, in first-seen order. Single source of truth shared by the
+ *  provenance validator below and the A3 retention keep-set: two parsers would
+ *  let the keep-set protect a different set of rollouts than the validator
+ *  accepts, which is exactly the drift review C3 called out. */
+export declare function parseCitations(content: string): string[];
+/** Rollout summary filenames cited by the CURRENT on-disk MEMORY.md (A3
+ *  keep-set). The engine's entry-side retention recycle and orphan sweep use
+ *  this so every prune path shares the single parser above. An unreadable
+ *  handbook protects nothing (the normal read path reports the error). */
+export declare function currentMemoryCitations(root: string): string[];
+/** Codex-style extension-resource retention: the ELIGIBILITY SCAN for markdown
+ *  resources under extensions/<name>/resources/ that are older than the
+ *  retention window.
  *  Matches codex's pruning contract: only extensions that carry an
  *  instructions.md are considered, only `.md` files with the timestamp
  *  filename prefix `YYYY-MM-DDTHH-MM-SS` are eligible, and the age is taken
  *  from the filename timestamp (not mtime), so a copied resource keeps its
- *  original age. The deletions are reported but not diffed into the
- *  consolidation baseline. Symlinks are never followed: each path is resolved
- *  per-segment against the memory workspace (resolveWorkspacePath rejects
- *  escapes) and only regular files (lstat) are removed, so pruning cannot
- *  delete anything outside the workspace. */
-export declare function pruneExtensionResources(root: string, retentionDays: number): string[];
+ *  original age.
+ *
+ *  A2 two-phase prune: this function is PURE (no unlink, no ledger write). The
+ *  runner calls it before the provider so the agent can be told which
+ *  resources are being pruned ("prunedResources"), while the physical deletion
+ *  only happens after the commit transaction succeeds (review S1/S7 + C1:
+ *  "provider 失败资源仍在"). */
+export declare function scanPrunableResources(root: string, retentionDays: number): string[];
+/** Managed markdown files larger than the workspace limit. Such a file cannot
+ *  enter the generation protocol (whole-file before/after snapshots) and every
+ *  reader refuses it, so an automatic repair is impossible until the file is
+ *  repaired by hand. Detected up-front so the failure is an actionable repair
+ *  hint instead of a random phase throwing "file exceeds limit". */
+export declare function detectOversizedManagedDocs(root: string): Array<{
+    rel: string;
+    bytes: number;
+}>;
+/** One-time actionable hint for a legacy oversized store. The actual automatic
+ *  repair (raw-byte staging so a >1MiB file can enter a generation) belongs to
+ *  the lenient-read work; until then only a manual split/trim can unblock it. */
+export declare class WorkspaceOversizedError extends Error {
+    readonly files: ReadonlyArray<{
+        rel: string;
+        bytes: number;
+    }>;
+    constructor(files: ReadonlyArray<{
+        rel: string;
+        bytes: number;
+    }>);
+}
+/** Store-relative archive root for pruned content ("state/pruned"). */
+export declare const PRUNE_ARCHIVE_SUBDIR = "state/pruned";
+export interface PruneDeleteOptions {
+    /** Ledger idempotency key. When omitted a random id is minted so a direct
+     *  call still records its deletions when an index is supplied. */
+    generationId?: string;
+    /** Ledger sink. Omitted by direct/test callers: they get the deletion only. */
+    index?: Index;
+    /** Archive retention window ("at least one retention window"). */
+    retentionDays?: number;
+    /** Clock seam for tests. */
+    now?: () => Date;
+}
+export interface PruneDeleteResult {
+    /** Files this call actually unlinked. */
+    deleted: string[];
+    /** Files already gone (a resumed drain after a crash between unlink and
+     *  ledger write). Recorded in the ledger, never counted as a new unlink. */
+    missing: string[];
+    /** Store-relative archive paths written for this batch. */
+    archived: string[];
+    failed: Array<{
+        rel: string;
+        error: string;
+    }>;
+    /** Ledger rows first written by this call = deletions durably recorded. */
+    ledgered: number;
+}
+/** Compact UTC stamp used as the archive directory name (sortable, filesystem
+ *  safe on every platform: no colons). */
+export declare function formatPruneArchiveStamp(date: Date): string;
+/** Drop archive directories older than one retention window (never younger
+ *  than PRUNE_ARCHIVE_MIN_RETENTION_DAYS). Best effort: a read-only archive
+ *  must never fail the deletion path that already succeeded. */
+export declare function sweepPruneArchives(root: string, retentionDays?: number, now?: Date): string[];
+/** A2 commit-after deletion: archive + unlink one batch of prune candidates and
+ *  record every completed deletion in the ledger. Never called inside the
+ *  commit transaction — the transaction only stages the outbox intents (no
+ *  rmSync), which is what keeps a failed provider from deleting evidence
+ *  (review C2). */
+export declare function deletePrunableResources(root: string, rels: readonly string[], opts?: PruneDeleteOptions): PruneDeleteResult;
+/** Codex-style extension-resource retention (compatibility facade): scan then
+ *  delete in one call, for direct API/CLI callers outside the commit path.
+ *  The runner itself uses scanPrunableResources() before the provider and the
+ *  outbox drain after COMMIT. */
+export declare function pruneExtensionResources(root: string, retentionDays: number, opts?: Omit<PruneDeleteOptions, "retentionDays">): string[];
+export interface PruneDrainResult {
+    /** Files actually unlinked by this drain. */
+    deleted: string[];
+    /** pruned rels under extensions/ (deleted or already missing). */
+    resources: string[];
+    /** pruned rels under rollout_summaries/. */
+    artifacts: string[];
+    archived: string[];
+    failed: Array<{
+        rel: string;
+        error: string;
+    }>;
+    /** Outbox rows still pending after this drain (0 unless a delete failed). */
+    pending: number;
+}
+/** Drain the prune outbox: complete every physical deletion staged by an
+ *  earlier commit transaction. Called after a successful commit AND at the
+ *  start of every run, so a crash between COMMIT and the unlink (or a failed
+ *  unlink) self-heals on the next run instead of leaking or forgetting files.
+ *  Idempotent through the ledger: a rel recorded earlier is dropped without a
+ *  second delete or a second archive. */
+export declare function drainPruneOutbox(root: string, idx: Index, opts?: {
+    retentionDays?: number;
+    now?: () => Date;
+}): PruneDrainResult;
 export declare const WORKSPACE_WRITE_LEASE_KEY = "workspace";
 export declare const WORKSPACE_WRITE_LEASE_MS: number;
+/** Recovery inputs for the current SQLite connection: the committed (id, seq)
+ * generation marker is authoritative for forward-vs-rollback, and the lease
+ * probe fences a manifest whose writer may still be alive. */
+export declare function generationRecoveryOptions(idx: Index): GenerationRecoveryOptions;
+/** Reserve the next sequence for a generation prepared under the lease. Only
+ * the lease holder may allocate, so two writers can never claim one seq. */
+export declare function generationScope(idx: Index, owner: string): GenerationScope;
+/** Per-target apply fence: the lease owner that prepared the manifest must
+ * still hold the workspace lease, otherwise the apply stops before writing
+ * (review S4 "ContentionError 后不写"). */
+export declare function generationApplyFence(idx: Index, owner: string): (manifestOwner: string) => void;
 /** Serialize operational artifact writers against Phase 2 and hard purge.
  * The callback receives the same Index connection that owns the lease so the
- * owner cannot be accidentally closed while recovery/reindex is running. */
-export declare function withWorkspaceWriteLease<T>(root: string, work: (idx: Index, renew: () => void) => Promise<T> | T): Promise<T>;
+ * owner cannot be accidentally closed while recovery/reindex is running. The
+ * lease owner is handed to the callback so a prepared generation can record
+ * and fence on it. */
+export declare function withWorkspaceWriteLease<T>(root: string, work: (idx: Index, renew: () => void, owner: string) => Promise<T> | T): Promise<T>;
+export interface WorkspaceRecoveryOutcome {
+    /** clean: nothing to do; recovered: at least one manifest was applied;
+     *  skipped: a live writer held the lease (best effort, never fatal);
+     *  pending: the store still needs recovery (read face stays degraded);
+     *  error: an unexpected failure (audited, adoption continues). */
+    status: "clean" | "recovered" | "skipped" | "pending" | "error";
+    recovered: string[];
+    conflicts: string[];
+    error?: string;
+}
+/** Store-level crash-recovery entry for adoption and the dormant sweep.
+ * Acquires the workspace write lease (so recovery can never interleave with a
+ * live writer), drains every pending generation against the committed SQLite
+ * marker, and clears the read-face degradation marker when the store is safe
+ * again. Deliberately never throws: a busy lease is contention (audited and
+ * skipped) and must never fail adoption (review P1-2). */
+export declare function recoverWorkspaceState(root: string, opts?: {
+    reason?: string;
+    isPaused?: () => boolean;
+}): Promise<WorkspaceRecoveryOutcome>;
 /** Phase 2 entry point. When execute is false only the plan + preview are
  *  produced (no disk writes). When true: sync artifacts, run the provider,
  *  validate + apply edits in one transaction, mark notes applied, update

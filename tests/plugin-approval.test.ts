@@ -1,0 +1,373 @@
+/**
+ * A10 write-approval policy tests.
+ *
+ * The plugin-side policy table decides whether one memory write asks the host
+ * answerer, proceeds with plugin-written audit evidence, or fails closed. These
+ * tests cover the pure table plus the host integration: never / no-channel /
+ * subagent / nested subagent / concurrent windows, and the destructive
+ * forget-update fail-closed rule (absence of an approval channel is NOT
+ * permission; audit rows are evidence, never approval).
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+
+import type { Fiber } from "@deepseek-ai/cordis";
+import type { Context } from "@deepseek-ai/cordis";
+import { CompactionId } from "@deepseek-ai/dsh-compaction";
+import { ToolCallId } from "@deepseek-ai/dsh-llm";
+import { SessionId } from "@deepseek-ai/dsh-session";
+import ApprovalService from "@deepseek-ai/dsh-user-approval";
+
+import { Index } from "../src/core/db.js";
+import { indexDb } from "../src/core/paths.js";
+
+import { createTestHost, executeOne } from "./support/host.js";
+import { createTempRoots } from "./support/temp.js";
+
+const plugin = await import("../src/plugin/index.js");
+
+const tempRoots = createTempRoots();
+afterEach(() => {
+  tempRoots.cleanup();
+});
+
+type Session = ReturnType<Context["sessions"]["prepare"]>;
+
+interface Harness {
+  root: string;
+  ctx: Context;
+  session: Session;
+  asked: string[];
+  exec: (kind: string) => Promise<Awaited<ReturnType<typeof executeOne>>>;
+  openTurn: (turn?: number) => void;
+  newWindow: () => Promise<void>;
+  dispose: () => Promise<void>;
+}
+
+async function setup(
+  id: string,
+  options: {
+    mountApproval?: boolean;
+    policy?: "ask" | "never";
+    answer?: (request: unknown) => string | Promise<string>;
+    headerMeta?: Record<string, unknown>;
+    config?: Record<string, unknown>;
+  } = {},
+): Promise<Harness> {
+  const root = tempRoots.root("memcurio-approval-");
+  const host = await createTestHost();
+  const fibers: Fiber[] = [...host.fibers];
+  if (options.mountApproval !== false) {
+    fibers.push(await host.ctx.plugin(ApprovalService, { policy: options.policy ?? "ask" }));
+  }
+  const session = host.ctx.sessions.prepare(SessionId(id), {
+    meta: { cwd: join(root, "workspace"), ...(options.headerMeta ?? {}) } as never,
+  });
+  const detach = host.ctx.sessions.enter(session);
+  host.ctx.sessions.announce(session);
+  const pluginFiber = await host.ctx.plugin(plugin, {
+    root,
+    scope: "global",
+    injectContext: false,
+    provider: "test",
+    model: "test",
+    ...(options.config ?? {}),
+  });
+  await host.ctx.sessions.flush(session);
+  const asked: string[] = [];
+  if (options.answer !== undefined) {
+    host.ctx.on(
+      "approval/request",
+      ((request: unknown) => {
+        asked.push(String((request as { toolName?: unknown }).toolName));
+        return options.answer?.(request);
+      }) as never,
+      { global: true },
+    );
+  }
+  let counter = 0;
+  const exec = (kind: string) => {
+    counter += 1;
+    return executeOne(host.ctx, {
+      callId: ToolCallId(id + "-" + kind + "-" + String(counter)),
+      name: "memory_remember",
+      arguments: { content: "fact-" + kind + "-" + String(counter), kind },
+      agent: { session },
+    });
+  };
+  const openTurn = (turn = 1): void => {
+    session.append("turn/start", { turn });
+  };
+  const newWindow = async (): Promise<void> => {
+    session.append([["compaction/end", { compactionId: CompactionId(id + "-window"), turn: null }]]);
+    await host.ctx.sessions.flush(session);
+  };
+  const dispose = async (): Promise<void> => {
+    detach();
+    await pluginFiber.dispose();
+    for (const fiber of fibers.reverse()) await fiber.dispose();
+  };
+  return { root, ctx: host.ctx, session, asked, exec, openTurn, newWindow, dispose };
+}
+
+describe("A10 writeApprovalVerdict policy table", () => {
+  const base = { kind: "remember" as const, hasChannel: true, policy: "ask" as const, isSubagent: false };
+
+  test("additive remember never breaks when there is no channel", () => {
+    for (const facts of [
+      { ...base, mode: "once-per-window" as const, hasChannel: false },
+      { ...base, mode: "once-per-window" as const, policy: "never" as const },
+      { ...base, mode: "once-per-window" as const, isSubagent: true },
+      { ...base, mode: "off" as const },
+    ]) {
+      expect(plugin.writeApprovalVerdict(facts).decision).toBe("allow");
+    }
+    expect(plugin.writeApprovalVerdict({ ...base, mode: "once-per-window", hasChannel: false })).toEqual({
+      decision: "allow",
+      audit: "allow:additive:no-channel",
+    });
+    expect(plugin.writeApprovalVerdict({ ...base, mode: "once-per-window", policy: "never" })).toEqual({
+      decision: "allow",
+      audit: "allow:additive:policy-never",
+    });
+    expect(plugin.writeApprovalVerdict({ ...base, mode: "once-per-window", isSubagent: true })).toEqual({
+      decision: "allow",
+      audit: "allow:additive:subagent",
+    });
+  });
+
+  test("destructive forget/update fail closed without an interactive grant", () => {
+    const destructive = { ...base, kind: "forget" as const, mode: "once-per-window" as const };
+    for (const facts of [
+      { ...destructive, hasChannel: false },
+      { ...destructive, policy: "never" as const },
+      { ...destructive, isSubagent: true },
+      { ...destructive, mode: "off" as const },
+      { ...destructive, windowState: "denied" as const },
+    ]) {
+      expect(plugin.writeApprovalVerdict(facts).decision).toBe("reject");
+    }
+    expect(plugin.writeApprovalVerdict({ ...destructive, windowState: "granted" }).decision).toBe("allow");
+    expect(plugin.writeApprovalVerdict({ ...destructive, mode: "always" }).decision).toBe("ask");
+    expect(plugin.writeApprovalVerdict({ ...base, kind: "update", mode: "once-per-window" }).decision).toBe("ask");
+  });
+
+  test("mode off still rejects destructive writes (no fail-open)", () => {
+    const verdict = plugin.writeApprovalVerdict({
+      ...base,
+      kind: "update",
+      mode: "off",
+      hasChannel: false,
+    });
+    expect(verdict.decision).toBe("reject");
+  });
+});
+
+describe("A10 approval integration", () => {
+  test("no approval channel: additive remember allowed + self-audited, destructive rejected", async () => {
+    const h = await setup("approval-no-channel", { mountApproval: false });
+    h.openTurn();
+    expect((await h.exec("remember")).isError).toBe(false);
+    const forget = await h.exec("forget");
+    expect(forget.isError).toBe(true);
+    if (forget.isError) expect(forget.error.message).toContain("needs approval");
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      expect(idx.noteList().map((note) => note.kind)).toEqual(["remember"]);
+      const details = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'").map((row) => row.detail);
+      expect(details).toContain("allow:additive:no-channel");
+      expect(details).toContain("reject:forget");
+    } finally {
+      idx.close();
+    }
+    await h.dispose();
+  });
+
+  test("policy never: remember proceeds with evidence, destructive rejected, answerer never asked", async () => {
+    const h = await setup("approval-never", { policy: "never", answer: () => "allowed-once" });
+    h.openTurn();
+    expect((await h.exec("remember")).isError).toBe(false);
+    const forget = await h.exec("forget");
+    expect(forget.isError).toBe(true);
+    if (forget.isError) expect(forget.error.message).toContain("never");
+    expect(h.asked).toHaveLength(0);
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      const details = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'").map((row) => row.detail);
+      expect(details).toContain("allow:additive:policy-never");
+      expect(details).toContain("reject:forget");
+    } finally {
+      idx.close();
+    }
+    await h.dispose();
+  });
+
+  test("ask + allow: destructive write needs one host grant per window", async () => {
+    const h = await setup("approval-grant", { answer: () => "allowed-once" });
+    h.openTurn();
+    const first = await h.exec("forget");
+    expect(first.isError).toBe(false);
+    expect(h.asked).toEqual(["memory_remember:forget"]);
+    // Same window: the cached grant is reused, no second prompt.
+    expect((await h.exec("update")).isError).toBe(false);
+    expect(h.asked).toHaveLength(1);
+    // A new context window starts a new cadence: the host is asked again.
+    await h.newWindow();
+    expect((await h.exec("forget")).isError).toBe(false);
+    expect(h.asked).toHaveLength(2);
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      expect(idx.noteList().map((note) => note.kind)).toEqual(["forget", "update", "forget"]);
+    } finally {
+      idx.close();
+    }
+    await h.dispose();
+  });
+
+  test("explicit denial fails the write and keeps the window closed", async () => {
+    const h = await setup("approval-denied", { answer: () => "rejected" });
+    h.openTurn();
+    const remember = await h.exec("remember");
+    expect(remember.isError).toBe(true);
+    if (remember.isError) expect(remember.error.message).toContain("declined");
+    expect(h.asked).toHaveLength(1);
+    // Denied window: a destructive write does not prompt again.
+    expect((await h.exec("forget")).isError).toBe(true);
+    expect(h.asked).toHaveLength(1);
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      expect(idx.noteList()).toHaveLength(0);
+      const details = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'").map((row) => row.detail);
+      expect(details).toContain("reject:host-denied");
+    } finally {
+      idx.close();
+    }
+    await h.dispose();
+  });
+
+  test("service composed but no answerer: remember allowed with evidence, destructive rejected", async () => {
+    const h = await setup("approval-unavailable", { answer: undefined });
+    h.openTurn();
+    expect((await h.exec("remember")).isError).toBe(false);
+    const forget = await h.exec("forget");
+    expect(forget.isError).toBe(true);
+    if (forget.isError) expect(forget.error.message).toContain("no approval answerer");
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      const details = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'").map((row) => row.detail);
+      expect(details).toContain("allow:additive:no-answerer");
+      expect(details).toContain("reject:no-answerer");
+    } finally {
+      idx.close();
+    }
+    await h.dispose();
+  });
+
+  test("subagent: additive allowed with self-audit, destructive rejected, host never prompted", async () => {
+    const h = await setup("approval-subagent", {
+      answer: () => "allowed-once",
+      headerMeta: { origin: "subagent", delegationDepth: 1 },
+    });
+    h.openTurn();
+    expect((await h.exec("remember")).isError).toBe(false);
+    expect((await h.exec("forget")).isError).toBe(true);
+    expect(h.asked).toHaveLength(0);
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      const details = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'").map((row) => row.detail);
+      expect(details).toContain("allow:additive:subagent");
+      expect(details).toContain("reject:forget");
+    } finally {
+      idx.close();
+    }
+    await h.dispose();
+  });
+
+  test("nested subagent (delegationDepth 2) is classified the same way", async () => {
+    const h = await setup("approval-nested", {
+      answer: () => "allowed-once",
+      headerMeta: { origin: "subagent", delegationDepth: 2, parentSession: "child-1" },
+    });
+    h.openTurn();
+    expect((await h.exec("remember")).isError).toBe(false);
+    expect((await h.exec("forget")).isError).toBe(true);
+    expect(h.asked).toHaveLength(0);
+    await h.dispose();
+  });
+
+  test("mode always asks on every write; an allowed-once grant still allows the additive one", async () => {
+    const h = await setup("approval-always", { answer: () => "allowed-once", config: { writeApproval: "always" } });
+    h.openTurn();
+    expect((await h.exec("remember")).isError).toBe(false);
+    expect((await h.exec("remember")).isError).toBe(false);
+    expect(h.asked).toHaveLength(2);
+    expect((await h.exec("forget")).isError).toBe(false);
+    expect(h.asked).toHaveLength(3);
+    await h.dispose();
+  });
+
+  test("mode off: additive self-audited, destructive rejected without prompting", async () => {
+    const h = await setup("approval-off", { answer: () => "allowed-once", config: { writeApproval: "off" } });
+    h.openTurn();
+    expect((await h.exec("remember")).isError).toBe(false);
+    const forget = await h.exec("forget");
+    expect(forget.isError).toBe(true);
+    if (forget.isError) expect(forget.error.message).toContain("write approval is off");
+    expect(h.asked).toHaveLength(0);
+    await h.dispose();
+  });
+
+  test("concurrent windows: two sessions ask independently", async () => {
+    const root = tempRoots.root("memcurio-approval-concurrent-");
+    const host = await createTestHost();
+    const fibers: Fiber[] = [...host.fibers];
+    fibers.push(await host.ctx.plugin(ApprovalService, { policy: "ask" }));
+    const sessions = ["concurrent-a", "concurrent-b"].map((id) => {
+      const session = host.ctx.sessions.prepare(SessionId(id), { meta: { cwd: join(root, "workspace") } });
+      const detach = host.ctx.sessions.enter(session);
+      host.ctx.sessions.announce(session);
+      return { session, detach };
+    });
+    const pluginFiber = await host.ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+    });
+    const first = sessions[0]?.session as Session;
+    await host.ctx.sessions.flush(first);
+    const asked: string[] = [];
+    host.ctx.on("approval/request", (() => {
+      asked.push("ask");
+      return new Promise<string>((resolve) => setTimeout(() => resolve("allowed-once"), 10));
+    }) as never, { global: true });
+    for (const { session } of sessions) session.append("turn/start", { turn: 1 });
+    const execFor = (session: Session, suffix: string) => executeOne(host.ctx, {
+      callId: ToolCallId("concurrent-" + suffix),
+      name: "memory_remember",
+      arguments: { content: "concurrent fact " + suffix, kind: "forget" },
+      agent: { session },
+    });
+    const [firstResult, secondResult] = await Promise.all([
+      execFor(sessions[0]?.session as Session, "a"),
+      execFor(sessions[1]?.session as Session, "b"),
+    ]);
+    expect(firstResult.isError).toBe(false);
+    expect(secondResult.isError).toBe(false);
+    expect(asked).toHaveLength(2);
+    for (const { detach } of sessions) detach();
+    await pluginFiber.dispose();
+    for (const fiber of fibers.reverse()) await fiber.dispose();
+  });
+
+  test("concurrent writes in ONE window share a single host prompt", async () => {
+    const h = await setup("approval-single-flight", { answer: () => new Promise<string>((resolve) => setTimeout(() => resolve("allowed-once"), 20)) });
+    h.openTurn();
+    const [first, second] = await Promise.all([h.exec("forget"), h.exec("forget")]);
+    expect(first.isError).toBe(false);
+    expect(second.isError).toBe(false);
+    expect(h.asked).toHaveLength(1);
+    await h.dispose();
+  });
+});

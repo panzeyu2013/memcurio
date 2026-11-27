@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, isAbsolute, join, resolve, sep } from "node:path";
 
@@ -34,14 +35,24 @@ import type { StoreGcPolicy } from "../core/store-gc.js";
 
 export { workspaceStoreRoot } from "./scope.js";
 
+import { DEFAULT_MAX_INJECT_TOKENS } from "../core/budget.js";
 import { renderReadPathInstructions } from "../core/inject.js";
+import { lenientFileStat, readLenientText } from "../core/lenient.js";
 import { sanitizeForInjection } from "../core/sanitize.js";
 import { indexDb, memoryWorkspace } from "../core/paths.js";
 import { clearSessionLease, pruneSessionLeases, readStoreOrigin, sessionLeaseActive, touchSessionLease } from "../core/store-meta.js";
-import { readWorkspaceText } from "../core/workspace.js";
+import {
+  clampSearchTopK,
+  MAX_USAGE_BLOCKS_PER_CALL,
+  registerMemoryUsage,
+  resolveCitationUsage,
+  resolveMemoryUsage,
+} from "../core/search.js";
+import type { MemoryUsagePlan } from "../core/search.js";
 import { HostBridge } from "./bridge.js";
 import { assertRoutePair, configField, guardConfigResolution, installMemcurioSettings, pinnedRoute, settingsView } from "./settings.js";
-import type { Config, MemcurioSettings } from "./settings.js";
+import type { Config, MemcurioSettings, WriteApprovalMode } from "./settings.js";
+import { subagentExtractionMode, writeApprovalMode } from "./settings.js";
 import { installUiTransport } from "./ui-transport.js";
 import { NO_CWD_WORKSPACE, createWorkspaceGate, type WorkspaceGate } from "./workspace-policy.js";
 import { WorkspaceGateMeta } from "./workspace-gate-meta.js";
@@ -188,6 +199,26 @@ interface SessionRuntime {
    *  that was empty when the window opened stays open until its summary
    *  exists instead of stranding the summary (and its prompt-side guide). */
   staticInjected: boolean;
+  /** A5 negative latch: fingerprint (size + content hash) of the summary file
+   *  as last observed EMPTY. While the fingerprint is unchanged, the pre-step
+   *  skips the repeated static rebuild an empty store used to run on every
+   *  step; any content change (the fresh store's INIT summary landing) is a
+   *  new fingerprint, so the summary is injected exactly once in that same
+   *  window (the INIT-window semantics are unchanged). */
+  emptySummaryFingerprint?: string;
+  /** A11: header-derived subagent classification (feature-detected; false when
+   *  the host does not publish parentSession/delegationDepth/origin). */
+  isSubagent: boolean;
+  /** A4 per-turn usage de-duplication: a MEMORY.md block and its rollout refs
+   *  count once per turn even when search + read + cite all mention them. */
+  usageTurn: { blocks: Set<string>; refs: Set<string> };
+  /** A10 per-context-window write approval. A decision is reused for the rest
+   *  of the window in once-per-window mode and never across windows; an
+   *  in-flight ask is shared so concurrent writes cannot double-prompt. */
+  writeApproval: {
+    state?: "granted" | "denied";
+    inFlight?: Promise<"granted" | "denied" | "unavailable">;
+  };
   route?: { provider: string; model: string };
   /** Paired compaction state: the summary text plus the seqs of the messages
    *  the replacement shadows, pruned from evidence once the compaction
@@ -449,11 +480,296 @@ function isConversationMessage(message: Message): boolean {
  *  sessions (resume/fork, process restart) replay it, so the window must count
  *  as injected — otherwise the first pre-step appends a second copy. */
 function isMemcurioInjectionMessage(message: Message): boolean {
-  if (message.source.kind === MEMCURIO_MESSAGE_KIND) return true;
+  // Structural reads: a synthetic message (test double, future host shape) may
+  // omit the source; that is never one of our injections.
+  const source = message.source as { kind?: unknown; plugin?: unknown } | undefined;
+  if (source === undefined) return false;
+  if (source.kind === MEMCURIO_MESSAGE_KIND) return true;
   // Durable logs written before 0.1.7 carry the retired shared kind; a resumed
   // session replays them, and without this arm the window would re-inject.
-  const legacy = message.source as { kind?: unknown; plugin?: unknown };
+  const legacy = source as { kind?: unknown; plugin?: unknown };
   return legacy.kind === "plugin" && legacy.plugin === "@memcurio/dsh-plugin";
+}
+
+/** A11: is this session a subagent child? Feature-detects the durable header
+ *  fields the host publishes (0.2.x SessionHeader): origin "subagent",
+ *  delegationDepth > 0, or a parentSession link. A fork without any of those is
+ *  NOT classified as a subagent (ordinary forks share the parent's memory
+ *  budget and extraction policy). */
+export function isSubagentSession(session: Session): boolean {
+  const header = session.header as { origin?: unknown; delegationDepth?: unknown; parentSession?: unknown } | undefined;
+  if (header === undefined) return false;
+  if (header.origin === "subagent") return true;
+  if (typeof header.delegationDepth === "number" && header.delegationDepth > 0) return true;
+  return header.parentSession !== undefined;
+}
+
+/** Seqs of this plugin's injected summary messages that are still on the
+ *  model-visible surface. A surface replacement (compaction) removes the
+ *  shadowed nodes, so this list is the authoritative "is the block still in
+ *  the window?" answer (A5: re-open only when shadowing removed the block).
+ *  Returns undefined when the Session does not expose the surface API (a
+ *  structural test double), letting callers fall back to the seed-event fold. */
+function surfaceInjectionSeqs(session: Session): number[] | undefined {
+  const holder = session as unknown as {
+    surface?: { nodes?: readonly number[] };
+    eventAt?: (seq: number) => SessionEvent | undefined;
+  };
+  const nodes = holder.surface?.nodes;
+  if (nodes === undefined || typeof holder.eventAt !== "function") return undefined;
+  const seqs: number[] = [];
+  for (const seq of nodes) {
+    const event = holder.eventAt(seq);
+    const message = event === undefined ? undefined : messageFromEvent(event);
+    if (message !== undefined && isMemcurioInjectionMessage(message)) seqs.push(Number(seq));
+  }
+  return seqs;
+}
+
+/** A5: decide the per-window injection latch. The model-visible surface is
+ *  authoritative when available; a structural session double folds the seed
+ *  events instead, clearing the latch only when a SUCCESSFUL compaction
+ *  shadows the exact injected seq (A5: failed compaction and prune never
+ *  clear it). */
+function injectionLatchOf(session: Session, seedEvents?: readonly SessionEvent[]): boolean {
+  const surfaceSeqs = surfaceInjectionSeqs(session);
+  if (surfaceSeqs !== undefined) return surfaceSeqs.length > 0;
+  const holder = session as unknown as { snapshotEvents?: () => readonly SessionEvent[] };
+  const events = seedEvents ?? (typeof holder.snapshotEvents === "function" ? holder.snapshotEvents() : []);
+  let injectedSeq: number | undefined;
+  let pendingShadowed: readonly number[] | undefined;
+  for (const event of events) {
+    const message = messageFromEvent(event);
+    if (message !== undefined) {
+      if (isMemcurioInjectionMessage(message)) injectedSeq = Number(event.seq);
+    } else if (event.type === "compaction/summary") {
+      pendingShadowed = event.data.shadowedSeqs;
+    } else if (event.type === "compaction/end" && event.data.error === undefined) {
+      if (injectedSeq !== undefined && pendingShadowed?.includes(injectedSeq) === true) {
+        injectedSeq = undefined;
+      }
+      pendingShadowed = undefined;
+    }
+  }
+  return injectedSeq !== undefined;
+}
+
+/** A5: the latch after one SUCCESSFUL compaction. The surface already reflects
+ *  a landed replacement, so an empty answer re-opens the window; if the block
+ *  is still visible the window stays closed UNLESS the summary's shadow set
+ *  covers it (the replacement can settle after the end event, and a stale
+ *  surface must not lose memory for the rest of the window). A session
+ *  without the surface API folds its event log instead. */
+function injectionLatchAfterCompaction(session: Session, shadowedSeqs?: readonly number[]): boolean {
+  const seqs = surfaceInjectionSeqs(session);
+  if (seqs === undefined) return injectionLatchOf(session);
+  if (seqs.length === 0) return false;
+  const shadowed = new Set(shadowedSeqs ?? []);
+  return !seqs.some((seq) => shadowed.has(seq));
+}
+
+/** A5 negative-latch fingerprint: file size plus a content hash of
+ *  memory_summary.md. "absent" is its own fingerprint (an empty store), so an
+ *  empty window rebuilds nothing until Phase 2 writes the INIT summary. */
+function summaryFingerprint(root: string): string {
+  try {
+    const stat = lenientFileStat(root, "memory_summary.md");
+    if (!stat.exists) return "absent";
+    if (!stat.isFile) return "not-a-file:" + String(stat.bytes);
+    const read = readLenientText(root, "memory_summary.md");
+    const hash = createHash("sha1").update(read.text).digest("hex").slice(0, 16);
+    return String(stat.bytes) + ":" + hash;
+  } catch {
+    return "unreadable";
+  }
+}
+
+/** A10 write-approval policy inputs (pure; exported for the policy-table tests). */
+export interface WriteApprovalFacts {
+  mode: WriteApprovalMode;
+  kind: "remember" | "forget" | "update";
+  /** An approval service is composed AND its request seam is callable. */
+  hasChannel: boolean;
+  policy: "ask" | "never";
+  isSubagent: boolean;
+  windowState?: "granted" | "denied";
+}
+
+/** A10 closed verdict for one memory write. */
+export type WriteApprovalVerdict =
+  | { decision: "allow"; audit: string }
+  | { decision: "ask" }
+  | { decision: "reject"; reason: string };
+
+/**
+ * A10 approval policy table (plugin side).
+ *
+ * Additive remember must never break a session that cannot ask anyone: with no
+ * channel, a never policy, or a subagent, the write proceeds and the plugin
+ * writes its own audit row. Destructive forget/update writes fail closed
+ * unless an interactive answerer approved them — absence of a channel is NOT
+ * permission, and the self-written audit is evidence, never an approval. An
+ * explicit denial keeps that window closed for destructive writes.
+ */
+export function writeApprovalVerdict(facts: WriteApprovalFacts): WriteApprovalVerdict {
+  const additive = facts.kind === "remember";
+  const allow = (audit: string): WriteApprovalVerdict => ({ decision: "allow", audit });
+  const reject = (reason: string): WriteApprovalVerdict => ({ decision: "reject", reason });
+  if (facts.mode === "off") {
+    return additive
+      ? allow("allow:additive:approval-off")
+      : reject("memory write needs approval: destructive notes require an interactive approval channel and write approval is off");
+  }
+  if (facts.isSubagent) {
+    return additive
+      ? allow("allow:additive:subagent")
+      : reject("memory write needs approval: subagent sessions have no interactive approval channel for destructive notes");
+  }
+  if (!facts.hasChannel) {
+    return additive
+      ? allow("allow:additive:no-channel")
+      : reject("memory write needs approval: no approval answerer is available");
+  }
+  if (facts.policy === "never") {
+    return additive
+      ? allow("allow:additive:policy-never")
+      : reject("memory write rejected: the session approval policy is never");
+  }
+  if (facts.mode === "once-per-window") {
+    if (facts.windowState === "granted") {
+      return allow(additive ? "allow:additive:window-granted" : "allow:destructive:window-granted");
+    }
+    if (facts.windowState === "denied") {
+      return reject("memory write rejected: the user declined memory writes for this context window");
+    }
+  }
+  return { decision: "ask" };
+}
+
+/** A4: normalize one usage ref for per-turn de-duplication (a rollout path, a
+ *  rollout_summaries/ citation and a bare rollout key resolve to the same
+ *  filename, as do the :line-suffixed citation forms). */
+function usageRefName(ref: string): string {
+  const stripped = ref.trim().replace(/:\d+(?:-\d+)?$/, "");
+  return stripped.startsWith("rollout_summaries/") ? stripped.slice("rollout_summaries/".length) : stripped;
+}
+
+/** A4: turn a resolved usage plan into the refs this call may count, enforcing
+ *  the per-turn de-duplication (same block/rollout once per turn) and the
+ *  per-call caps (8 blocks, 8 citations per block, 32 refs overall). The turn
+ *  sets are MARKED here, so a later cite in the same turn cannot double-count a
+ *  block a search/read already counted. */
+export function collectUsageRefs(runtime: SessionRuntime, plan: MemoryUsagePlan): string[] {
+  const refs: string[] = [];
+  const push = (ref: string): boolean => {
+    const name = usageRefName(ref);
+    if (!name || runtime.usageTurn.refs.has(name)) return true;
+    runtime.usageTurn.refs.add(name);
+    refs.push(ref);
+    return refs.length < 32;
+  };
+  for (const block of plan.blocks) {
+    if (refs.length >= 32) break;
+    if (runtime.usageTurn.blocks.has(block.key)) continue;
+    if (runtime.usageTurn.blocks.size >= MAX_USAGE_BLOCKS_PER_CALL) break;
+    runtime.usageTurn.blocks.add(block.key);
+    for (const ref of block.refs) {
+      if (!push(ref)) break;
+    }
+  }
+  for (const ref of plan.refs) {
+    if (refs.length >= 32) break;
+    push(ref);
+  }
+  return refs;
+}
+
+/** One memory note kind (mirrors AdHocNote["kind"] without importing core). */
+export type MemoryWriteKind = "remember" | "forget" | "update";
+
+/** Apply-scoped dependencies of one write-approval decision. Passed in so the
+ *  A10 policy table stays pure and testable; audit/ask are the live seams. */
+export interface WriteApprovalContext {
+  mode: WriteApprovalMode;
+  hasChannel: boolean;
+  policy: "ask" | "never";
+  audit: (runtime: SessionRuntime, kind: string, decision: string) => Promise<void>;
+  ask: (runtime: SessionRuntime, exec: ToolExecution, kind: MemoryWriteKind) => Promise<"granted" | "denied" | "unavailable">;
+}
+
+/** A10: resolve one memory-write approval through the policy table, asking the
+ *  host only when the table says so and writing plugin-side audit evidence for
+ *  every outcome (evidence, never a decision input). */
+export async function resolveWriteApproval(
+  context: WriteApprovalContext,
+  runtime: SessionRuntime,
+  exec: ToolExecution,
+  kind: MemoryWriteKind,
+): Promise<{ decision: "allow" } | { decision: "reject"; reason: string }> {
+  const verdict = writeApprovalVerdict({
+    mode: context.mode,
+    kind,
+    hasChannel: context.hasChannel,
+    policy: context.policy,
+    isSubagent: runtime.isSubagent,
+    ...(runtime.writeApproval.state === undefined ? {} : { windowState: runtime.writeApproval.state }),
+  });
+  if (verdict.decision === "allow") {
+    await context.audit(runtime, kind, verdict.audit);
+    return { decision: "allow" };
+  }
+  if (verdict.decision === "reject") {
+    await context.audit(runtime, kind, "reject:" + kind);
+    return { decision: "reject", reason: verdict.reason };
+  }
+  const outcome = await context.ask(runtime, exec, kind);
+  if (outcome === "granted") {
+    if (context.mode === "once-per-window") runtime.writeApproval.state = "granted";
+    await context.audit(runtime, kind, "allow:host-approved");
+    return { decision: "allow" };
+  }
+  if (outcome === "unavailable" && kind === "remember") {
+    // Additive write, no answerer: additive must not break, log the evidence.
+    await context.audit(runtime, kind, "allow:additive:no-answerer");
+    return { decision: "allow" };
+  }
+  if (outcome === "denied" && context.mode === "once-per-window") runtime.writeApproval.state = "denied";
+  await context.audit(runtime, kind, outcome === "unavailable" ? "reject:no-answerer" : "reject:host-denied");
+  return {
+    decision: "reject",
+    reason:
+      outcome === "unavailable"
+        ? "memory write needs approval: no approval answerer is available"
+        : "memory write rejected: the user declined the memory write",
+  };
+}
+
+/** A4: count a resolved usage plan through the per-turn de-duplicator. */
+export async function registerUsagePlan(
+  runtime: SessionRuntime,
+  plan: MemoryUsagePlan,
+  isPaused: () => boolean,
+): Promise<string[]> {
+  if (isPaused()) return [];
+  const refs = collectUsageRefs(runtime, plan);
+  if (refs.length === 0) return [];
+  return registerMemoryUsage(runtime.root, refs, { isPaused });
+}
+
+/** A4: turn search hits into usage locators (MEMORY.md lines + rollout files);
+ *  the derived summary and skills are not reuse targets. */
+export function usageLocatorsForHits(
+  hits: ReadonlyArray<{ rel: string; line: number; locators?: ReadonlyArray<{ rel: string; line: number }> }>,
+): Array<{ rel: string; line: number }> {
+  const locators: Array<{ rel: string; line: number }> = [];
+  for (const hit of hits) {
+    for (const locator of hit.locators ?? [{ rel: hit.rel, line: hit.line }]) {
+      if (locator.rel === "MEMORY.md" || locator.rel.startsWith("rollout_summaries/")) {
+        locators.push({ rel: locator.rel, line: locator.line });
+      }
+    }
+  }
+  return locators;
 }
 
 /** Tool-call id of one tool result message: 0.1.7 carries it on the message
@@ -916,8 +1232,11 @@ function registerMemoryTools(
   sessions: Map<string, SessionRuntime>,
   bridge: HostBridge,
   /** Live inject-budget accessor: the tool must preview what real injection
-   *  would use, not the config-file base. */
-  injectBudget: () => number | undefined,
+   *  would use, not the config-file base (a subagent previews its quarter
+   *  budget — A11). */
+  injectBudget: (runtime: SessionRuntime) => number | undefined,
+  /** A10: live write-approval seams (policy table + host ask + audit). */
+  writeApproval: (runtime: SessionRuntime) => WriteApprovalContext,
   gate: WorkspaceGate,
 ): void {
   ctx.tools.register(defineTool({
@@ -929,12 +1248,23 @@ function registerMemoryTools(
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const runtime = requireEnabledSession(exec, sessions, gate);
-      return runTool(runtime, exec, async (gateOpen) => JSON.stringify(await integrationSearch(
-        runtime.root,
-        stringArg(args.query, "query", true, 10_000) ?? "",
-        integerArg(args.topK, "topK", 200, 200),
-        { isPaused: () => !gateOpen() },
-      )));
+      return runTool(runtime, exec, async (gateOpen) => {
+        // A6: top-K defaults to 10 and clamps into [1, 50] instead of throwing
+        // a TypeError when the model asks for a bigger window.
+        const result = await integrationSearch(
+          runtime.root,
+          stringArg(args.query, "query", true, 10_000) ?? "",
+          clampSearchTopK(args.topK),
+          // The plugin owns usage counting so it can apply the A4 block mapping
+          // and the per-turn de-duplication before anything is registered.
+          { trackUsage: false, isPaused: () => !gateOpen() },
+        );
+        const locators = usageLocatorsForHits(result.hits);
+        if (locators.length > 0) {
+          await registerUsagePlan(runtime, resolveMemoryUsage(runtime.root, locators), () => !gateOpen());
+        }
+        return JSON.stringify(result);
+      });
     },
   }));
 
@@ -974,13 +1304,28 @@ function registerMemoryTools(
       return runTool(runtime, exec, async (gateOpen) => {
         // Tag only after the read succeeded: a failed/nonexistent read must
         // not emit a UI usage tick the engine never counted.
-        const text = JSON.stringify(await integrationRead(runtime.root, {
+        const read = await integrationRead(runtime.root, {
           path: rel,
           lineOffset: integerArg(args.lineOffset, "lineOffset", 1),
           maxLines: integerArg(args.maxLines, "maxLines", undefined, 10_000),
           maxTokens: integerArg(args.maxTokens, "maxTokens", undefined, 20_000),
+          // A4: count through the shared block resolver so a MEMORY.md read
+          // maps to the provenance blocks it returned and the per-turn dedupe
+          // sees it; the core read would count before that is possible.
+          trackUsage: false,
           isPaused: () => !gateOpen(),
-        }));
+        });
+        const text = JSON.stringify(read);
+        if (read.content !== "" && (rel === "MEMORY.md" || rel.startsWith("rollout_summaries/"))) {
+          const returnedLines = read.content.split("\n").length;
+          await registerUsagePlan(
+            runtime,
+            resolveMemoryUsage(runtime.root, [
+              { rel, line: read.startLineNumber, lineEnd: read.startLineNumber + Math.max(0, returnedLines - 1) },
+            ]),
+            () => !gateOpen(),
+          );
+        }
         if (rel && gateOpen()) {
           bridge.tagToolReadHits(runtime.session.id, "memory_read", [rel]);
         }
@@ -1001,11 +1346,20 @@ function registerMemoryTools(
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       const runtime = requireEnabledSession(exec, sessions, gate);
+      const kind = noteKindArg(args.kind);
+      const content = stringArg(args.content, "content", true, 20_000) ?? "";
       return runTool(runtime, exec, async (gateOpen) => {
+        // A10: plugin-side approval policy. Additive remember never breaks a
+        // session that cannot ask; destructive forget/update fail closed
+        // unless an interactive answerer granted the write.
+        const verdict = await resolveWriteApproval(writeApproval(runtime), runtime, exec, kind);
+        if (verdict.decision === "reject") {
+          throw new Error(verdict.reason);
+        }
         const result = JSON.stringify(await integrationRemember(
           runtime.root,
-          stringArg(args.content, "content", true, 20_000) ?? "",
-          noteKindArg(args.kind),
+          content,
+          kind,
           { isPaused: () => !gateOpen() },
         ));
         // The note is durable when integrationRemember returns; push the new
@@ -1038,7 +1392,7 @@ function registerMemoryTools(
     isConcurrencySafe: () => true,
     async execute(_args, exec) {
       const runtime = requireEnabledSession(exec, sessions, gate);
-      return runTool(runtime, exec, async () => JSON.stringify(await integrationContext(runtime.root, injectBudget())));
+      return runTool(runtime, exec, async () => JSON.stringify(await integrationContext(runtime.root, injectBudget(runtime))));
     },
   }));
 
@@ -1060,7 +1414,16 @@ function registerMemoryTools(
         throw new TypeError("memory_cite requires at least one entry or rolloutId");
       }
       return runTool(runtime, exec, async (gateOpen) => {
-        const { counted } = await integrationCite(runtime.root, [...entries, ...rolloutIds], {
+        // A4: MEMORY.md:l-l citations expand to the blocks they cover; the
+        // turn de-duplicator drops anything search/read already counted and
+        // caps one citation call at 8 blocks. The engine still performs the
+        // counting, so "counted" stays the authoritative rollout-key list.
+        const plan = resolveCitationUsage(runtime.root, [...entries, ...rolloutIds]);
+        const refs = collectUsageRefs(runtime, plan);
+        if (refs.length === 0) {
+          return JSON.stringify({ counted: 0 });
+        }
+        const { counted } = await integrationCite(runtime.root, refs, {
           isPaused: () => !gateOpen(),
         });
         if (counted.length && gateOpen()) {
@@ -1183,6 +1546,114 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
   const fixedRoute = (): { provider: string; model: string } | undefined => pinnedRoute(live());
   bridgesByRoot.set(baseRoot, bridge);
   const warn = (error: unknown): void => ctx.logger.warn("memcurio: %s", String(error));
+
+  // ------------------------------------------------- A10/A11/A4 write paths
+  /** Structural slice of the host approval service (optional dependency: a
+   *  composition without it simply has no interactive channel). */
+  interface ApprovalServiceLike {
+    config?: { policy?: unknown };
+    overrideOf?: (session: Session) => unknown;
+    request?: (request: {
+      agent: unknown;
+      toolName: string;
+      reason?: string;
+      callId?: unknown;
+      signal?: AbortSignal;
+    }) => Promise<unknown>;
+  }
+  /** Captured through a scoped inject so a composition without the service
+   *  leaves the slot undefined (no channel = additive writes self-audit,
+   *  destructive writes fail closed). */
+  let approvalService: ApprovalServiceLike | undefined;
+  ctx.inject(["approval"], (scoped) => {
+    approvalService = (scoped as unknown as { approval?: ApprovalServiceLike }).approval;
+    return () => {
+      approvalService = undefined;
+    };
+  });
+
+  /** A11: whether this runtime's Phase-1 extraction evidence is skipped. */
+  const extractionSkipped = (runtime: SessionRuntime): boolean =>
+    runtime.isSubagent && subagentExtractionMode(config) === "skip";
+
+  /** A11: static injection budget. A subagent child gets summary-lite (a
+   *  quarter of the session budget): it needs routing-level context for its
+   *  delegated task, not the full cross-session handbook. */
+  const injectBudgetFor = (runtime: SessionRuntime): number | undefined => {
+    const configured = live().injectBudgetTokens;
+    if (!runtime.isSubagent) return configured;
+    const base = configured ?? DEFAULT_MAX_INJECT_TOKENS;
+    return Math.max(1, Math.floor(base / 4));
+  };
+
+  /** A10: effective session approval policy (host override, else configured). */
+  const approvalPolicyOf = (session: Session): "ask" | "never" => {
+    const override = approvalService?.overrideOf?.(session);
+    if (override === "never" || override === "ask") return override;
+    return approvalService?.config?.policy === "never" ? "never" : "ask";
+  };
+
+  /** A10: plugin-side approval evidence row. "Audit is evidence, not
+   *  approval": this row is never read back to decide a write. */
+  const auditWriteApproval = async (runtime: SessionRuntime, kind: string, decision: string): Promise<void> => {
+    try {
+      const idx = await Index.create(indexDb(runtime.root));
+      try {
+        idx.audit("write.approval", kind, decision);
+      } finally {
+        idx.close();
+      }
+    } catch {
+      void 0;
+    }
+  };
+
+  /** A10: ask the host for one write approval (single-flight per window, so
+   *  concurrent writes cannot double-prompt). Any throw (no open turn, audit
+   *  commit failure) degrades to unavailable, never to a grant. */
+  const askWriteApproval = async (
+    runtime: SessionRuntime,
+    exec: ToolExecution,
+    kind: "remember" | "forget" | "update",
+  ): Promise<"granted" | "denied" | "unavailable"> => {
+    const inFlight = runtime.writeApproval.inFlight;
+    if (inFlight !== undefined) return inFlight;
+    const decision: Promise<"granted" | "denied" | "unavailable"> = (async () => {
+      const service = approvalService;
+      if (service?.request === undefined) return "unavailable";
+      try {
+        // Method call (not an extracted reference): the host service uses its
+        // own state/projection handles on \`this\`.
+        const outcome = await service.request({
+          agent: exec.agent,
+          toolName: "memory_remember:" + kind,
+          reason: "memcurio wants to record a " + kind + " memory note",
+          callId: exec.callId,
+          signal: exec.signal,
+        });
+        if (outcome === "allowed-once") return "granted";
+        if (outcome === "unavailable") return "unavailable";
+        return "denied";
+      } catch {
+        return "unavailable";
+      }
+    })();
+    runtime.writeApproval.inFlight = decision;
+    try {
+      return await decision;
+    } finally {
+      if (runtime.writeApproval.inFlight === decision) runtime.writeApproval.inFlight = undefined;
+    }
+  };
+
+  /** A10: live apply-scoped seams for one write-approval decision. */
+  const writeApprovalContext = (runtime: SessionRuntime): WriteApprovalContext => ({
+    mode: writeApprovalMode(config),
+    hasChannel: approvalService?.request !== undefined,
+    policy: approvalPolicyOf(runtime.session),
+    audit: auditWriteApproval,
+    ask: askWriteApproval,
+  });
   // Last worker route observed anywhere in this process. A session whose own
   // route never materializes (retire during shutdown, a headless session)
   // still gets a usable route instead of parking its jobs as blocked.
@@ -1720,12 +2191,11 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
       const message = messageFromEvent(event);
       if (message) {
         if (isConversationMessage(message)) {
+          // A11: opted-in subagents contribute no extraction evidence.
+          if (extractionSkipped(runtime)) continue;
           const evidence = messageEvidence(message);
           await adapter.messageSeen(session.id, partIdFor(event.type, event.seq), evidence);
           bridge.tagEvidence(session.id, partIdFor(event.type, event.seq), evidence.kind, evidence.text);
-        } else if (isMemcurioInjectionMessage(message)) {
-          // The replayed prefix already carries this window's snapshot.
-          runtime.staticInjected = true;
         }
       } else if (event.type === "tool/call") {
         let parsed: unknown;
@@ -1754,29 +2224,17 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
       } else if (event.type === "compaction/end") {
         if (event.data.error === undefined) {
           await settleCompaction(runtime, session.id, event.data.compactionId);
-          runtime.staticInjected = false;
         }
       } else if (event.type === "compaction/prune") {
         const pruned = pruneShadowedEvidence(adapter, session.id, event.data.shadowedSeqs);
         if (pruned.length > 0) bridge.tagPrune(session.id, pruned);
       }
     }
-  };
-
-  /** Recompute the per-window injection latch from seed history without
-   *  replaying evidence. A fenced/re-enabled session may already carry this
-   *  window's memcurio message; injecting again would duplicate the summary. */
-  const seedInjectedLatch = (seedEvents: readonly SessionEvent[]): boolean => {
-    let injected = false;
-    for (const event of seedEvents) {
-      const message = messageFromEvent(event);
-      if (message && isMemcurioInjectionMessage(message)) {
-        injected = true;
-      } else if (event.type === "compaction/end" && event.data.error === undefined) {
-        injected = false;
-      }
-    }
-    return injected;
+    if (!runtime.enabled || runtime.gateEpoch !== epoch) return;
+    // A5: recompute the window latch from the replayed surface. A successful
+    // compaction in the seed only re-opens the window when its replacement
+    // shadowed the block; a seed that still carries it injects nothing.
+    runtime.staticInjected = injectionLatchOf(session, seedEvents);
   };
 
   /** Turn memory on for a runtime. First adoption creates the store and (for a
@@ -1794,7 +2252,13 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
     if (runtime.retirement !== undefined) return;
     runtime.enabled = true;
     disabledSessionIds.delete(runtime.session.id);
-    runtime.staticInjected = replay ? false : seedInjectedLatch(seedEvents);
+    // A5: derive the latch from the model-visible surface (a re-enable keeps
+    // this window's already-injected block; a first adoption recomputes it
+    // after the queued replay completes). A bare "a compaction happened"
+    // signal is no longer enough to re-inject.
+    runtime.staticInjected = replay ? false : injectionLatchOf(runtime.session, seedEvents);
+    runtime.emptySummaryFingerprint = undefined;
+    runtime.writeApproval = {};
     runtime.gateAbort = new AbortController();
     const epoch = ++runtime.gateEpoch;
     runtime.adapter.resume();
@@ -2044,6 +2508,9 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
       queue: Promise.resolve(),
       workerQueue: Promise.resolve(),
       staticInjected: false,
+      isSubagent: isSubagentSession(session),
+      usageTurn: { blocks: new Set(), refs: new Set() },
+      writeApproval: {},
       route: seededRoute,
       pendingCompactions: new Map(),
       abort: new AbortController(),
@@ -2239,7 +2706,8 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
     if (Number(event.seq) < runtime.enabledFromSeq) return;
     const message = messageFromEvent(event);
     if (message) {
-      if (isConversationMessage(message)) {
+      // A11: extraction-skipped subagents contribute no conversation evidence.
+      if (isConversationMessage(message) && !extractionSkipped(runtime)) {
         const partId = partIdFor(event.type, event.seq);
         const evidence = messageEvidence(message);
         const epoch = runtime.gateEpoch;
@@ -2251,7 +2719,14 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
           }
         }, warn);
       }
+    } else if (event.type === "turn/start") {
+      // A4: usage de-duplication is per turn (a new turn starts fresh).
+      runtime.usageTurn.blocks.clear();
+      runtime.usageTurn.refs.clear();
     } else if (event.type === "turn/end") {
+      // A4: close this turn's usage de-duplication window.
+      runtime.usageTurn.blocks.clear();
+      runtime.usageTurn.refs.clear();
       // The idle checkpoint is a fast durable write (event lane, awaited by
       // flush); the model drain and the codex-style automatic Phase-2
       // consolidation run detached on the worker lane so a slow extraction
@@ -2261,6 +2736,11 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
         if (!runtime.enabled) return;
         await idle.catch(() => undefined);
         if (!runtime.enabled) return;
+        // A11: an extraction-skipped subagent queues no Phase-1 drain work.
+        if (extractionSkipped(runtime)) {
+          await bridge.refresh(runtime.root).catch(warn);
+          return;
+        }
         await runtime.adapter.processPendingExtractions();
         if (!runtime.enabled) return;
         await runtime.adapter.maybeConsolidate();
@@ -2275,10 +2755,18 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
       });
     } else if (event.type === "compaction/end") {
       if (event.data.error === undefined) {
-        runtime.staticInjected = false;
-        // The compaction opens a new context window; the log rewrite may have
-        // dropped the injected memory message, so the next pre-step injects
-        // the (possibly newer) summary once more.
+        // A5: a successful compaction opens a new window ONLY when its
+        // replacement shadowed the injected block away. The surface already
+        // reflects the replacement, so it is the authoritative answer: if the
+        // block is still there, re-injecting would duplicate it. A failed
+        // compaction (the error arm) and a model-free prune never clear it.
+        runtime.staticInjected = injectionLatchAfterCompaction(
+          session,
+          runtime.pendingCompactions.get(event.data.compactionId)?.shadowedSeqs,
+        );
+        // A10: a new context window starts a new once-per-window approval
+        // cadence; the previous window's grant/denial never carries over.
+        runtime.writeApproval = {};
         void enqueue(runtime, async () => {
           if (!runtime.enabled) return;
           await settleCompaction(runtime, session.id, event.data.compactionId);
@@ -2317,7 +2805,11 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
     const epoch = runtime.gateEpoch;
     void enqueue(runtime, async () => {
       if (!runtime.enabled || runtime.gateEpoch !== epoch) return;
-      await runtime.adapter.toolExecuted(session.id, exec.name, details);
+      // A11: skipped subagent extraction also skips its tool evidence; the UI
+      // read-hit tags below still fire.
+      if (!extractionSkipped(runtime)) {
+        await runtime.adapter.toolExecuted(session.id, exec.name, details);
+      }
       if (!runtime.enabled || runtime.gateEpoch !== epoch) return;
       if (DSH_TOOL_PRESET.readTools.includes(exec.name)) {
         const readPath = details?.filePath ?? details?.path;
@@ -2371,7 +2863,9 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
     const runtime = sessions.get(sessionId);
     if (runtime === undefined || !runtime.enabled) return false;
     try {
-      const summary = readWorkspaceText(runtime.root, "memory_summary.md");
+      // A6: read the summary through the lenient reader so a >1 MiB
+      // hand-edited summary still yields the guide instead of throwing.
+      const summary = readLenientText(runtime.root, "memory_summary.md").text;
       if (summary.trim() === "") return false;
       return sanitizeForInjection(summary).safe;
     } catch {
@@ -2434,9 +2928,17 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
       // through the memory tools only. The per-turn dynamic retrieval of
       // v1.9–v2.0 is removed.
       if (runtime.staticInjected) return decision;
+      // A5: negative latch for an EMPTY store. The window used to rebuild the
+      // static context on every step while no summary existed; skip the
+      // rebuild until the summary file fingerprint changes, so the fresh
+      // store's INIT summary still lands in this same window exactly once.
+      const fingerprint = summaryFingerprint(runtime.root);
+      if (runtime.emptySummaryFingerprint !== undefined && runtime.emptySummaryFingerprint === fingerprint) {
+        return decision;
+      }
       let staticPiece: string;
       try {
-        staticPiece = await runtime.adapter.buildStaticContext(runtime.workdir, live().injectBudgetTokens);
+        staticPiece = await runtime.adapter.buildStaticContext(runtime.workdir, injectBudgetFor(runtime));
       } catch (err) {
         // Injection is read-only augmentation: a memory-store hiccup must
         // never fail the model step. staticInjected stays false, so the
@@ -2453,9 +2955,16 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
       // window open lets guide and data arrive on the same step; a non-empty
       // snapshot latches it as before, so steady-state steps never re-inject
       // and only a compaction opens the next window.
-      if (!staticPiece || !runtime.enabled) return decision;
+      if (!staticPiece || !runtime.enabled) {
+        // A5: remember the empty fingerprint ONLY after a successful empty
+        // read; a failed build (the catch above) leaves it undefined so the
+        // next step retries.
+        if (runtime.enabled) runtime.emptySummaryFingerprint = fingerprint;
+        return decision;
+      }
+      runtime.emptySummaryFingerprint = undefined;
       runtime.staticInjected = true;
-      bridge.tagInjection(runtime.session.id, staticPiece, live().injectBudgetTokens);
+      bridge.tagInjection(runtime.session.id, staticPiece, injectBudgetFor(runtime));
     return { ...decision, messages: [...decision.messages, memoryMessage(staticPiece)] };
   }, { global: true });
 
@@ -2463,7 +2972,14 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
   // composition base), and every read below goes through `live()` so volatile
   // Settings edits are honored.
   if (live().registerTools) {
-    registerMemoryTools(ctx, sessions, bridge, () => live().injectBudgetTokens, workspaceGate);
+    registerMemoryTools(
+      ctx,
+      sessions,
+      bridge,
+      (runtime) => injectBudgetFor(runtime),
+      (runtime) => writeApprovalContext(runtime),
+      workspaceGate,
+    );
     memoryToolsRegistered = true;
     // Per-agent visibility gate. Handler checks above are the authority; this
     // removes the schemas entirely for disabled workspaces when the host

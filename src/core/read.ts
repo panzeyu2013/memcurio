@@ -3,9 +3,10 @@ import type { Dirent } from "node:fs";
 import { join, relative } from "node:path";
 
 import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
+import { readLenientLineWindow } from "./lenient.js";
 import { memoryWorkspace } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
-import { registerMemoryUsage } from "./search.js";
+import { registerMemoryUsage, resolveMemoryUsage, usageRefsOfPlan } from "./search.js";
 import { MAX_WORKSPACE_FILE_BYTES } from "./workspace.js";
 import { estimateTokens } from "./budget.js";
 
@@ -172,22 +173,33 @@ export async function readMemory(
   if (!meta.isFile()) {
     throw new Error(`memory path is not a file: ${JSON.stringify(opts.path)}`);
   }
-  // TODO(A6, owner=retrieval): a >1MiB hand-edited file still throws here.
-  // A6's lenient read helper (for inject/read/list/consolidate snapshot) is
-  // the fix; this read face only gained the recovery-pending degradation.
-  if (meta.size > MAX_WORKSPACE_FILE_BYTES) {
-    throw new Error(`memory file exceeds ${MAX_WORKSPACE_FILE_BYTES} byte limit`);
-  }
-  const raw = readFileSync(resolved, "utf-8");
-  const lines = raw.split("\n");
   const start = Math.max(1, opts.lineOffset ?? 1);
-  if (start > lines.length) {
-    throw new Error(`line offset ${start} exceeds file length`);
+  let content: string;
+  let truncated: boolean;
+  if (meta.size > MAX_WORKSPACE_FILE_BYTES) {
+    // A6: a hand-edited >1 MiB file must not wedge the read face. Stream a
+    // bounded line window out of it (the same line semantics as the small-file
+    // path) instead of throwing on every read.
+    const window = readLenientLineWindow(root, opts.path, {
+      startLine: start,
+      ...(opts.maxLines === undefined ? {} : { maxLines: opts.maxLines }),
+    });
+    if (window.totalLines > 0 && start > window.totalLines) {
+      throw new Error(`line offset ${start} exceeds file length`);
+    }
+    content = window.lines.join("\n");
+    truncated = window.truncated;
+  } else {
+    const raw = readFileSync(resolved, "utf-8");
+    const lines = raw.split("\n");
+    if (start > lines.length) {
+      throw new Error(`line offset ${start} exceeds file length`);
+    }
+    let end = opts.maxLines === undefined ? lines.length : start - 1 + Math.max(1, opts.maxLines);
+    end = Math.min(end, lines.length);
+    content = lines.slice(start - 1, end).join("\n");
+    truncated = end < lines.length;
   }
-  let end = opts.maxLines === undefined ? lines.length : start - 1 + Math.max(1, opts.maxLines);
-  end = Math.min(end, lines.length);
-  let content = lines.slice(start - 1, end).join("\n");
-  let truncated = end < lines.length;
 
   const maxTokens = (opts.maxTokens ?? 0) > 0 ? opts.maxTokens ?? 0 : DEFAULT_READ_MAX_TOKENS;
   const contentLines = content.split("\n");
@@ -240,13 +252,27 @@ export async function readMemory(
   // Usage counts a genuine memory REUSE: a read whose content the injection
   // scan blocks never reaches the model, so it must not inflate telemetry.
   // UI previews opt out explicitly (trackUsage:false).
+  //
+  // A4: a MEMORY.md read is real reuse of the Task Group blocks its returned
+  // line range falls into, so it counts those blocks' cited rollout summaries;
+  // a rollout summary read counts itself; the derived memory_summary.md never
+  // counts. Without this mapping MEMORY.md reads were invisible to the
+  // selection window and their sources aged out unused.
   if (
     verdict.safe &&
-    rel.startsWith("rollout_summaries/") &&
+    content !== "" &&
+    (rel === "MEMORY.md" || rel.startsWith("rollout_summaries/")) &&
     opts.trackUsage !== false &&
     opts.isPaused?.() !== true
   ) {
-    await registerMemoryUsage(root, [rel], { isPaused: opts.isPaused });
+    const returnedLines = content.split("\n").length;
+    const plan = resolveMemoryUsage(root, [
+      { rel, line: start, lineEnd: start + Math.max(0, returnedLines - 1) },
+    ]);
+    const refs = usageRefsOfPlan(plan);
+    if (refs.length > 0) {
+      await registerMemoryUsage(root, refs, { isPaused: opts.isPaused });
+    }
   }
   if (!verdict.safe) {
     return {

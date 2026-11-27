@@ -19,6 +19,11 @@ const entrySchema = Schema.object({
     storeSweepIntervalMs: Schema.number().step(1).min(1_000).max(3_600_000).default(300_000),
     defaultWorkspaceEnabled: Schema.boolean().default(true).volatile(),
     workspaceOverrides: Schema.dict(Schema.object({ enabled: Schema.boolean() })).default({}).volatile(),
+    // A10: write-approval cadence; A11: subagent extraction policy. Both are
+    // live-editable (volatile) but deliberately absent from settingsView so the
+    // existing settings surface contract stays unchanged.
+    writeApproval: Schema.union(["off", "once-per-window", "always"]).default("once-per-window").volatile(),
+    subagentExtraction: Schema.union(["keep", "skip"]).default("keep").volatile(),
 });
 /** The one settings schema: the Loader validates every write with it and the
  *  settings service projects the volatile fields into the configuration form.
@@ -65,6 +70,15 @@ export function settingsView(config) {
         storeRetentionDays: read(config.storeRetentionDays) ?? 0.5,
         storeTrashDays: read(config.storeTrashDays) ?? 7,
     };
+}
+/** Live A10 write-approval cadence (default once-per-window). */
+export function writeApprovalMode(config) {
+    const value = read(config.writeApproval);
+    return value === "off" || value === "always" || value === "once-per-window" ? value : "once-per-window";
+}
+/** Live A11 subagent extraction policy (default keep). */
+export function subagentExtractionMode(config) {
+    return read(config.subagentExtraction) === "skip" ? "skip" : "keep";
 }
 /** Non-empty trimmed half of the worker route. */
 function routeHalf(value) {

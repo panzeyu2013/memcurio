@@ -9,9 +9,36 @@
  * keep the counting behavior through api.integration*.
  */
 import { Index } from "../core/db.js";
+import { GROUP_COUNT_HARD, GROUP_COUNT_SOFT, GROUP_HARD_BYTES, GROUP_SOFT_BYTES, MEMORY_HARD_BYTES, MEMORY_SOFT_BYTES, measureMemoryCapacity, } from "../core/capacity.js";
 import { indexDb } from "../core/paths.js";
 import { listMemory, readMemory } from "../core/read.js";
 import { searchMemory } from "../core/search.js";
+import { readWorkspaceText } from "../core/workspace.js";
+/** Measure MEMORY.md for the state surface. An unreadable (e.g. oversized)
+ *  handbook reports 0 bytes rather than failing the whole status call. */
+function capacityStatus(root) {
+    let memory = "";
+    try {
+        memory = readWorkspaceText(root, "MEMORY.md");
+    }
+    catch {
+        memory = "";
+    }
+    const measured = measureMemoryCapacity(memory);
+    return {
+        bytes: measured.bytes,
+        softBytes: MEMORY_SOFT_BYTES,
+        hardBytes: MEMORY_HARD_BYTES,
+        groups: measured.groups,
+        groupSoftBytes: GROUP_SOFT_BYTES,
+        groupHardBytes: GROUP_HARD_BYTES,
+        groupCountSoft: GROUP_COUNT_SOFT,
+        groupCountHard: GROUP_COUNT_HARD,
+        overSoft: measured.soft.length > 0,
+        overHard: measured.bytes > MEMORY_HARD_BYTES,
+        softWarnings: measured.soft,
+    };
+}
 const MAX_HIT_CHARS = 500;
 /** Search the memory workspace (redacted, injection-filtered, 500-char
  *  truncated hits). Workbench previews opt out of usage telemetry
@@ -57,6 +84,7 @@ export async function status(root) {
                 dead: jobs.filter((job) => job.status === "dead").length,
             },
             auditCount: index.auditCount(),
+            capacity: capacityStatus(root),
         };
     }
     finally {

@@ -3,7 +3,8 @@ import { ConsolidationSummaryError } from "./core/consolidate.js";
 import { resolve } from "node:path";
 import { loadConfig } from "./core/config.js";
 import { pipelineConfig } from "./core/config.js";
-import { ConsolidationContentionError, LlmLoopConsolidateProvider, RuleConsolidateProvider, runConsolidation } from "./core/consolidate.js";
+import { ConsolidationContentionError, currentMemoryCitations, LlmLoopConsolidateProvider, RuleConsolidateProvider, runConsolidation } from "./core/consolidate.js";
+import { CAPACITY_BACKOFF_MS, CapacityError } from "./core/capacity.js";
 import { Index } from "./core/db.js";
 import type { ExtractProvider, EvidenceInput, RolloutSnapshot } from "./core/extract.js";
 import { createEvidenceSnapshot, enqueueExtractionJob, LlmExtractProvider, policyRepairAuditor, processExtractionQueue, ProviderNotConfiguredError, stageSession } from "./core/extract.js";
@@ -750,8 +751,9 @@ export class MemcurioAdapter {
   private stagePruneRetentionWithRows(
     idx: Index,
     maxUnusedDays: number,
+    keepKeys: readonly string[] = [],
   ): Array<{ rollout_key: string; artifact_filename: string | null }> {
-    return idx.stagePruneRetention(200, maxUnusedDays);
+    return idx.stagePruneRetention(200, maxUnusedDays, keepKeys);
   }
 
   /** Conservatively extract path operands of whitelisted read-only commands
@@ -1328,7 +1330,12 @@ export class MemcurioAdapter {
         // workspace diff then surfaces the deletion and removes dependent
         // MEMORY.md blocks (codex-style).
         try {
-          const pruned = this.stagePruneRetentionWithRows(idx, cfg.maxUnusedDays);
+          // A3 keep-set: rollout summaries cited by the current handbook are
+          // load-bearing evidence and survive the age window even when their
+          // selected_for_phase2 flag was reset by re-extraction.
+          const citedFilenames = currentMemoryCitations(root);
+          const keepKeys = citedFilenames.length > 0 ? idx.stageKeysForArtifactFilenames(citedFilenames) : [];
+          const pruned = this.stagePruneRetentionWithRows(idx, cfg.maxUnusedDays, keepKeys);
           if (pruned.length > 0) {
             idx.audit("prune.retention", "-", `${pruned.length} row(s) pruned by retention cleanup`);
           }
@@ -1349,7 +1356,9 @@ export class MemcurioAdapter {
           // unlink above) is an orphan that would keep stale MEMORY.md
           // citations alive forever. Sweep it on the next entry prune.
           // Pending rows (still in the DB) are never touched. Best effort.
-          const keepFilenames = new Set(idx.stageArtifactFilenames());
+          // Same keep-set as the retention recycle: a file cited by MEMORY.md
+          // is never an orphan, even when its stage-1 row is gone (A3).
+          const keepFilenames = new Set([...idx.stageArtifactFilenames(), ...citedFilenames]);
           for (const rel of listWorkspaceFiles(root, "rollout_summaries")) {
             if (keepFilenames.has(rel.slice("rollout_summaries/".length))) {
               continue;
@@ -1648,6 +1657,33 @@ export class MemcurioAdapter {
           // best effort
         }
         this.log("debug", "automatic consolidation contended", { error: String(err) });
+        return;
+      }
+      if (err instanceof CapacityError) {
+        // A12/A13: a capacity rejection is deterministic (the candidate content
+        // is over a hard byte ceiling) and not the provider's fault. Park the
+        // automatic trigger as blocked(capacity) with a six-hour backoff and do
+        // NOT touch the attempts brake: incrementing would silently exhaust the
+        // pause budget on a condition only an operator/model edit can fix, and
+        // clearing it would erase an honest failure history.
+        try {
+          const idx = await Index.create(indexDb(root));
+          try {
+            idx.metaSet("consolidation_auto_failed", new Date().toISOString());
+            idx.metaSet(AUTO_CONSOLIDATE_KIND_KEY, "capacity");
+            idx.metaSet(AUTO_CONSOLIDATE_RETRY_AT_KEY, new Date(Date.now() + CAPACITY_BACKOFF_MS).toISOString());
+            idx.audit(
+              "consolidate.auto_capacity_blocked",
+              "-",
+              `blocked(capacity) retry_in=${String(Math.round(CAPACITY_BACKOFF_MS / 3_600_000))}h: ${String(err).slice(0, 240)}`,
+            );
+          } finally {
+            idx.close();
+          }
+        } catch {
+          // best effort
+        }
+        this.log("warn", "automatic consolidation blocked by capacity", { error: String(err) });
         return;
       }
       const kind = MemcurioAdapter.failureKindOf(err);

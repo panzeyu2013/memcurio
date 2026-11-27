@@ -17,11 +17,12 @@ import { SESSION_FORMAT_VERSION, SessionId, SessionSeq } from "@deepseek-ai/dsh-
 import type { Session, SessionEvent } from "@deepseek-ai/dsh-session";
 
 import * as api from "../src/api.js";
+import { estimateTokens } from "../src/core/budget.js";
 import { Index } from "../src/core/db.js";
 import { indexDb } from "../src/core/paths.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
 
-import { createTestHost, disposeTestHost } from "./support/host.js";
+import { createTestHost, disposeTestHost, executeOne } from "./support/host.js";
 import { createTempRoots } from "./support/temp.js";
 
 const plugin = await import("../src/plugin/index.js");
@@ -927,5 +928,258 @@ describe("telemetry and session routes", () => {
     detach();
     await pluginFiber.dispose();
     await disposeFibers(fibers);
+  });
+});
+describe("A4 MEMORY.md usage through the native tools", () => {
+  interface CitedStore {
+    root: string;
+    filename: string;
+    rolloutKey: string;
+  }
+
+  async function seedCitedBlock(root: string, rolloutKey: string): Promise<CitedStore> {
+    const idx = await Index.create(indexDb(root));
+    let filename = "";
+    try {
+      idx.stageUpsert({
+        rolloutKey,
+        rawMemory: "raw",
+        rolloutSummary: "summary",
+        rolloutSlug: rolloutKey,
+        // Recent on purpose: the boot retention prune must not recycle it.
+        sourceUpdatedAt: new Date().toISOString(),
+      });
+      filename = idx.stageGet(rolloutKey)?.artifactFilename ?? "";
+    } finally {
+      idx.close();
+    }
+    writeWorkspaceText(root, "rollout_summaries/" + filename, "cited recap\n");
+    writeWorkspaceText(
+      root,
+      "MEMORY.md",
+      [
+        "# Task Group: telemetry",
+        "scope: telemetry",
+        "",
+        "## Reusable knowledge",
+        "",
+        "- cited-memory-token detail",
+        "",
+        "### rollout_summary_files",
+        "",
+        "- rollout_summaries/" + filename,
+        "",
+      ].join("\n"),
+    );
+    return { root, filename, rolloutKey };
+  }
+
+  function usageOf(root: string, rolloutKey: string): Promise<number> {
+    return (async () => {
+      const idx = await Index.create(indexDb(root));
+      try {
+        return idx.stageGet(rolloutKey)?.usageCount ?? 0;
+      } finally {
+        idx.close();
+      }
+    })();
+  }
+
+  test("a MEMORY.md read maps its line range to the block's cited rollout; read+cite dedupe per turn", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("usage-read-block"), { meta: { cwd: join(root, "workspace") } });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(session);
+    const store = await seedCitedBlock(root, "dsh|usage-read-block");
+    const run = (name: string, args: Record<string, unknown>) => executeOne(ctx, {
+      callId: ToolCallId("usage-" + name),
+      name,
+      arguments: args,
+      agent: { session },
+    });
+
+    const read = await run("memory_read", { path: "MEMORY.md", lineOffset: 1, maxLines: 10 });
+    expect(read.isError).toBe(false);
+    expect(await usageOf(root, store.rolloutKey)).toBe(1);
+
+    // Same turn: citing the same block must not count it twice.
+    const cite = await run("memory_cite", { entries: ["MEMORY.md:6-10"], rolloutIds: [] });
+    expect(cite.isError).toBe(false);
+    expect(await usageOf(root, store.rolloutKey)).toBe(1);
+    // The derived summary never counts as reuse.
+    writeWorkspaceText(root, "memory_summary.md", "- routing line\n");
+    await run("memory_read", { path: "memory_summary.md" });
+    expect(await usageOf(root, store.rolloutKey)).toBe(1);
+
+    // A new turn starts a fresh de-duplication window: the same cite counts.
+    session.append("turn/start", { turn: 2 });
+    await ctx.sessions.flush(session);
+    const again = await run("memory_cite", { entries: ["MEMORY.md:6-10"], rolloutIds: [] });
+    expect(again.isError).toBe(false);
+    expect(await usageOf(root, store.rolloutKey)).toBe(2);
+
+    detach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
+
+  test("a memory_search hit inside a MEMORY.md block bumps that block's cited rollout", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("usage-search-block"), { meta: { cwd: join(root, "workspace") } });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(session);
+    const store = await seedCitedBlock(root, "dsh|usage-search-block");
+    const search = await executeOne(ctx, {
+      callId: ToolCallId("usage-search"),
+      name: "memory_search",
+      arguments: { query: "cited-memory-token" },
+      agent: { session },
+    });
+    expect(search.isError).toBe(false);
+    expect(await usageOf(root, store.rolloutKey)).toBe(1);
+
+    detach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
+});
+
+describe("A11 subagent summary-lite and extraction policy", () => {
+  test("a subagent gets at most a quarter of the injection budget", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const workdir = join(root, "workspace");
+    const parent = ctx.sessions.prepare(SessionId("a11-parent"), { meta: { cwd: workdir } });
+    const parentDetach = ctx.sessions.enter(parent);
+    ctx.sessions.announce(parent);
+    const child = ctx.sessions.prepare(SessionId("a11-child"), {
+      meta: { cwd: workdir, origin: "subagent", delegationDepth: 1 },
+    });
+    const childDetach = ctx.sessions.enter(child);
+    ctx.sessions.announce(child);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: true,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(parent);
+    await ctx.sessions.flush(child);
+    const body = ["v1", "", "## User preferences", ""];
+    for (let i = 0; i < 120; i += 1) {
+      body.push("- line " + String(i) + " a long preference detail that fills the injection budget");
+    }
+    writeWorkspaceText(root, "memory_summary.md", body.join("\n") + "\n");
+    const carrier = { [Context.filter]: () => false } as never;
+    const stepFor = async (session: Session): Promise<string> => {
+      const userMsg = createUserMessage({ content: [{ type: "text", text: "hello" }], source: { kind: "user" } });
+      const payload = {
+        agent: { session, options: {} },
+        messages: [userMsg],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+      } as never;
+      const decision = await ctx.waterfall(carrier, "agent/pre-step", payload, async (): Promise<PreStepDecision> => ({
+        kind: "enter",
+        messages: [userMsg],
+      }));
+      if (decision.kind !== "enter") throw new Error("expected enter");
+      const injected = decision.messages[1] as { content: readonly { type: string; text?: string }[] } | undefined;
+      return (injected?.content ?? []).map((block) => (block.type === "text" ? (block.text ?? "") : "")).join("");
+    };
+    const parentBlock = await stepFor(parent);
+    const childBlock = await stepFor(child);
+    const parentTokens = estimateTokens(parentBlock);
+    const childTokens = estimateTokens(childBlock);
+    expect(parentTokens).toBeGreaterThan(0);
+    expect(childTokens).toBeGreaterThan(0);
+    // Default budget is 2500 tokens: the child is capped at 625.
+    expect(childTokens).toBeLessThanOrEqual(Math.ceil(2500 / 4));
+    expect(childTokens).toBeLessThan(parentTokens);
+    parentDetach();
+    childDetach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
+
+  async function extractionEvidenceFor(options: { config?: Record<string, unknown>; subagent: boolean }): Promise<string[]> {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const meta = options.subagent
+      ? { cwd: join(root, "workspace"), origin: "subagent", delegationDepth: 1 }
+      : { cwd: join(root, "workspace") };
+    const session = ctx.sessions.prepare(SessionId("a11-extract"), { meta: meta as never });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+      ...(options.config ?? {}),
+    });
+    await ctx.sessions.flush(session);
+    ctx.emit("session/event", session, {
+      type: "user/message",
+      seq: SessionSeq(0),
+      time: Date.now(),
+      data: createUserMessage({
+        content: [{ type: "text", text: "subagent-evidence-token detail" }],
+        source: { kind: "user" },
+      }),
+      surfaceOp: "append",
+    });
+    await ctx.sessions.flush(session);
+    const originalConsoleWarn = console.warn;
+    console.warn = () => undefined;
+    try {
+      detach();
+      await pluginFiber.dispose();
+    } finally {
+      console.warn = originalConsoleWarn;
+    }
+    const idx = await Index.create(indexDb(root));
+    try {
+      const job = idx.extractionList().find((entry) => entry.sourceEvent === "session_end");
+      const snapshot = JSON.parse(job?.snapshotJson ?? "{}") as {
+        evidence?: { items?: Array<{ text?: string }> };
+      };
+      const texts = (snapshot.evidence?.items ?? []).map((item) => item.text ?? "");
+      await disposeFibers(fibers);
+      return texts;
+    } finally {
+      idx.close();
+    }
+  }
+
+  test("extraction is kept for subagents by default", async () => {
+    const texts = await extractionEvidenceFor({ subagent: true });
+    expect(texts.some((text) => text.includes("subagent-evidence-token"))).toBe(true);
+  });
+
+  test("subagent extraction can be skipped, leaving no subagent evidence", async () => {
+    const texts = await extractionEvidenceFor({ subagent: true, config: { subagentExtraction: "skip" } });
+    expect(texts.some((text) => text.includes("subagent-evidence-token"))).toBe(false);
   });
 });

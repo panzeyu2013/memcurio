@@ -15,6 +15,22 @@ export interface Stage1OutputRow {
     selectedForPhase2: boolean;
     status: "pending" | "selected" | "deleted";
 }
+/** One physical deletion staged by the commit transaction (A2). */
+export interface PruneOutboxRow {
+    generationId: string;
+    rel: string;
+    stagedAt: string;
+}
+/** One completed physical deletion (A2 ledger); (generationId, rel) is the
+ *  idempotency key. Used for audit/status, never as a re-prunable candidate
+ *  list (the files are already gone). */
+export interface PruneLedgerRow {
+    generationId: string;
+    rel: string;
+    deletedAt: string;
+    bytes: number;
+    archiveRel: string | null;
+}
 export interface AdHocNoteRow {
     id: string;
     filename: string;
@@ -123,16 +139,52 @@ export declare class Index {
      *  COALESCE(last_usage, source_updated_at) is older than now - maxUnusedDays
      *  days are also recycled (age-based retention). When it is omitted or <= 0
      *  only status='deleted' rows qualify — a 0 default must never wipe pending
-     *  rows. Returns the recycled rows so callers can clean up their artifacts. */
-    stagePruneRetention(batch?: number, maxUnusedDays?: number): {
+     *  rows. Returns the recycled rows so callers can clean up their artifacts.
+     *
+     *  keepKeys (A3) is the reference keep-set: rollout keys cited by the
+     *  handbook MEMORY.md survive regardless of their selected_for_phase2 flag
+     *  or age. The flag cannot carry this protection by itself — re-extraction
+     *  resets selected_for_phase2 to 0 (stageUpsert), so a cited row would
+     *  otherwise become eligible on the very next window expiry. */
+    stagePruneRetention(batch?: number, maxUnusedDays?: number, keepKeys?: readonly string[]): {
         rollout_key: string;
         artifact_filename: string | null;
     }[];
+    /** Bulk artifact-filename -> rollout_key resolution for the A3 keep-set: the
+     *  handbook cites rollout_summaries/<file>.md, while retention prunes by
+     *  rollout_key. Unknown filenames (hand-written or already pruned rows) are
+     *  skipped: they cannot protect a row that does not exist. */
+    stageKeysForArtifactFilenames(filenames: readonly string[]): string[];
     stageSetUsage(key: string): void;
     stageGet(key: string): Stage1OutputRow | undefined;
     stageBySlug(slug: string): Stage1OutputRow | undefined;
     stageByArtifactFilename(filename: string): Stage1OutputRow | undefined;
     stagePurge(rolloutKey: string): Stage1OutputRow | undefined;
+    /** Stage physical deletions INSIDE the commit transaction. Nothing is
+     *  unlinked here: the outbox row is the durable intent, drained after COMMIT
+     *  (or by the next run after a crash). INSERT OR IGNORE makes staging
+     *  idempotent on (generation_id, rel). Returns the rels that were newly
+     *  staged (a duplicate is already pending and needs no second drain). */
+    pruneOutboxStage(generationId: string, rels: readonly string[], stagedAt?: string): string[];
+    /** Every deletion still awaiting its post-commit unlink, oldest first. A
+     *  non-empty result after a crash is what the next run drains. */
+    pruneOutboxList(): PruneOutboxRow[];
+    pruneOutboxCount(): number;
+    pruneOutboxDelete(generationId: string, rel: string): void;
+    /** Record one COMPLETED physical deletion. (generation_id, rel) is the
+     *  idempotency key, so a drained outbox that is re-examined after a crash
+     *  (file already gone) records at most one ledger row. Returns true only for
+     *  the first record: callers count that as one actual deletion. */
+    pruneLedgerRecord(entry: {
+        generationId: string;
+        rel: string;
+        deletedAt?: string;
+        bytes?: number;
+        archiveRel?: string | null;
+    }): boolean;
+    pruneLedgerHas(generationId: string, rel: string): boolean;
+    pruneLedgerCount(): number;
+    pruneLedgerRecent(limit?: number): PruneLedgerRow[];
     noteAdd(n: {
         id: string;
         filename: string;
@@ -268,6 +320,18 @@ export declare class Index {
      *  automatic-consolidation failure) once it no longer applies. */
     metaDelete(key: string): void;
     metaSet(key: string, value: string): void;
+    /** The committed file generation published by the last successful commit:
+     * the generation id whose database transaction won, and the monotonic
+     * sequence that makes a stale manifest detectable (recovery S1). A store
+     * that never committed (or a pre-seq store) reports seq 0. */
+    consolidationGeneration(): {
+        id?: string;
+        seq: number;
+    };
+    /** Owner of the live (unexpired) consolidation lease, or undefined when free.
+     *  Recovery uses this fence: a manifest whose owner still holds a live lease
+     *  must never be touched, and the apply path revalidates its own owner. */
+    consolidationLeaseOwner(leaseKey: string, now?: string): string | undefined;
     rawAll<T = SqlRow>(sql: string, params?: unknown[]): T[];
     close(): void;
 }

@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 
 import { addAdHocNote, pendingAdHocNotes } from "../src/core/adhoc.js";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
-import { LlmLoopConsolidateProvider, PHASE2_DIFF_FILENAME, PHASE2_DIFF_READABLE_BYTES, READ_FILE_RESERVED_BYTES, READ_FILE_TOTAL_BYTES_PER_RUN, RuleConsolidateProvider, planConsolidation, projectRawMemories, pruneExtensionResources, removeBlocksCitingOnly, renderRawMemories, runConsolidation, syncArtifacts } from "../src/core/consolidate.js";
+import { LlmLoopConsolidateProvider, PHASE2_DIFF_FILENAME, PHASE2_DIFF_READABLE_BYTES, READ_FILE_RESERVED_BYTES, READ_FILE_TOTAL_BYTES_PER_RUN, RuleConsolidateProvider, deletePrunableResources, formatPruneArchiveStamp, parseCitations, planConsolidation, projectRawMemories, pruneExtensionResources, removeBlocksCitingOnly, renderRawMemories, runConsolidation, scanPrunableResources, sweepPruneArchives, syncArtifacts } from "../src/core/consolidate.js";
 import type { ConsolidateInput, ConsolidateProvider, ConsolidateResult } from "../src/core/consolidate.js";
 import { stageSession } from "../src/core/extract.js";
 import type { ExtractProvider, RolloutSnapshot, Stage1Output } from "../src/core/extract.js";
@@ -1414,3 +1414,323 @@ describe("pruneExtensionResources", () => {
   });
 });
 
+
+// ------------------------------------------------- A2 two-phase prune / A3 keep-set
+
+function seedExtensionResource(filename: string, content = "old resource"): string {
+  const extDir = join(dir, "memory", "extensions", "samples");
+  const resourcesDir = join(extDir, "resources");
+  mkdirSync(resourcesDir, { recursive: true });
+  writeFileSync(join(extDir, "instructions.md"), "extension instructions");
+  writeFileSync(join(resourcesDir, filename), content);
+  return `extensions/samples/resources/${filename}`;
+}
+
+async function seedRestoredRow(
+  rolloutKey: string,
+  opts: { sourceUpdatedAt: string; status?: "pending" | "selected" | "deleted" },
+): Promise<string> {
+  const artifactFilename = artifactFilenameForId(artifactIdForRolloutKey(rolloutKey));
+  const idx = await Index.create(indexDb(dir));
+  try {
+    idx.stageRestore({
+      rolloutKey,
+      rawMemory: `raw memory for ${rolloutKey}`,
+      rolloutSummary: `summary for ${rolloutKey}`,
+      rolloutSlug: rolloutKey.replaceAll("|", "-"),
+      sourceUpdatedAt: opts.sourceUpdatedAt,
+      checkpointRank: 2,
+      checkpointSourceEvent: "session_end",
+      generatedAt: daysAgo(1),
+      lastUsage: null,
+      usageCount: 0,
+      status: opts.status ?? "pending",
+    });
+  } finally {
+    idx.close();
+  }
+  return artifactFilename;
+}
+
+function handbookCiting(groupName: string, artifactFilename: string): string {
+  return [
+    `# Task Group: ${groupName}`,
+    "scope: test",
+    "applies_to: cwd=all",
+    "",
+    "## Task 1: work",
+    "",
+    "- a durable fact",
+    "",
+    "### rollout_summary_files",
+    "",
+    `- rollout_summaries/${artifactFilename}`,
+    "",
+  ].join("\n");
+}
+
+describe("A2 two-phase prune", () => {
+  test("scanPrunableResources is pure: candidates are reported and nothing is deleted", () => {
+    const oldRel = seedExtensionResource("2020-01-01T00-00-00-old.md");
+    const freshRel = seedExtensionResource("2099-01-01T00-00-00-new.md");
+    expect(scanPrunableResources(dir, 90)).toEqual([oldRel]);
+    expect(existsSync(join(dir, "memory", oldRel))).toBe(true);
+    expect(existsSync(join(dir, "memory", freshRel))).toBe(true);
+  });
+
+  test("a failing provider leaves every prune resource on disk and stages nothing", async () => {
+    const oldRel = seedExtensionResource("2020-01-01T00-00-00-old.md");
+    await addAdHocNote(dir, "trigger work", "remember");
+    const failing: ConsolidateProvider = {
+      name: "boom",
+      async consolidate(): Promise<ConsolidateResult> {
+        throw new Error("provider exploded");
+      },
+    };
+    await expect(runConsolidation(dir, failing, { execute: true })).rejects.toThrow(/provider exploded/);
+    // Review S1/S7: nothing may be deleted before the commit wins.
+    expect(existsSync(join(dir, "memory", oldRel))).toBe(true);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.pruneOutboxCount()).toBe(0);
+      expect(idx.pruneLedgerCount()).toBe(0);
+      expect(idx.rawAll<{ action: string }>("SELECT action FROM audit").map((row) => row.action)).not.toContain(
+        "prune.done",
+      );
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("a successful run deletes only after commit, with a ledger row, an archive copy and actual audit counts", async () => {
+    const oldRel = seedExtensionResource("2020-01-01T00-00-00-old.md", "old resource body");
+    const freshRel = seedExtensionResource("2099-01-01T00-00-00-new.md");
+    await addAdHocNote(dir, "trigger work", "remember");
+    const run = await runConsolidation(dir, new RuleConsolidateProvider(), { execute: true });
+    expect(run.applied).toBe(true);
+    expect(existsSync(join(dir, "memory", oldRel))).toBe(false);
+    expect(existsSync(join(dir, "memory", freshRel))).toBe(true);
+    const archives = readdirSync(join(dir, "state", "pruned"));
+    expect(archives).toHaveLength(1);
+    const archived = join(dir, "state", "pruned", archives[0] as string, ...oldRel.split("/"));
+    expect(readFileSync(archived, "utf-8")).toBe("old resource body");
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const ledger = idx.pruneLedgerRecent(10);
+      expect(ledger.map((row) => row.rel)).toContain(oldRel);
+      const entry = ledger.find((row) => row.rel === oldRel);
+      expect(entry?.archiveRel).toBe(`state/pruned/${archives[0] as string}/${oldRel}`);
+      expect(idx.pruneOutboxCount()).toBe(0);
+      // Audit numbers are the deletions that actually happened (probe6:
+      // "resources=0 while one file was deleted" must not recur).
+      const pruneDone = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'prune.done'");
+      expect(pruneDone).toHaveLength(1);
+      expect(pruneDone[0]?.detail).toContain("resources=1");
+      expect(pruneDone[0]?.detail).toContain("deleted=1");
+      const done = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'consolidate.done'");
+      expect(done[0]?.detail).toContain("prune_staged=1");
+      expect(done[0]?.detail).not.toContain("resources=1");
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("a crash between commit and unlink self-heals on the next run", async () => {
+    const rel = seedExtensionResource("2020-01-01T00-00-00-crashed.md");
+    const idx = await Index.create(indexDb(dir));
+    try {
+      idx.pruneOutboxStage("crashed-generation", [rel]);
+    } finally {
+      idx.close();
+    }
+    await addAdHocNote(dir, "trigger work", "remember");
+    await runConsolidation(dir, new RuleConsolidateProvider(), { execute: true });
+    expect(existsSync(join(dir, "memory", rel))).toBe(false);
+    const idx2 = await Index.create(indexDb(dir));
+    try {
+      expect(idx2.pruneOutboxCount()).toBe(0);
+      expect(idx2.pruneLedgerRecent(10).some((row) => row.generationId === "crashed-generation" && row.rel === rel)).toBe(true);
+      expect(idx2.rawAll<{ action: string }>("SELECT action FROM audit").map((row) => row.action)).toContain(
+        "prune.recovered",
+      );
+    } finally {
+      idx2.close();
+    }
+  });
+
+  test("retention artifact unlinks are staged inside the transaction and ledgered after commit", async () => {
+    await addAdHocNote(dir, "trigger work", "remember");
+    const artifactFilename = await seedRestoredRow("test|retention-artifact", {
+      sourceUpdatedAt: daysAgo(400),
+      status: "deleted",
+    });
+    writeRolloutSummary(dir, artifactFilename, "stale recap");
+    await runConsolidation(dir, new RuleConsolidateProvider(), { execute: true });
+    expect(existsSync(join(dir, "memory", "rollout_summaries", artifactFilename))).toBe(false);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.stageGet("test|retention-artifact")).toBeUndefined();
+      expect(idx.pruneLedgerRecent(10).some((row) => row.rel === `rollout_summaries/${artifactFilename}`)).toBe(true);
+      const pruneDone = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'prune.done'");
+      expect(pruneDone[0]?.detail).toContain("artifacts=1");
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("deletePrunableResources treats an already-missing file as a completed deletion", () => {
+    const oldRel = seedExtensionResource("2020-01-01T00-00-00-direct.md");
+    const first = deletePrunableResources(dir, [oldRel], { generationId: "g" });
+    expect(first.deleted).toEqual([oldRel]);
+    const second = deletePrunableResources(dir, [oldRel], { generationId: "g" });
+    expect(second.deleted).toEqual([]);
+    expect(second.missing).toEqual([oldRel]);
+  });
+
+  test("a staged deletion whose file is already gone is completed in the ledger, not retried forever", async () => {
+    const rel = "extensions/samples/resources/2020-01-01T00-00-00-gone.md";
+    const idx = await Index.create(indexDb(dir));
+    try {
+      idx.pruneOutboxStage("crashed-after-unlink", [rel]);
+    } finally {
+      idx.close();
+    }
+    await addAdHocNote(dir, "trigger work", "remember");
+    await runConsolidation(dir, new RuleConsolidateProvider(), { execute: true });
+    const after = await Index.create(indexDb(dir));
+    try {
+      expect(after.pruneOutboxCount()).toBe(0);
+      const entry = after.pruneLedgerRecent(10).find((row) => row.rel === rel);
+      expect(entry?.generationId).toBe("crashed-after-unlink");
+      expect(entry?.bytes).toBe(0);
+      expect(entry?.archiveRel).toBeNull();
+    } finally {
+      after.close();
+    }
+  });
+
+  test("archived pruned content is kept for at least one retention window", () => {
+    const oldStamp = formatPruneArchiveStamp(new Date("2020-01-01T00:00:00.000Z"));
+    const freshStamp = formatPruneArchiveStamp(new Date());
+    for (const stamp of [oldStamp, freshStamp]) {
+      mkdirSync(join(dir, "state", "pruned", stamp, "extensions", "samples", "resources"), { recursive: true });
+      writeFileSync(join(dir, "state", "pruned", stamp, "extensions", "samples", "resources", "x.md"), "body");
+    }
+    const removed = sweepPruneArchives(dir, 7);
+    expect(removed).toEqual([oldStamp]);
+    expect(existsSync(join(dir, "state", "pruned", oldStamp))).toBe(false);
+    expect(existsSync(join(dir, "state", "pruned", freshStamp))).toBe(true);
+  });
+});
+
+describe("A3 keep-set", () => {
+  test.each([[30], [90], [365]])("a cited old row and its block survive %id retention; an uncited one is pruned", async (days) => {
+    const idx = await Index.create(indexDb(dir));
+    const citedFile = artifactFilenameForId(artifactIdForRolloutKey("test|cited"));
+    idx.close();
+    await seedRestoredRow("test|cited", { sourceUpdatedAt: daysAgo(days + 10) });
+    await seedRestoredRow("test|uncited", { sourceUpdatedAt: daysAgo(days + 10) });
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("cited", citedFile));
+    writeWorkspaceText(dir, `rollout_summaries/${citedFile}`, "cited recap");
+    const run = await runConsolidation(dir, new RuleConsolidateProvider(), {
+      execute: true,
+      config: { maxUnusedDays: days },
+    });
+    expect(run.applied).toBe(true);
+    const after = await Index.create(indexDb(dir));
+    try {
+      // The cited row is protected from BOTH the window prune and the age-based
+      // retention recycle; the uncited one is gone.
+      expect(after.stageGet("test|cited")).toBeDefined();
+      expect(after.stageGet("test|uncited")).toBeUndefined();
+    } finally {
+      after.close();
+    }
+    // The block citing a kept rollout is still in the handbook and its summary
+    // file was not deleted by the plan's artifact sync.
+    const memory = readWorkspaceText(dir, "MEMORY.md");
+    expect(memory).toContain("# Task Group: cited");
+    expect(memory).toContain(`- rollout_summaries/${citedFile}`);
+    expect(existsSync(join(dir, "memory", "rollout_summaries", citedFile))).toBe(true);
+  });
+
+  test("the plan reports rows retained only because the handbook cites them", async () => {
+    const citedFile = artifactFilenameForId(artifactIdForRolloutKey("test|cited-plan"));
+    await seedRestoredRow("test|cited-plan", { sourceUpdatedAt: daysAgo(100) });
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("cited-plan", citedFile));
+    const plan = await planConsolidation(dir);
+    expect(plan.pruned).toEqual([]);
+    expect(plan.keptReferenced?.map((row) => row.rolloutKey)).toEqual(["test|cited-plan"]);
+    expect(plan.preview).toContain("retained (cited by MEMORY.md): 1");
+  });
+
+  test("the keep-set parser and the provenance validator agree on citations", async () => {
+    const citedFile = artifactFilenameForId(artifactIdForRolloutKey("test|valid"));
+    await seedRestoredRow("test|valid", { sourceUpdatedAt: daysAgo(2) });
+    writeRolloutSummary(dir, citedFile, "valid recap");
+    await addAdHocNote(dir, "trigger work", "remember");
+    const validContent = handbookCiting("valid", citedFile);
+    expect(parseCitations(validContent)).toEqual([citedFile]);
+    const accepting: ConsolidateProvider = {
+      name: "echo",
+      async consolidate(): Promise<ConsolidateResult> {
+        return { edits: [{ rel: "MEMORY.md", content: validContent }], report: "ok", rejected: [], completed: true };
+      },
+    };
+    const run = await runConsolidation(dir, accepting, { execute: true });
+    expect(run.applied).toBe(true);
+    expect(readWorkspaceText(dir, "MEMORY.md")).toContain(citedFile);
+
+    // Dangling citation: the parser sees the exact same filename the validator
+    // then rejects — one parser, no drift.
+    const dangling = handbookCiting("dangling", "rollout-does-not-exist.md");
+    expect(parseCitations(dangling)).toEqual(["rollout-does-not-exist.md"]);
+    const rejecting: ConsolidateProvider = {
+      name: "echo",
+      async consolidate(): Promise<ConsolidateResult> {
+        return { edits: [{ rel: "MEMORY.md", content: dangling }], report: "ok", rejected: [], completed: true };
+      },
+    };
+    await expect(runConsolidation(dir, rejecting, { execute: true })).rejects.toThrow(/does not exist/);
+  });
+
+  test("a mixed block citing a surviving run and an uncited old row keeps the surviving citation", async () => {
+    const survivor = artifactFilenameForId(artifactIdForRolloutKey("test|survivor"));
+    await seedRestoredRow("test|survivor", { sourceUpdatedAt: daysAgo(2) });
+    writeRolloutSummary(dir, survivor, "survivor recap");
+    await seedRestoredRow("test|old-mixed", { sourceUpdatedAt: daysAgo(400) });
+    const memory = [
+      "# Task Group: mixed",
+      "scope: test",
+      "applies_to: cwd=all",
+      "",
+      "## Task 1: work",
+      "",
+      "- fact from the survivor",
+      "",
+      "### rollout_summary_files",
+      "",
+      `- rollout_summaries/${survivor}`,
+      "",
+    ].join("\n");
+    writeWorkspaceText(dir, "MEMORY.md", memory);
+    // Force a run so the retention path (not the plan) exercises the keep-set.
+    await addAdHocNote(dir, "trigger work", "remember");
+    await runConsolidation(dir, new RuleConsolidateProvider(), { execute: true });
+    expect(readWorkspaceText(dir, "MEMORY.md")).toContain(`- rollout_summaries/${survivor}`);
+    expect(existsSync(join(dir, "memory", "rollout_summaries", survivor))).toBe(true);
+  });
+
+  test("a summary cited by the handbook with no stage row is not deleted as an orphan artifact", async () => {
+    const name = "rollout-rowless-cited.md";
+    writeRolloutSummary(dir, name, "rowless recap");
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("rowless", name));
+    await addAdHocNote(dir, "trigger work", "remember");
+    await runConsolidation(dir, new RuleConsolidateProvider(), { execute: true });
+    // The citation is the keep evidence the engine orphan sweep shares; the
+    // plan's artifact sync must not materialize a rowless cited file as a
+    // deletion.
+    expect(existsSync(join(dir, "memory", "rollout_summaries", name))).toBe(true);
+    expect(readWorkspaceText(dir, "MEMORY.md")).toContain(`- rollout_summaries/${name}`);
+  });
+});

@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { loadConfig } from "./config.js";
 import { DEFAULT_MAX_INJECT_TOKENS, SUMMARY_INJECTION_LABEL, SUMMARY_INJECTION_WARNING, SUMMARY_NONCE_HEX_CHARS, summaryInjectionFramingTokens, truncateMiddle, } from "./budget.js";
-import { readWorkspaceText } from "./workspace.js";
+import { readLenientText } from "./lenient.js";
 import { Index } from "./db.js";
+import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
 import { indexDb } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
 /** Per-hit character cap for the dynamic context. A rollout line can carry a
@@ -28,8 +29,22 @@ export function renderHitBlock(hits) {
  *  instructions never ride an injected message, so a brand-new store injects
  *  nothing at all and a store with a summary injects only the summary. */
 export function renderMemoryContext(root, budgetTokens) {
+    // A crash-interrupted generation can leave workspace files with one target
+    // already applied and another not. Never inject from that half-state: skip
+    // the block entirely (no summary is strictly better than a mixed one) and
+    // audit the degradation.
+    if (isRecoveryPending(root)) {
+        auditRecoveryDegrade(root, "inject");
+        return "";
+    }
     const budget = budgetTokens ?? defaultInjectBudget(root);
-    const summary = readWorkspaceText(root, "memory_summary.md");
+    // A6: read the summary through the lenient reader. A hand-edited >1 MiB
+    // summary (or a store grown by a rogue writer) is bounded to head+tail
+    // instead of throwing out of the injection path, which would silently starve
+    // every step of memory. A missing file still reads as "" and a directory
+    // still throws (caught by the pre-step's degradation path).
+    const summaryRead = readLenientText(root, "memory_summary.md");
+    const summary = summaryRead.text;
     const verdict = sanitizeForInjection(summary);
     let body;
     if (!summary.trim()) {

@@ -1,6 +1,12 @@
 /** Stable host-integration surface. Harness packages should import only here. */
 import { type AdHocNote } from "./core/adhoc.js";
 import type { StoreGcPolicy } from "./core/store-gc.js";
+export { clearRecoveryConflict, GenerationConflictError, hasPendingRecovery, inspectConflictBundles, inspectGenerationManifests, isRecoveryPending, readRecoveryPending, RecoveryPendingError, recoverPendingGenerations, unresolvedConflictBundles, } from "./core/generation.js";
+export type { ConflictBundleInfo, GenerationManifestInfo, GenerationRecoveryFailure, GenerationRecoveryOptions, GenerationRecoveryResult, RecoveryPendingState, } from "./core/generation.js";
+export { recoverWorkspaceState } from "./core/consolidate.js";
+export type { WorkspaceRecoveryOutcome } from "./core/consolidate.js";
+export { executeRestore, HISTORY_RING_LIMIT, listRestoreHistory, planRestore, recordHistoryEntry, RESTORE_RELS, RestoreError, } from "./core/restore.js";
+export type { RestoreExecuteOptions, RestoreHistoryEntry, RestorePlan, RestoreProvenance, RestoreRel, RestoreResult, } from "./core/restore.js";
 export { MemcurioAdapter } from "./engine.js";
 export type { AdapterOptions } from "./engine.js";
 export type { HarnessToolPreset } from "./engine.js";
@@ -15,6 +21,11 @@ export declare function integrationSearch(root: string, query: string, topK?: nu
         line: number;
         score: number;
         pending?: boolean;
+        locators?: ReadonlyArray<{
+            rel: string;
+            line: number;
+        }>;
+        files?: number;
     }[];
     blocked: number;
 }>;
@@ -59,6 +70,17 @@ export declare function integrationStatus(root: string): Promise<{
         retryAt: string | null;
         lastErrorKind: string | null;
         paused: boolean;
+    };
+    recovery: {
+        pending: import("./core/generation.js").RecoveryPendingState | {
+            stage: "unknown";
+        } | null;
+        degraded: boolean;
+        generation: {
+            id?: string;
+            seq: number;
+        };
+        conflicts: import("./core/generation.js").ConflictBundleInfo[];
     };
     auditCount: number;
 }>;

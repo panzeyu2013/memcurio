@@ -9,7 +9,7 @@ import {
   summaryInjectionFramingTokens,
   truncateMiddle,
 } from "./budget.js";
-import { readWorkspaceText } from "./workspace.js";
+import { readLenientText } from "./lenient.js";
 import { Index } from "./db.js";
 import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
 import { indexDb } from "./paths.js";
@@ -50,7 +50,13 @@ export function renderMemoryContext(root: string, budgetTokens?: number): string
     return "";
   }
   const budget = budgetTokens ?? defaultInjectBudget(root);
-  const summary = readWorkspaceText(root, "memory_summary.md");
+  // A6: read the summary through the lenient reader. A hand-edited >1 MiB
+  // summary (or a store grown by a rogue writer) is bounded to head+tail
+  // instead of throwing out of the injection path, which would silently starve
+  // every step of memory. A missing file still reads as "" and a directory
+  // still throws (caught by the pre-step's degradation path).
+  const summaryRead = readLenientText(root, "memory_summary.md");
+  const summary = summaryRead.text;
   const verdict = sanitizeForInjection(summary);
   let body: string;
   if (!summary.trim()) {

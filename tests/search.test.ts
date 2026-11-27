@@ -1,13 +1,23 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { addAdHocNote, markAdHocNotesApplied } from "../src/core/adhoc.js";
-import { searchMemory, registerMemoryUsage } from "../src/core/search.js";
+import {
+  DEFAULT_SEARCH_TOP_K,
+  MAX_LOCATORS_PER_HIT,
+  MAX_SEARCH_TOP_K,
+  clampSearchTopK,
+  parseMemoryBlocks,
+  registerMemoryUsage,
+  resolveCitationUsage,
+  resolveMemoryUsage,
+  searchMemory,
+} from "../src/core/search.js";
 import { ensureLayout } from "../src/core/paths.js";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
 import { Index } from "../src/core/db.js";
 import { indexDb } from "../src/core/paths.js";
 import { writeRolloutSummary, writeWorkspaceText } from "../src/core/workspace.js";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -248,3 +258,129 @@ describe("ranked retrieval", () => {
   });
 });
 
+describe("A6 top-K and lenient scan", () => {
+  test("clamps the top-K window instead of throwing", async () => {
+    const lines = ["# Task Group: clamp"];
+    for (let i = 0; i < 60; i += 1) {
+      lines.push(`- clamp-token fact ${String(i)}`);
+    }
+    writeWorkspaceText(dir, "MEMORY.md", `${lines.join("\n")}\n`);
+    // One file caps at 3 hits; 60 distinct files allow > 50 hits.
+    for (let i = 0; i < 60; i += 1) {
+      writeWorkspaceText(dir, `skills/s${String(i)}/SKILL.md`, `- clamp-token skill fact ${String(i)}\n`);
+    }
+    const oversized = await searchMemory(dir, "clamp-token", 201);
+    expect(oversized.hits.length).toBe(MAX_SEARCH_TOP_K);
+    expect((await searchMemory(dir, "clamp-token", 0)).hits.length).toBe(1);
+    expect((await searchMemory(dir, "clamp-token", -5)).hits.length).toBe(1);
+    expect((await searchMemory(dir, "clamp-token", Number.NaN)).hits.length).toBe(DEFAULT_SEARCH_TOP_K);
+    expect(clampSearchTopK(undefined)).toBe(DEFAULT_SEARCH_TOP_K);
+    expect(clampSearchTopK(50)).toBe(MAX_SEARCH_TOP_K);
+    expect(clampSearchTopK(51)).toBe(MAX_SEARCH_TOP_K);
+  });
+
+  test("the same boilerplate line in 200 files is ONE hit with a locator list", async () => {
+    for (let i = 0; i < 200; i += 1) {
+      writeWorkspaceText(dir, `skills/boiler${String(i)}/SKILL.md`, "- shared-boilerplate line every skill repeats\n");
+    }
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: distinct\n\n- shared-boilerplate unique fact\n");
+    const { hits } = await searchMemory(dir, "shared-boilerplate", 10);
+    // The MEMORY.md line is distinct text; the 200 identical skill lines merge.
+    expect(hits).toHaveLength(2);
+    const merged = hits.find((hit) => hit.files === 200);
+    expect(merged).toBeDefined();
+    expect(merged?.rel.startsWith("skills/")).toBe(true);
+    expect(merged?.locators?.length).toBe(MAX_LOCATORS_PER_HIT);
+    expect(merged?.locators?.[0]?.rel).not.toBe(merged?.locators?.[19]?.rel);
+  });
+
+  test("a >1MiB workspace file is skipped with an audit row, not a throw", async () => {
+    const memoryDir = join(dir, "memory");
+    mkdirSync(memoryDir, { recursive: true });
+    const big = `# oversized-fixture-token\n${"x".repeat(1024 * 1024 + 40 * 1024)}\n`;
+    writeFileSync(join(memoryDir, "MEMORY.md"), big, "utf-8");
+    writeWorkspaceText(dir, "skills/find/SKILL.md", "- findme-normal line\n");
+    const { hits } = await searchMemory(dir, "findme-normal", 10);
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.rel).toBe("skills/find/SKILL.md");
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.rawAll("SELECT action FROM audit WHERE action='warn.search_skip'").length).toBeGreaterThan(0);
+    } finally {
+      idx.close();
+    }
+  });
+});
+
+describe("A4 MEMORY.md block usage resolution", () => {
+  const memory = [
+    "# Task Group: alpha",
+    "scope: alpha",
+    "",
+    "## Reusable knowledge",
+    "",
+    "- alpha fact",
+    "",
+    "### rollout_summary_files",
+    "",
+    "- rollout_summaries/rollout-alpha.md",
+    "",
+    "# Task Group: beta",
+    "scope: beta",
+    "",
+    "## Reusable knowledge",
+    "",
+    "- beta fact",
+    "",
+    "### rollout_summary_files",
+    "",
+    "- rollout_summaries/rollout-beta.md",
+    "",
+  ].join("\n");
+
+  test("parses Task Group blocks with their cited rollout summaries", () => {
+    const blocks = parseMemoryBlocks(memory);
+    expect(blocks.map((block) => block.header)).toEqual(["alpha", "beta"]);
+    expect(blocks[0]?.citations).toEqual(["rollout-alpha.md"]);
+    expect(blocks[1]?.citations).toEqual(["rollout-beta.md"]);
+    expect(blocks[0]?.startLine).toBe(1);
+    expect(blocks[1]?.startLine).toBeGreaterThan(blocks[0]?.endLine ?? 0);
+  });
+
+  test("a line range maps to its containing block only", () => {
+    writeWorkspaceText(dir, "MEMORY.md", memory);
+    const alpha = resolveMemoryUsage(dir, [{ rel: "MEMORY.md", line: 6, lineEnd: 6 }]);
+    expect(alpha.blocks.map((block) => block.key)).toEqual(["Task Group: alpha"]);
+    expect(alpha.blocks[0]?.refs).toEqual(["rollout_summaries/rollout-alpha.md"]);
+    const spanning = resolveMemoryUsage(dir, [{ rel: "MEMORY.md", line: 6, lineEnd: 17 }]);
+    expect(spanning.blocks.map((block) => block.key)).toEqual(["Task Group: alpha", "Task Group: beta"]);
+    // The derived summary never counts.
+    writeWorkspaceText(dir, "memory_summary.md", "- see MEMORY.md\n");
+    expect(resolveMemoryUsage(dir, [{ rel: "memory_summary.md", line: 1 }]).blocks).toHaveLength(0);
+  });
+
+  test("citation entries expand MEMORY.md:l-l but ignore the summary", () => {
+    writeWorkspaceText(dir, "MEMORY.md", memory);
+    const plan = resolveCitationUsage(dir, ["MEMORY.md:6-6", "memory_summary.md:1-2", "test|bare"]);
+    expect(plan.blocks.map((block) => block.key)).toEqual(["Task Group: alpha"]);
+    expect(plan.refs).toEqual(["test|bare"]);
+    // A whole-file MEMORY.md citation resolves every block, capped at 8.
+    expect(resolveCitationUsage(dir, ["MEMORY.md"]).blocks).toHaveLength(2);
+  });
+
+  test("the per-call block cap bounds one broad citation", () => {
+    const blocks = Array.from({ length: 12 }, (_, i) => [
+      `# Task Group: cap-${String(i)}`,
+      "",
+      "- fact",
+      "",
+      "### rollout_summary_files",
+      "",
+      `- rollout_summaries/rollout-cap-${String(i)}.md`,
+    ].join("\n")).join("\n\n");
+    writeWorkspaceText(dir, "MEMORY.md", `${blocks}\n`);
+    const plan = resolveMemoryUsage(dir, [{ rel: "MEMORY.md" }]);
+    expect(plan.blocks).toHaveLength(8);
+    expect(plan.droppedBlocks).toBe(4);
+  });
+});

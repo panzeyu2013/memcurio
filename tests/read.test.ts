@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -170,5 +170,88 @@ describe("readMemory", () => {
     writeWorkspaceText(dir, "skills/real/SKILL.md", "skill\n");
     symlinkSync(join(dir, "memory", "skills", "real"), join(dir, "memory", "skills", "link"));
     await expect(readMemory(dir, { path: "skills/link/SKILL.md" })).rejects.toThrow(/symlink/);
+  });
+});
+describe("A6 lenient reads of hand-edited oversize files", () => {
+  function writeOversize(rel: string, body: string): void {
+    mkdirSync(join(dir, "memory"), { recursive: true });
+    writeFileSync(join(dir, "memory", rel), body, "utf-8");
+  }
+
+  test("a >1MiB file is served as a bounded line window instead of throwing", async () => {
+    const lines = Array.from({ length: 40_000 }, (_, i) => `line-${String(i)}`);
+    writeOversize("MEMORY.md", `${lines.join("\n")}\n`);
+    // Head window: exact line semantics.
+    const head = await readMemory(dir, { path: "MEMORY.md", lineOffset: 1, maxLines: 3 });
+    expect(head.content).toBe("line-0\nline-1\nline-2");
+    expect(head.truncated).toBe(true);
+    // Deep window: still exact, no whole-file materialization.
+    const tail = await readMemory(dir, { path: "MEMORY.md", lineOffset: 39_998, maxLines: 10 });
+    expect(tail.content.startsWith("line-39997")).toBe(true);
+    // No maxLines: a bounded content is returned (token cap applies), not a throw.
+    const all = await readMemory(dir, { path: "MEMORY.md" });
+    expect(all.content.length).toBeGreaterThan(0);
+    expect(all.truncated).toBe(true);
+    await expect(readMemory(dir, { path: "MEMORY.md", lineOffset: 99_999 })).rejects.toThrow(/exceeds file length/);
+  });
+});
+
+describe("A4 MEMORY.md reads bump the block provenance", () => {
+  test("reading a block line range bumps its cited rollout summary", async () => {
+    const idx = await Index.create(indexDb(dir));
+    let filename = "";
+    try {
+      idx.stageUpsert({
+        rolloutKey: "host|read-block",
+        rawMemory: "raw",
+        rolloutSummary: "summary",
+        rolloutSlug: "read-block",
+        sourceUpdatedAt: new Date().toISOString(),
+      });
+      filename = idx.stageGet("host|read-block")?.artifactFilename ?? "";
+    } finally {
+      idx.close();
+    }
+    writeWorkspaceText(dir, "rollout_summaries/" + filename, "- cited fact\n");
+    writeWorkspaceText(
+      dir,
+      "MEMORY.md",
+      [
+        "# Task Group: cited",
+        "scope: cited",
+        "",
+        "## Reusable knowledge",
+        "",
+        "- the fact",
+        "",
+        "### rollout_summary_files",
+        "",
+        "- rollout_summaries/" + filename,
+        "",
+        "# Task Group: other",
+        "scope: other",
+        "",
+        "- unrelated",
+        "",
+      ].join("\n"),
+    );
+    // A read of the first block's body counts its provenance.
+    const read = await readMemory(dir, { path: "MEMORY.md", lineOffset: 1, maxLines: 10 });
+    expect(read.content).toContain("the fact");
+    const check = await Index.create(indexDb(dir));
+    try {
+      expect(check.stageGet("host|read-block")?.usageCount).toBe(1);
+    } finally {
+      check.close();
+    }
+    // The derived summary never counts as reuse.
+    writeWorkspaceText(dir, "memory_summary.md", "- routing line\n");
+    await readMemory(dir, { path: "memory_summary.md" });
+    const after = await Index.create(indexDb(dir));
+    try {
+      expect(after.stageGet("host|read-block")?.usageCount).toBe(1);
+    } finally {
+      after.close();
+    }
   });
 });

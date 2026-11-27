@@ -4,7 +4,7 @@ import { estimateTokens } from "../src/core/budget.js";
 import { renderMemoryContext, renderReadPathInstructions, renderStaticContext } from "../src/core/inject.js";
 import { ensureLayout, memoryWorkspace } from "../src/core/paths.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -124,5 +124,17 @@ describe("renderReadPathInstructions", () => {
     expect(text).not.toMatch(/\/(?:root|home|Users|var|tmp)\//);
     expect(text).not.toContain(memoryWorkspace(dir));
     expect(text).not.toContain("grep MEMORY.md");
+  });
+});
+describe("A6 lenient summary reads", () => {
+  test("a >1MiB summary injects a bounded head+tail instead of throwing", () => {
+    mkdirSync(join(dir, "memory"), { recursive: true });
+    const body = `HEAD-marker\n${"m".repeat(1024 * 1024 + 40 * 1024)}\nTAIL-marker\n`;
+    writeFileSync(join(dir, "memory", "memory_summary.md"), body, "utf-8");
+    const ctx = renderMemoryContext(dir, 300);
+    expect(estimateTokens(ctx)).toBeLessThanOrEqual(300);
+    expect(ctx).toContain("HEAD-marker");
+    expect(ctx).toContain("TAIL-marker");
+    expect(ctx).toContain("MEMORY_SUMMARY");
   });
 });

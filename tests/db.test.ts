@@ -1154,3 +1154,129 @@ test("unparsable config files do not affect DB open", async () => {
     idx.close();
   }
 });
+
+describe("stagePruneRetention keepKeys (A3)", () => {
+  function seedFullRow(
+    idx: Index,
+    rolloutKey: string,
+    opts: { sourceUpdatedAt: string; status?: "pending" | "selected" | "deleted"; checkpointRank?: number },
+  ): void {
+    idx.stageRestore({
+      rolloutKey,
+      rawMemory: "raw",
+      rolloutSummary: "summary",
+      rolloutSlug: rolloutKey.replaceAll("|", "-"),
+      sourceUpdatedAt: opts.sourceUpdatedAt,
+      checkpointRank: opts.checkpointRank ?? 1,
+      checkpointSourceEvent: "session_end",
+      generatedAt: daysAgo(1),
+      lastUsage: null,
+      usageCount: 0,
+      status: opts.status ?? "pending",
+    });
+  }
+
+  test("a cited row survives even when re-extraction reset selected_for_phase2", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      // A row that was consolidated and then re-extracted: stageUpsert resets
+      // selected_for_phase2 to 0 (higher checkpoint rank), so the flag-based
+      // filter alone would recycle it on the next window expiry.
+      seedFullRow(idx, "keep|1", { sourceUpdatedAt: daysAgo(200), status: "selected", checkpointRank: 0 });
+      idx.stageUpsert({
+        rolloutKey: "keep|1",
+        rawMemory: "raw",
+        rolloutSummary: "summary",
+        rolloutSlug: "keep-1",
+        sourceUpdatedAt: daysAgo(200),
+        sourceEvent: "session_end",
+      });
+      expect(idx.stageGet("keep|1")?.selectedForPhase2).toBe(false);
+      seedFullRow(idx, "drop|1", { sourceUpdatedAt: daysAgo(200), status: "pending" });
+      // Names that no row carries are ignored rather than throwing.
+      const pruned = idx.stagePruneRetention(200, 90, ["keep|1", "missing|row"]);
+      expect(pruned.map((row) => row.rollout_key)).toEqual(["drop|1"]);
+      expect(idx.stageGet("keep|1")).toBeDefined();
+      expect(idx.stageGet("drop|1")).toBeUndefined();
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("the keep-set protects deleted rows too, and a later call without keepKeys prunes them", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      seedFullRow(idx, "keep|deleted", { sourceUpdatedAt: daysAgo(5), status: "deleted" });
+      seedFullRow(idx, "drop|deleted", { sourceUpdatedAt: daysAgo(5), status: "deleted" });
+      expect(idx.stagePruneRetention(1, undefined, ["keep|deleted"]).map((row) => row.rollout_key)).toEqual([
+        "drop|deleted",
+      ]);
+      expect(idx.stageGet("keep|deleted")).toBeDefined();
+      // Once the citation is gone the keep-set is empty and the row is
+      // recyclable again (the protection is per-run, not permanent).
+      expect(idx.stagePruneRetention(200).map((row) => row.rollout_key)).toEqual(["keep|deleted"]);
+      expect(idx.stageGet("keep|deleted")).toBeUndefined();
+    } finally {
+      idx.close();
+    }
+  });
+});
+
+describe("prune outbox and ledger (A2)", () => {
+  test("outbox staging is idempotent on (generation_id, rel)", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      expect(idx.pruneOutboxStage("gen-1", ["rollout_summaries/a.md", "extensions/x/resources/old.md"])).toEqual([
+        "rollout_summaries/a.md",
+        "extensions/x/resources/old.md",
+      ]);
+      expect(idx.pruneOutboxStage("gen-1", ["rollout_summaries/a.md", "rollout_summaries/b.md"])).toEqual([
+        "rollout_summaries/b.md",
+      ]);
+      expect(idx.pruneOutboxCount()).toBe(3);
+      expect(idx.pruneOutboxList().map((row) => row.rel)).toEqual([
+        "extensions/x/resources/old.md",
+        "rollout_summaries/a.md",
+        "rollout_summaries/b.md",
+      ]);
+      idx.pruneOutboxDelete("gen-1", "rollout_summaries/a.md");
+      expect(idx.pruneOutboxList().map((row) => row.rel)).not.toContain("rollout_summaries/a.md");
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("ledger recording is idempotent and counts only the first record", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      expect(idx.pruneLedgerRecord({ generationId: "gen-1", rel: "rollout_summaries/a.md", bytes: 12, archiveRel: "state/pruned/x/a.md" })).toBe(true);
+      expect(idx.pruneLedgerRecord({ generationId: "gen-1", rel: "rollout_summaries/a.md", bytes: 12 })).toBe(false);
+      expect(idx.pruneLedgerRecord({ generationId: "gen-2", rel: "rollout_summaries/a.md", bytes: 0 })).toBe(true);
+      expect(idx.pruneLedgerCount()).toBe(2);
+      expect(idx.pruneLedgerHas("gen-1", "rollout_summaries/a.md")).toBe(true);
+      expect(idx.pruneLedgerHas("gen-1", "rollout_summaries/missing.md")).toBe(false);
+      const recent = idx.pruneLedgerRecent(10);
+      expect(recent).toHaveLength(2);
+      expect(recent.some((row) => row.archiveRel === "state/pruned/x/a.md" && row.bytes === 12)).toBe(true);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("outbox and ledger survive a reopen (a crash leaves durable intents)", async () => {
+    const first = await Index.create(dbPath);
+    try {
+      first.pruneOutboxStage("crashed-gen", ["extensions/x/resources/old.md"]);
+    } finally {
+      first.close();
+    }
+    const second = await Index.create(dbPath);
+    try {
+      expect(second.pruneOutboxList().map((row) => row.generationId)).toEqual(["crashed-gen"]);
+      expect(second.pruneLedgerCount()).toBe(0);
+    } finally {
+      second.close();
+    }
+  });
+});
+

@@ -91,6 +91,26 @@ CREATE TABLE IF NOT EXISTS consolidation_leases(
   lease_until TEXT NOT NULL,
   acquired_at TEXT NOT NULL
 );
+-- A2 two-phase prune (review C2): the commit transaction only STAGES the
+-- physical deletions here; the files are unlinked after COMMIT and every
+-- unlink is recorded in the ledger below. (generation_id, rel) is the
+-- idempotency key, so a retried transaction or a drained outbox can never
+-- double-delete or lose a pending deletion across a crash.
+CREATE TABLE IF NOT EXISTS prune_outbox(
+  generation_id TEXT NOT NULL,
+  rel TEXT NOT NULL,
+  staged_at TEXT NOT NULL,
+  PRIMARY KEY(generation_id, rel)
+);
+CREATE TABLE IF NOT EXISTS prune_ledger(
+  generation_id TEXT NOT NULL,
+  rel TEXT NOT NULL,
+  deleted_at TEXT NOT NULL,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  archive_rel TEXT,
+  PRIMARY KEY(generation_id, rel)
+);
+CREATE INDEX IF NOT EXISTS idx_prune_ledger_deleted ON prune_ledger(deleted_at DESC);
 `;
 function rowToStage1(r) {
     const status = r.status === "deleted" || r.status === "selected" ? r.status : "pending";
@@ -394,8 +414,14 @@ export class Index {
      *  COALESCE(last_usage, source_updated_at) is older than now - maxUnusedDays
      *  days are also recycled (age-based retention). When it is omitted or <= 0
      *  only status='deleted' rows qualify — a 0 default must never wipe pending
-     *  rows. Returns the recycled rows so callers can clean up their artifacts. */
-    stagePruneRetention(batch = 200, maxUnusedDays) {
+     *  rows. Returns the recycled rows so callers can clean up their artifacts.
+     *
+     *  keepKeys (A3) is the reference keep-set: rollout keys cited by the
+     *  handbook MEMORY.md survive regardless of their selected_for_phase2 flag
+     *  or age. The flag cannot carry this protection by itself — re-extraction
+     *  resets selected_for_phase2 to 0 (stageUpsert), so a cited row would
+     *  otherwise become eligible on the very next window expiry. */
+    stagePruneRetention(batch = 200, maxUnusedDays, keepKeys = []) {
         // Single statement (DELETE ... RETURNING) so the prune is atomic even
         // outside an explicit transaction: a concurrent commit cannot mark a
         // row selected between the scan and the delete (cross-process race).
@@ -410,7 +436,34 @@ export class Index {
             ? Math.min(Math.max(1, maxUnusedDays), 36_500)
             : undefined;
         const cutoff = safeDays !== undefined ? new Date(Date.now() - safeDays * 86_400_000).toISOString() : null;
-        return this.driver.all("DELETE FROM stage1_outputs WHERE rollout_key IN (SELECT rollout_key FROM stage1_outputs WHERE selected_for_phase2 = 0 AND (status = 'deleted' OR (? IS NOT NULL AND COALESCE(last_usage, source_updated_at) < ?)) ORDER BY COALESCE(last_usage, source_updated_at) ASC, source_updated_at ASC LIMIT ?) RETURNING rollout_key, artifact_filename", [cutoff, cutoff, batch]);
+        // The keep-set travels through a TEMP table instead of a dynamic IN list:
+        // the row set must stay one atomic DELETE...RETURNING statement (a
+        // concurrent commit cannot mark a row selected between the scan and the
+        // delete, cross-process), and a temporary table has no bound-variable
+        // ceiling. The TEMP table is per connection and cleared on every call.
+        const keepFilter = keepKeys.length > 0 ? "AND rollout_key NOT IN (SELECT key FROM temp.prune_keep)" : "";
+        if (keepKeys.length > 0) {
+            this.driver.exec("CREATE TEMP TABLE IF NOT EXISTS prune_keep(key TEXT PRIMARY KEY)");
+            this.driver.exec("DELETE FROM temp.prune_keep");
+            for (const key of keepKeys) {
+                this.driver.run("INSERT OR IGNORE INTO temp.prune_keep(key) VALUES (?)", [key]);
+            }
+        }
+        return this.driver.all(`DELETE FROM stage1_outputs WHERE rollout_key IN (SELECT rollout_key FROM stage1_outputs WHERE selected_for_phase2 = 0 AND (status = 'deleted' OR (? IS NOT NULL AND COALESCE(last_usage, source_updated_at) < ?)) ${keepFilter} ORDER BY COALESCE(last_usage, source_updated_at) ASC, source_updated_at ASC LIMIT ?) RETURNING rollout_key, artifact_filename`, [cutoff, cutoff, batch]);
+    }
+    /** Bulk artifact-filename -> rollout_key resolution for the A3 keep-set: the
+     *  handbook cites rollout_summaries/<file>.md, while retention prunes by
+     *  rollout_key. Unknown filenames (hand-written or already pruned rows) are
+     *  skipped: they cannot protect a row that does not exist. */
+    stageKeysForArtifactFilenames(filenames) {
+        const keys = [];
+        for (const filename of filenames) {
+            const row = this.driver.get("SELECT rollout_key FROM stage1_outputs WHERE artifact_filename = ?", [filename]);
+            if (row?.rollout_key) {
+                keys.push(row.rollout_key);
+            }
+        }
+        return keys;
     }
     stageSetUsage(key) {
         this.driver.run("UPDATE stage1_outputs SET usage_count = usage_count + 1, last_usage = ? WHERE rollout_key = ?", [new Date().toISOString(), key]);
@@ -433,6 +486,68 @@ export class Index {
             this.driver.run("DELETE FROM stage1_outputs WHERE rollout_key = ?", [rolloutKey]);
         }
         return row;
+    }
+    // ------------------------------------------------ prune outbox / ledger (A2)
+    /** Stage physical deletions INSIDE the commit transaction. Nothing is
+     *  unlinked here: the outbox row is the durable intent, drained after COMMIT
+     *  (or by the next run after a crash). INSERT OR IGNORE makes staging
+     *  idempotent on (generation_id, rel). Returns the rels that were newly
+     *  staged (a duplicate is already pending and needs no second drain). */
+    pruneOutboxStage(generationId, rels, stagedAt = new Date().toISOString()) {
+        const staged = [];
+        for (const rel of rels) {
+            this.driver.run("INSERT OR IGNORE INTO prune_outbox(generation_id, rel, staged_at) VALUES (?,?,?)", [generationId, rel, stagedAt]);
+            const inserted = this.driver.get("SELECT changes() AS c")?.c ?? 0;
+            if (inserted > 0) {
+                staged.push(rel);
+            }
+        }
+        return staged;
+    }
+    /** Every deletion still awaiting its post-commit unlink, oldest first. A
+     *  non-empty result after a crash is what the next run drains. */
+    pruneOutboxList() {
+        return this.driver
+            .all("SELECT generation_id, rel, staged_at FROM prune_outbox ORDER BY staged_at ASC, rel ASC")
+            .map((row) => ({ generationId: row.generation_id, rel: row.rel, stagedAt: row.staged_at }));
+    }
+    pruneOutboxCount() {
+        return this.driver.get("SELECT COUNT(*) AS c FROM prune_outbox")?.c ?? 0;
+    }
+    pruneOutboxDelete(generationId, rel) {
+        this.driver.run("DELETE FROM prune_outbox WHERE generation_id = ? AND rel = ?", [generationId, rel]);
+    }
+    /** Record one COMPLETED physical deletion. (generation_id, rel) is the
+     *  idempotency key, so a drained outbox that is re-examined after a crash
+     *  (file already gone) records at most one ledger row. Returns true only for
+     *  the first record: callers count that as one actual deletion. */
+    pruneLedgerRecord(entry) {
+        this.driver.run("INSERT OR IGNORE INTO prune_ledger(generation_id, rel, deleted_at, bytes, archive_rel) VALUES (?,?,?,?,?)", [
+            entry.generationId,
+            entry.rel,
+            entry.deletedAt ?? new Date().toISOString(),
+            entry.bytes ?? 0,
+            entry.archiveRel ?? null,
+        ]);
+        return (this.driver.get("SELECT changes() AS c")?.c ?? 0) > 0;
+    }
+    pruneLedgerHas(generationId, rel) {
+        return (this.driver.get("SELECT COUNT(*) AS c FROM prune_ledger WHERE generation_id = ? AND rel = ?", [generationId, rel])?.c ?? 0) > 0;
+    }
+    pruneLedgerCount() {
+        return this.driver.get("SELECT COUNT(*) AS c FROM prune_ledger")?.c ?? 0;
+    }
+    pruneLedgerRecent(limit = 20) {
+        const capped = Math.max(1, Math.min(Math.floor(limit), 200));
+        return this.driver
+            .all("SELECT generation_id, rel, deleted_at, bytes, archive_rel FROM prune_ledger ORDER BY deleted_at DESC LIMIT ?", [capped])
+            .map((row) => ({
+            generationId: row.generation_id,
+            rel: row.rel,
+            deletedAt: row.deleted_at,
+            bytes: row.bytes,
+            archiveRel: row.archive_rel,
+        }));
     }
     // ------------------------------------------------------------ ad hoc notes
     noteAdd(n) {
@@ -932,6 +1047,27 @@ export class Index {
     }
     metaSet(key, value) {
         this.driver.run("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", [key, value]);
+    }
+    // ------------------------------------------- generation recovery helpers
+    /** The committed file generation published by the last successful commit:
+     * the generation id whose database transaction won, and the monotonic
+     * sequence that makes a stale manifest detectable (recovery S1). A store
+     * that never committed (or a pre-seq store) reports seq 0. */
+    consolidationGeneration() {
+        const id = this.metaGet("consolidation_generation");
+        const rawSeq = this.metaGet("consolidation_generation_seq");
+        const seq = rawSeq !== undefined && /^\d+$/.test(rawSeq) ? Number.parseInt(rawSeq, 10) : 0;
+        return {
+            ...(id !== undefined && id !== "" ? { id } : {}),
+            seq: Number.isSafeInteger(seq) && seq >= 0 ? seq : 0,
+        };
+    }
+    /** Owner of the live (unexpired) consolidation lease, or undefined when free.
+     *  Recovery uses this fence: a manifest whose owner still holds a live lease
+     *  must never be touched, and the apply path revalidates its own owner. */
+    consolidationLeaseOwner(leaseKey, now = new Date().toISOString()) {
+        const row = this.driver.get("SELECT owner, lease_until FROM consolidation_leases WHERE lease_key=?", [leaseKey]);
+        return row !== undefined && row.lease_until > now ? row.owner : undefined;
     }
     rawAll(sql, params) {
         return this.driver.all(sql, params);

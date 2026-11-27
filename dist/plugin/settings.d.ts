@@ -44,6 +44,10 @@ export interface MemcurioSettings {
     /** How long a quarantined store stays restorable before it is purged. */
     storeTrashDays: number;
 }
+/** A10 write-approval cadence for memory notes. */
+export type WriteApprovalMode = "off" | "once-per-window" | "always";
+/** A11 extraction policy for subagent sessions. */
+export type SubagentExtractionMode = "keep" | "skip";
 /** Plugin entry config. The Loader hands `apply` a resolved object whose
  *  editable fields are stable `Volatile` references (a settings write is
  *  observed without a remount); plain values are accepted too, for direct
@@ -75,6 +79,20 @@ export interface Config {
     storeEmptyStoreHours?: number;
     /** Steady-state sweep cadence in ms (profile level; tests and tuning). */
     storeSweepIntervalMs?: number;
+    /** How often the plugin may ask the host for a memory-WRITE approval (A10):
+     *  - `off` — never ask; additive remember writes proceed with a self-audit,
+     *    destructive forget/update writes fail closed;
+     *  - `once-per-window` (default) — ask at most once per context window and
+     *    reuse the answer for that window (host audit stays 1/window);
+     *  - `always` — ask on every write: remember asks but additive denial still
+     *    fails the call, destructive asks every time. */
+    writeApproval?: Volatile<WriteApprovalMode> | WriteApprovalMode;
+    /** A11: whether a subagent session's conversation is fed to Phase-1
+     *  extraction. Default `keep` (same behavior as a top-level session); `skip`
+     *  stops collecting message/tool evidence for child sessions so their turns
+     *  never become rollout summaries. Static injection and the memory tools are
+     *  unaffected. */
+    subagentExtraction?: Volatile<SubagentExtractionMode> | SubagentExtractionMode;
 }
 /** The one settings schema: the Loader validates every write with it and the
  *  settings service projects the volatile fields into the configuration form.
@@ -94,6 +112,10 @@ export interface WorkspacePolicySettingsView {
 export declare function workspacePolicyView(config: Config): WorkspacePolicySettingsView;
 /** One plain read of the live settings (volatile references read fresh). */
 export declare function settingsView(config: Config): MemcurioSettings;
+/** Live A10 write-approval cadence (default once-per-window). */
+export declare function writeApprovalMode(config: Config): WriteApprovalMode;
+/** Live A11 subagent extraction policy (default keep). */
+export declare function subagentExtractionMode(config: Config): SubagentExtractionMode;
 /** Cross-field rule the schema cannot express: a fixed worker route needs BOTH
  *  halves, and each present half must be non-empty (an empty provider would
  *  block the session-route fallback and dead-end the worker). Runs on every

@@ -12,6 +12,21 @@ export interface SearchResult {
 }
 export type ListResult = Awaited<ReturnType<typeof listMemory>>;
 export type ReadResult = Awaited<ReturnType<typeof readMemory>>;
+/** A12/A13 capacity status of the handbook. Informational only: readers never
+ *  refuse a file on these numbers (the write/commit gates do). */
+export interface CapacityStatus {
+    bytes: number;
+    softBytes: number;
+    hardBytes: number;
+    groups: number;
+    groupSoftBytes: number;
+    groupHardBytes: number;
+    groupCountSoft: number;
+    groupCountHard: number;
+    overSoft: boolean;
+    overHard: boolean;
+    softWarnings: string[];
+}
 export interface StatusResult {
     root: string;
     stage1: {
@@ -30,6 +45,7 @@ export interface StatusResult {
         dead: number;
     };
     auditCount: number;
+    capacity: CapacityStatus;
 }
 /** Search the memory workspace (redacted, injection-filtered, 500-char
  *  truncated hits). Workbench previews opt out of usage telemetry

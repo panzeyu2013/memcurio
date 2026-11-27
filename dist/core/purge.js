@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { artifactFilenameForId } from "./artifacts.js";
 import { DEFAULT_MAX_INJECT_TOKENS, evaluateSummary, preferNonGrowingSummary } from "./budget.js";
-import { applyGeneration, discardGeneration, generationMarkerFromMeta, markGenerationCommitted, prepareGeneration, recoverPendingGenerations, } from "./generation.js";
-import { renderRawMemories, removeBlocksCitingOnly, RuleConsolidateProvider, withWorkspaceWriteLease, } from "./consolidate.js";
+import { applyGeneration, discardGeneration, GenerationConflictError, markGenerationCommitted, prepareGeneration, RecoveryPendingError, recoverPendingGenerations, } from "./generation.js";
+import { ConsolidationContentionError, generationApplyFence, generationRecoveryOptions, generationScope, renderRawMemories, removeBlocksCitingOnly, RuleConsolidateProvider, withWorkspaceWriteLease, } from "./consolidate.js";
 import { atomicWrite } from "./transaction.js";
 import { diffWorkspace, listWorkspaceFiles, loadBaseline, readWorkspaceText } from "./workspace.js";
 function snapshotWorkspace(root) {
@@ -89,10 +89,25 @@ export async function purgeRollout(root, rolloutKey, exportPaths = [],
  *  this entry has no production caller yet, so it defaults to the config
  *  default. */
 injectBudgetTokens) {
-    return withWorkspaceWriteLease(root, async (idx, renew) => {
+    return withWorkspaceWriteLease(root, async (idx, renew, owner) => {
         let generationId;
+        // A crash-interrupted generation must be recovered before a purge can
+        // read the workspace it plans to delete from; if recovery cannot make the
+        // store safe the purge aborts (review S2).
         try {
-            recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+            const recovery = recoverPendingGenerations(root, generationRecoveryOptions(idx));
+            if (recovery.recovered.length > 0) {
+                idx.audit("recovery.generations", "-", recovery.recovered.join("; ").slice(0, 3_000));
+            }
+            idx.metaDelete("recovery_pending");
+        }
+        catch (recoveryErr) {
+            if (recoveryErr instanceof RecoveryPendingError) {
+                idx.audit("recovery.pending", "-", String(recoveryErr).slice(0, 300));
+            }
+            throw recoveryErr;
+        }
+        try {
             const row = idx.stageGet(rolloutKey);
             if (!row) {
                 return null;
@@ -180,11 +195,11 @@ injectBudgetTokens) {
                     }
                 }
             }
-            const generation = prepareGeneration(root, randomUUID().replaceAll("-", ""), beforeWorkspace, afterWorkspace, beforeBaseline, baselineAfterWorkspace(afterWorkspace));
+            const generation = prepareGeneration(root, randomUUID().replaceAll("-", ""), beforeWorkspace, afterWorkspace, beforeBaseline, baselineAfterWorkspace(afterWorkspace), generationScope(idx, owner));
             generationId = generation.id;
             try {
                 renew();
-                applyGeneration(root, generation, "after");
+                applyGeneration(root, generation, "after", { fence: generationApplyFence(idx, owner) });
                 renew();
                 let extractionJobs = 0;
                 let sessionRows = 0;
@@ -204,11 +219,14 @@ injectBudgetTokens) {
                     auditRows = idx.purgeAuditMatches([rolloutKey, row.artifactId, row.artifactFilename]);
                     auditRows += idx.purgeAuditExact([sessionId]);
                     idx.metaSet("consolidation_generation", generation.id);
+                    idx.metaSet("consolidation_generation_seq", String(generation.seq));
+                    idx.metaSet("recovery_pending", generation.id);
                     // Record the operation without re-introducing any purged identifier.
                     idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}`);
                 });
                 const committed = markGenerationCommitted(root, generation);
                 discardGeneration(root, committed.id);
+                idx.metaDelete("recovery_pending");
                 generationId = undefined;
                 return {
                     rolloutKey,
@@ -222,14 +240,27 @@ injectBudgetTokens) {
                 };
             }
             catch (err) {
-                recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+                if (err instanceof GenerationConflictError) {
+                    idx.audit("recovery.conflict", err.detail.rel, `parked ${err.detail.bundlePath}: ${err.detail.reason}`.slice(0, 3_000));
+                }
+                if (!(err instanceof ConsolidationContentionError)) {
+                    try {
+                        recoverPendingGenerations(root, generationRecoveryOptions(idx));
+                        idx.metaDelete("recovery_pending");
+                    }
+                    catch {
+                        // Keep the manifest and its degradation marker for the next
+                        // adoption/sweep; the original failure below wins.
+                    }
+                }
                 throw err;
             }
         }
         finally {
             if (generationId) {
                 try {
-                    recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+                    recoverPendingGenerations(root, generationRecoveryOptions(idx));
+                    idx.metaDelete("recovery_pending");
                 }
                 catch {
                     // Preserve the manifest for the next consolidation recovery.

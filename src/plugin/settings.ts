@@ -49,6 +49,11 @@ export interface MemcurioSettings {
   storeTrashDays: number;
 }
 
+/** A10 write-approval cadence for memory notes. */
+export type WriteApprovalMode = "off" | "once-per-window" | "always";
+/** A11 extraction policy for subagent sessions. */
+export type SubagentExtractionMode = "keep" | "skip";
+
 /** Plugin entry config. The Loader hands `apply` a resolved object whose
  *  editable fields are stable `Volatile` references (a settings write is
  *  observed without a remount); plain values are accepted too, for direct
@@ -80,6 +85,20 @@ export interface Config {
   storeEmptyStoreHours?: number;
   /** Steady-state sweep cadence in ms (profile level; tests and tuning). */
   storeSweepIntervalMs?: number;
+  /** How often the plugin may ask the host for a memory-WRITE approval (A10):
+   *  - `off` — never ask; additive remember writes proceed with a self-audit,
+   *    destructive forget/update writes fail closed;
+   *  - `once-per-window` (default) — ask at most once per context window and
+   *    reuse the answer for that window (host audit stays 1/window);
+   *  - `always` — ask on every write: remember asks but additive denial still
+   *    fails the call, destructive asks every time. */
+  writeApproval?: Volatile<WriteApprovalMode> | WriteApprovalMode;
+  /** A11: whether a subagent session's conversation is fed to Phase-1
+   *  extraction. Default `keep` (same behavior as a top-level session); `skip`
+   *  stops collecting message/tool evidence for child sessions so their turns
+   *  never become rollout summaries. Static injection and the memory tools are
+   *  unaffected. */
+  subagentExtraction?: Volatile<SubagentExtractionMode> | SubagentExtractionMode;
 }
 
 const entrySchema = Schema.object({
@@ -99,6 +118,11 @@ const entrySchema = Schema.object({
   storeSweepIntervalMs: Schema.number().step(1).min(1_000).max(3_600_000).default(300_000),
   defaultWorkspaceEnabled: Schema.boolean().default(true).volatile(),
   workspaceOverrides: Schema.dict(Schema.object({ enabled: Schema.boolean() })).default({}).volatile(),
+  // A10: write-approval cadence; A11: subagent extraction policy. Both are
+  // live-editable (volatile) but deliberately absent from settingsView so the
+  // existing settings surface contract stays unchanged.
+  writeApproval: Schema.union(["off", "once-per-window", "always"] as const).default("once-per-window").volatile(),
+  subagentExtraction: Schema.union(["keep", "skip"] as const).default("keep").volatile(),
 });
 
 /** The one settings schema: the Loader validates every write with it and the
@@ -158,6 +182,17 @@ export function settingsView(config: Config): MemcurioSettings {
     storeRetentionDays: read(config.storeRetentionDays) ?? 0.5,
     storeTrashDays: read(config.storeTrashDays) ?? 7,
   };
+}
+
+/** Live A10 write-approval cadence (default once-per-window). */
+export function writeApprovalMode(config: Config): WriteApprovalMode {
+  const value = read(config.writeApproval);
+  return value === "off" || value === "always" || value === "once-per-window" ? value : "once-per-window";
+}
+
+/** Live A11 subagent extraction policy (default keep). */
+export function subagentExtractionMode(config: Config): SubagentExtractionMode {
+  return read(config.subagentExtraction) === "skip" ? "skip" : "keep";
 }
 
 /** Non-empty trimmed half of the worker route. */
