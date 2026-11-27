@@ -19,6 +19,26 @@ export declare function ensureAdHocInstructions(root: string): void;
  *  the model never edits memory files directly during sessions. The content
  *  cap lives in core so every entry point (plugin tools, future host services) shares it. */
 export declare const MAX_ADHOC_NOTE_CHARS = 20000;
+/** Hard quota for the notes directory. The workspace reader refuses more than
+ *  MAX_WORKSPACE_FILES (4096) markdown files, which would wedge search,
+ *  snapshot and planConsolidation for the WHOLE store; the note entry point
+ *  must refuse growth long before that, with headroom for rollout summaries and
+ *  skills (round-3 review S2). 512 notes and 8 MiB leave >3.5x room on the file
+ *  count and stay far below the 1 MiB single-file cap on the byte side. */
+export declare const MAX_ADHOC_NOTE_FILES = 512;
+export declare const MAX_ADHOC_NOTES_BYTES: number;
+export interface AdHocNotesUsage {
+    /** Adoptable note files (regular *.md files, no hidden files/instructions). */
+    files: number;
+    bytes: number;
+    maxFiles: number;
+    maxBytes: number;
+    /** True when the directory is at/over a quota (no new note fits). */
+    overQuota: boolean;
+}
+/** Current notes-directory usage against the hard quota. Best effort: a file
+ *  that vanishes between readdir and lstat is simply not counted. */
+export declare function adHocNotesUsage(root: string): AdHocNotesUsage;
 export declare function addAdHocNote(root: string, content: string, kind?: AdHocKind, options?: {
     isPaused?: () => boolean;
 }): Promise<AdHocNote>;

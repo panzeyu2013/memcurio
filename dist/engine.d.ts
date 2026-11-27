@@ -300,6 +300,20 @@ export declare class MemcurioAdapter {
      *  R2-1: callers MUST gate this behind entryRetentionSafety(); it must never
      *  run over a store whose crash recovery has not converged. */
     private pruneEntryRetention;
+    /** R3-S6: the destructive entry-side retention step runs INSIDE the
+     *  workspace write lease, after recovery has converged. Without it the prune
+     *  could delete an artifact/orphan while another process holds the lease
+     *  (e.g. a restore re-checking provenance under it), which contract.md used
+     *  to deny by claiming the entry path was serialized.
+     *
+     *  Deliberately SYNCHRONOUS on the caller's Index connection: the step was
+     *  synchronous before the lease was added, and making it async (an extra
+     *  Index.open + await inside the turn/end event handler) shifted the event
+     *  ordering — a dispose-time pause could land before the retire-time
+     *  extraction drain, turning a routed-provider failure into a paused release
+     *  (plugin-telemetry regression). The lease acquire/prune/release sequence
+     *  never yields, so the caller's ordering is unchanged. */
+    private pruneEntryRetentionWithLease;
     /** R2-1: the entry-side retention prune may only run on a recovered store.
      *  A pending generation's ROLLBACK side may still cite evidence the prune
      *  would delete; the recovery then restores the citation to a file that is
@@ -321,8 +335,6 @@ export declare class MemcurioAdapter {
      *  matches" in the audit tail. Reserved engine API (v2.1): the plugin no
      *  longer runs a per-turn retrieval, so only host integrations call this. */
     recordDynamicMiss(workdir: string, query: string): Promise<void>;
-    buildCompactionContext(sessionId: string, workdir: string): Promise<string>;
-    buildReplacePrompt(sessionId: string, context: string): string;
     private addEvidence;
     private snapshotFor;
     private enqueueSnapshot;

@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, openSync, readdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { Index } from "./db.js";
 import { indexDb, ensureLayout, adHocNotesDir, resolveWorkspacePath } from "./paths.js";
 import { newEntryId } from "./ids.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
+import { utf8ByteLength } from "./utf8.js";
 import { deleteAdHocNoteFile, noteFilePath, readWorkspaceText, writeAdHocNoteFile } from "./workspace.js";
 /** Codex seeds extensions/ad_hoc/instructions.md at every startup with
  *  create_new semantics (extensions/ad_hoc.rs); memcurio mirrors that so the
@@ -72,6 +74,66 @@ function slugify(content) {
  *  the model never edits memory files directly during sessions. The content
  *  cap lives in core so every entry point (plugin tools, future host services) shares it. */
 export const MAX_ADHOC_NOTE_CHARS = 20_000;
+/** Hard quota for the notes directory. The workspace reader refuses more than
+ *  MAX_WORKSPACE_FILES (4096) markdown files, which would wedge search,
+ *  snapshot and planConsolidation for the WHOLE store; the note entry point
+ *  must refuse growth long before that, with headroom for rollout summaries and
+ *  skills (round-3 review S2). 512 notes and 8 MiB leave >3.5x room on the file
+ *  count and stay far below the 1 MiB single-file cap on the byte side. */
+export const MAX_ADHOC_NOTE_FILES = 512;
+export const MAX_ADHOC_NOTES_BYTES = 8 * 1024 * 1024;
+/** Current notes-directory usage against the hard quota. Best effort: a file
+ *  that vanishes between readdir and lstat is simply not counted. */
+export function adHocNotesUsage(root) {
+    let entries;
+    try {
+        entries = readdirSync(adHocNotesDir(root), { withFileTypes: true });
+    }
+    catch {
+        entries = [];
+    }
+    const dir = adHocNotesDir(root);
+    let files = 0;
+    let bytes = 0;
+    for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith(".md") || entry.name.startsWith(".") || EXCLUDED_NOTE_FILES.has(entry.name)) {
+            continue;
+        }
+        files += 1;
+        try {
+            bytes += lstatSync(join(dir, entry.name)).size;
+        }
+        catch {
+            // vanished between readdir and lstat: not part of the quota
+        }
+    }
+    return {
+        files,
+        bytes,
+        maxFiles: MAX_ADHOC_NOTE_FILES,
+        maxBytes: MAX_ADHOC_NOTES_BYTES,
+        overQuota: files >= MAX_ADHOC_NOTE_FILES || bytes >= MAX_ADHOC_NOTES_BYTES,
+    };
+}
+/** Best-effort audit for a rejected note. The rejection itself must propagate
+ *  even when the store cannot be opened. */
+async function auditAdHocRejection(root, action, namespace, detail) {
+    try {
+        ensureLayout(root);
+        const idx = await Index.create(indexDb(root));
+        try {
+            idx.withTransaction(() => {
+                idx.audit(action, namespace, detail);
+            });
+        }
+        finally {
+            idx.close();
+        }
+    }
+    catch {
+        // diagnostics must never hide the rejection
+    }
+}
 export async function addAdHocNote(root, content, kind = "remember", options = {}) {
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
@@ -109,6 +171,16 @@ export async function addAdHocNote(root, content, kind = "remember", options = {
     }
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
+    // Hard quota on the notes directory (round-3 review S2): reject growth here,
+    // with an audit row, long before listWorkspaceFiles would throw "more than
+    // 4096 markdown files" and wedge every search/plan/snapshot path.
+    const noteBytes = utf8ByteLength(redacted.text);
+    const usage = adHocNotesUsage(root);
+    if (usage.files + 1 > MAX_ADHOC_NOTE_FILES || usage.bytes + noteBytes > MAX_ADHOC_NOTES_BYTES) {
+        const detail = `note rejected: notes quota reached (${String(usage.files)}/${String(MAX_ADHOC_NOTE_FILES)} files, ${String(usage.bytes)}/${String(MAX_ADHOC_NOTES_BYTES)} bytes; new note ${String(noteBytes)} bytes)`;
+        await auditAdHocRejection(root, "adhoc.quota", kind, detail);
+        throw new Error(`ad-hoc note rejected: ${detail.replace(/^note rejected: /, "")}; consolidate or remove notes before adding more`);
+    }
     const now = new Date();
     ensureLayout(root);
     const id = newEntryId();
@@ -300,6 +372,24 @@ export async function pendingAdHocNotes(root, opts) {
                 out.push(row);
                 continue;
             }
+            // The entry-point scan happened when the note was created; a hand edit
+            // after that (the file is authoritative) can introduce an injection
+            // payload, and the unapplied branch used to only redact it (round-3
+            // review S3). Gate it exactly like the applied re-merge branch: never
+            // report the bytes, audit once (settle=true only, so plan stays
+            // read-only). The row is NOT settled as applied: settling would silently
+            // drop the note's legitimate content, and a repaired file re-merges as a
+            // normal applied-note edit.
+            const pendingFlags = sanitizeForInjection(fileText);
+            if (!pendingFlags.safe) {
+                remergeRejects.push({
+                    filename: row.filename,
+                    flag: pendingFlags.flags[0] ?? "unsafe",
+                    hash: createHash("sha1").update(fileText).digest("hex"),
+                    stage: "pending",
+                });
+                continue;
+            }
             // Same normalization as the applied branch, so a hand-edited secret
             // never reaches the provider prompt un-redacted.
             const normalized = redactSecrets(fileText).text.trim();
@@ -329,6 +419,7 @@ export async function pendingAdHocNotes(root, opts) {
                 // spam stops while the file stays poisoned but a different poisoned
                 // edit is audited as a fresh incident.
                 hash: createHash("sha1").update(fileText).digest("hex"),
+                stage: "remerge",
             });
             continue;
         }
@@ -373,7 +464,7 @@ export async function pendingAdHocNotes(root, opts) {
                     if (known.get(rejected.filename) === rejected.hash) {
                         continue;
                     }
-                    idx.audit("warn.promptware", "remember", `note re-merge rejected for injection pattern: ${rejected.flag} (${rejected.filename})`);
+                    idx.audit("warn.promptware", "remember", `note ${rejected.stage === "pending" ? "content" : "re-merge"} rejected for injection pattern: ${rejected.flag} (${rejected.filename})`);
                     known.set(rejected.filename, rejected.hash);
                     dirty = true;
                 }

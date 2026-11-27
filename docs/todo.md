@@ -36,6 +36,10 @@
 - [ ] **覆盖率闸门口径**：`scripts/check-coverage.ts` 比的是 bun 全表 `All files` 行，分母含 `tests/` 与 `scripts/`；当前 floors（90/93）在产品代码上同样成立，但新增未覆盖的测试辅助代码也会拉红。要不要按目录聚合尚未定。
 - [ ] **设置写入的 Host 级原子关联**：开关写与暂存表单的 rebase 依赖「一次文档变化 +1」的 revision 观察；毫秒级并发窗口目前只做保守拒绝（冲突），Host 若提供命名空间级关联可移除该假设。
 - [ ] **真实 Host 的 unset-pinning 集成验证**：客户端把「user 值等于 decoded base」视为未覆盖（为消掉 Host `set(inherited)` 回写造成的幽灵徽标）；该判定与 Host 文档的 presence 语义相反，需要一次真实 Host 端到端确认，并为「历史上等于 schema 默认的冗余 user 键」提供清理路径（当前只能改 profile patch）。
+- **只读 / 不可写 store 的注入降级**：store root 只读或权限不足时，静态注入的读打开失败只落到 `logger.warn`、`memory_status` 不显示降级，pre-step 每轮重试；需要统一的 degraded 标记 + 审计（当前无测试覆盖）。
+- **`src/core/lenient.ts` 覆盖率**：超限读窗口/流式行边界行覆盖约 54%（全表行覆盖率门禁仍通过），边界回归不足；补齐用例，或明确该文件不参与门禁并写清理由。
+- **`snapshot.capacity` 的消费者与断言**：宿主快照已投影 `capacity`，但客户端不消费、测试未断言；工作台状态面接入时补，并决定是否保留该字段。
+- **`notesQuota` 的工作台面**：`notesQuota` 只在 `api.integrationStatus`（模型 `memory_status`）产出；`services/memory.status` 与 `/memcurio/snapshot` 尚未投影，客户端也不展示；工作台状态面接入时补。
 
 ## 开放决策（需人工/正式审核，不由实现者单方面决定）
 

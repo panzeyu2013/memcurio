@@ -36,7 +36,7 @@ import type {
 } from "./generation.js";
 import { WorkerProviderError, WorkerTimeoutError } from "./channel.js";
 import type { AgentTurnMessage, LlmChannel, ToolCallRequest, ToolSpec } from "./channel.js";
-import { ensureLayout, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
+import { assertStatePath, ensureLayout, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
 import {
   assertWorkspaceRel,
@@ -1143,17 +1143,20 @@ export function removeBlocksCitingOnly(memory: string, deleted: Set<string>, rep
     if (!inBlock) {
       return;
     }
+    // Same single citation parser as the keep-set/provenance validator
+    // (capacity.ts): a loose "- foo.md" match used to treat a non-citation
+    // bullet as rollout evidence (round-3 optimality O1).
     const cites = blockLines
-      .map((l) => /^\s*-\s*([^\s(]+\.md)/.exec(l)?.[1])
+      .map((l) => citationLineFilename(l))
       .filter((f): f is string => Boolean(f));
-    const onlyDeleted = cites.length > 0 && cites.every((c) => deleted.has(c.replace(/^rollout_summaries\//, "")));
+    const onlyDeleted = cites.length > 0 && cites.every((c) => deleted.has(c));
     if (onlyDeleted) {
       removedBlocks += 1;
     } else {
       // Mixed block: drop citation lines pointing at deleted files (they
       // would dangle once the files are gone), keep the rest verbatim.
       const kept = blockLines.filter((line) => {
-        const name = /^\s*-\s*([^\s(]+\.md)/.exec(line)?.[1]?.replace(/^rollout_summaries\//, "");
+        const name = citationLineFilename(line);
         if (name && deleted.has(name)) {
           cleanedCitations += 1;
           return false;
@@ -1776,8 +1779,15 @@ function buildConsolidationSystemPrompt(
   promptBudgetBytes: number = MAX_CONSOLIDATION_PROMPT_BYTES,
   prunedSummaries: string[] = [],
 ): string {
+  // Defense in depth behind the entry-point scan (adhoc.ts): the file is the
+  // source of truth for a pending note, so a note hand-edited after that scan
+  // — or a direct caller of this provider — could otherwise put an injection
+  // payload into the Phase-2 system prompt. Scan the RAW content here too, and
+  // never send a matching note as prompt data (round-3 review S3).
+  const safeNotes = input.notes.filter((note) => sanitizeForInjection(note.content).safe);
+  const omittedNotes = input.notes.length - safeNotes.length;
   const notesText = cappedInline(
-    input.notes.length ? input.notes.map((n) => `[${n.kind}] ${n.filename}:\n${n.content}`).join("\n\n") : "(none)",
+    safeNotes.length ? safeNotes.map((n) => `[${n.kind}] ${n.filename}:\n${n.content}`).join("\n\n") : "(none)",
     NOTES_INLINE_MAX_BYTES,
     "the files under extensions/ad_hoc/notes/",
   );
@@ -1808,9 +1818,14 @@ function buildConsolidationSystemPrompt(
       adHocInstructions,
     );
   }
+  sections.push("=== PENDING NOTES ===", notesText);
+  if (omittedNotes > 0) {
+    sections.push(
+      "",
+      `${String(omittedNotes)} pending note(s) were omitted from this prompt: their content matched an injection pattern and is never passed to the agent.`,
+    );
+  }
   sections.push(
-    "=== PENDING NOTES ===",
-    notesText,
     "",
     "=== PRIMARY INPUTS (read these with the tools) ===",
     `Memory workspace root: ${input.memoryRoot}`,
@@ -2007,15 +2022,6 @@ export function currentMemoryKeepSet(root: string): MemoryKeepSet {
     // The path exists but no reader can serve it: never treat that as "empty".
     return { filenames: [], degraded: true, oversized: false };
   }
-}
-
-/** Rollout summary filenames cited by the CURRENT on-disk MEMORY.md (A3
- *  keep-set). The engine's entry-side retention recycle and orphan sweep use
- *  this so every prune path shares the single parser above. A degraded
- *  (partially unreadable) handbook returns only the citations it could see;
- *  callers MUST consult {@link MemoryKeepSet.degraded} before deleting. */
-export function currentMemoryCitations(root: string): string[] {
-  return currentMemoryKeepSet(root).filenames;
 }
 
 /** R2-7: a citation the commit is about to break must degrade, not fail the
@@ -2444,10 +2450,20 @@ function archivePrunedFile(root: string, rel: string, stamp: string): ArchiveOut
   }
   // Parent-directory containment (the final component is proven regular above).
   const resolved = resolveWorkspacePath(root, safe);
-  const target = join(root, PRUNE_ARCHIVE_SUBDIR, stamp, ...safe.split("/"));
+  // The archive target lives under state/pruned: a symlinked component there
+  // would make the copy (and the later sweep) act outside the store (round-3
+  // review S1). A blocked fence leaves the file on disk and the outbox row
+  // pending, exactly like the symlink-candidate case above.
+  const archiveRel = `${PRUNE_ARCHIVE_SUBDIR}/${stamp}/${safe}`;
+  let target: string;
+  try {
+    target = assertStatePath(root, archiveRel);
+  } catch (err) {
+    return { kind: "blocked", reason: err instanceof Error ? err.message : String(err) };
+  }
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
   copyFileSync(resolved, target);
-  return { kind: "archived", rel: join(PRUNE_ARCHIVE_SUBDIR, stamp, ...safe.split("/")) };
+  return { kind: "archived", rel: archiveRel };
 }
 
 /** Drop archive directories older than one retention window (never younger
@@ -2455,7 +2471,10 @@ function archivePrunedFile(root: string, rel: string, stamp: string): ArchiveOut
  *  must never fail the deletion path that already succeeded. */
 export function sweepPruneArchives(root: string, retentionDays = 0, now: Date = new Date()): string[] {
   const keepDays = Math.max(PRUNE_ARCHIVE_MIN_RETENTION_DAYS, Number.isFinite(retentionDays) ? retentionDays : 0);
-  const base = join(root, PRUNE_ARCHIVE_SUBDIR);
+  // state/pruned is fenced: an unsafe archive tree means "sweep nothing" and
+  // is reported to the caller instead of silently deleting through a symlink
+  // (round-3 review S1).
+  const base = assertStatePath(root, PRUNE_ARCHIVE_SUBDIR);
   let names: string[];
   try {
     names = readdirSync(base);
@@ -2470,7 +2489,9 @@ export function sweepPruneArchives(root: string, retentionDays = 0, now: Date = 
       continue;
     }
     try {
-      rmSync(join(base, name), { recursive: true, force: true });
+      // Re-validate the directory entry: readdir names are plain, but a
+      // symlink planted as an archive directory must not be recursed into.
+      rmSync(assertStatePath(root, `${PRUNE_ARCHIVE_SUBDIR}/${name}`), { recursive: true, force: true });
       removed.push(name);
     } catch {
       // best effort
@@ -2539,7 +2560,20 @@ export function deletePrunableResources(
       result.failed.push({ rel, error: String(err) });
     }
   }
-  sweepPruneArchives(root, retentionDays, now);
+  try {
+    sweepPruneArchives(root, retentionDays, now);
+  } catch (err) {
+    // The deletions above already succeeded; an unsafe archive tree only
+    // disables the archive sweep. Surface it as a prune failure instead of
+    // failing the completed batch.
+    if (opts.index) {
+      try {
+        opts.index.audit("prune.failed", PRUNE_ARCHIVE_SUBDIR, String(err).slice(0, 300));
+      } catch {
+        void 0;
+      }
+    }
+  }
   if (opts.index) {
     try {
       opts.index.pruneLedgerPrune();

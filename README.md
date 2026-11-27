@@ -110,7 +110,7 @@ dsh plugin --profile <profile> add ./memcurio-dsh-plugin-0.0.14.tgz
 
 - **记忆数据**：`<DSH home>/memcurio/dsh/<workspace 密钥>/` 下的 `memory/`（Markdown 真源）、`index.sqlite`（stage-1、审计、任务、租约、prune outbox/ledger）、`config.json`，以及 `state/`（回退环 `history/`、删除归档 `pruned/`、半应用 generation `consolidation/`、冲突泊位 `conflicts/`、读面降级标记 `recovery_pending.json` 等运行状态）。
 - **插件配置**：profile 内的 `scope` / `injectContext` / `registerTools` / `injectBudgetTokens` / `provider` / `model` / `writeApproval` / `subagentExtraction` / `defaultWorkspaceEnabled` / `workspaceOverrides`（生命周期/回收键见 [docs/operations.md](docs/operations.md)），推荐在 Settings 页修改。
-- **运维入口**：`bun scripts/memcurio-restore.ts list|plan|apply`（文档回退）与 `… conflicts list|resolve`（冲突泊位收敛）；细节与备份口径见 [docs/operations.md](docs/operations.md)。
+- **运维入口**：`bun scripts/memcurio-restore.ts list|plan|apply`（文档回退）与 `… conflicts list|resolve`（冲突泊位收敛）；须在**源码检出**内运行（tarball 不含 `scripts/`/`src/`），细节、本地信任边界与备份口径见 [docs/operations.md](docs/operations.md)。
 - **环境变量**：`DSH_HOME`、`MEMCURIO_ROOT`（覆盖数据基目录）、`MEMCURIO_LLM_PROVIDER=none`（禁用 LLM 整合，回落确定性 rule provider）。
 
 ## 同类项目与定位
@@ -144,7 +144,7 @@ DSH 生态已有其他记忆插件，社区也有通用记忆层。memcurio 的�
 工具链 bun 1.3.14（与 CI 对齐）；发布运行时是 node（CI 有 node 冒烟导入插件入口）。
 
 ```bash
-bun run test          # 全量测试（并行隔离，默认；本机 ~15s）
+bun run test          # 全量测试（并行隔离，默认；本机 28 核 ~2.6s）
 bun run test:coverage # CI 门禁：串行 + 覆盖率下限（函数 90 / 行 93）
 bun run test:serial   # 单进程隔离（排障/对比覆盖率）
 bun run smoke:node    # node:sqlite 驱动实跑（node >= 22.13，需 node 在 PATH）

@@ -11,7 +11,7 @@ export declare const HISTORY_RING_LIMIT = 5;
  *  `confirm`. Twelve hex chars is 48 bits: enough that a human can compare it
  *  by eye and a stale plan cannot coincidentally match a rewritten file. */
 export declare const CONFIRM_HEX_CHARS = 12;
-export type RestoreErrorCode = "invalid-rel" | "invalid-source" | "invalid-actor" | "invalid-plan" | "root-mismatch" | "source-missing" | "source-changed" | "current-unreadable" | "confirm-mismatch" | "cas-mismatch" | "pending-generation" | "conflict-pending" | "provenance-blocked" | "unsafe-history" | "write-verify-failed";
+export type RestoreErrorCode = "invalid-rel" | "invalid-source" | "invalid-actor" | "invalid-plan" | "root-mismatch" | "source-missing" | "source-changed" | "current-unreadable" | "confirm-mismatch" | "cas-mismatch" | "pending-generation" | "conflict-pending" | "provenance-blocked" | "unsafe-history" | "injection-blocked" | "write-verify-failed";
 /** Every refusal carries a stable code so the CLI and tests never depend on
  *  message text. `details` stays JSON-safe for `--json` output. */
 export declare class RestoreError extends Error {
@@ -91,6 +91,12 @@ export interface RestoreExecuteOptions {
     dryRun?: boolean;
     /** Accept a "degraded" history whose citations exist only as files. */
     allowDegraded?: boolean;
+    /** Accept content that matches an injection pattern. Off by default: a
+     *  restore writes bytes an operator selected, but those bytes are injected
+     *  into every later session, so a hit is refused unless the operator
+     *  explicitly overrides it (round-3 review G5). Only this gate is relaxed:
+     *  provenance, CAS, confirm and the lease stay enforced. */
+    allowUnsafe?: boolean;
 }
 export interface RestoreResult {
     status: "applied" | "dry-run";
@@ -114,7 +120,9 @@ export interface RestoreResult {
     /** Pre-restore snapshot recorded in state/history (absent = nothing to save). */
     historyEntry: string | null;
     actor: string;
-    audit: "restore.applied" | "restore.dry_run";
+    /** Written audit action: `restore.applied_unsafe` is the normal action plus
+     *  the operator override for an injection-patterned payload. */
+    audit: "restore.applied" | "restore.applied_unsafe" | "restore.dry_run";
 }
 export declare function listRestoreHistory(root: string, rel?: RestoreRel): RestoreHistoryEntry[];
 /** Append one immutable snapshot to state/history/ and trim the per-document

@@ -207,8 +207,10 @@ describe("registerMemoryUsage return semantics (acceptance round)", () => {
     // A MEMORY.md-style citation line (embedded rollout file ref) counts only
     // when the referenced artifact exists; a text without any rollout file
     // reference counts nothing.
+    // Only FORMAL citation lines count (round-3 O1): the shared grammar
+    // requires the list marker + space, exactly like the keep-set/validator.
     const viaLine = await registerMemoryUsage(dir, [
-      `some MEMORY.md line mentioning rollout_summaries/${artifactFilename}`,
+      `- rollout_summaries/${artifactFilename}`,
       "plain prose without citations",
     ]);
     expect(viaLine).toEqual(["test|known"]);
@@ -471,3 +473,89 @@ describe("degraded read face (R2-P3)", () => {
     expect(cited).toEqual({ counted: [], degraded: true });
   });
 });
+
+/** Round-3 review O1: usage telemetry used to run a fifth, substring-based
+ *  citation matcher, so `-rollout_summaries/a.md` (no space after the list
+ *  marker) counted as a citation while the keep-set/provenance validator did
+ *  not see it. Both now read the one grammar in capacity.ts. */
+describe("one citation grammar in usage telemetry (R3-O1)", () => {
+  test("only a formal citation line counts; the no-space variant never does", async () => {
+    const idx = await Index.create(indexDb(dir));
+    try {
+      for (const key of ["test|space", "test|nospace"]) {
+        idx.stageUpsert({
+          rolloutKey: key,
+          rawMemory: "x",
+          rolloutSummary: "y",
+          rolloutSlug: key === "test|space" ? "space" : "nospace",
+          sourceUpdatedAt: "2026-08-10T00:00:00.000Z",
+        });
+      }
+    } finally {
+      idx.close();
+    }
+    const idx2 = await Index.create(indexDb(dir));
+    let spaceFile = "";
+    let noSpaceFile = "";
+    try {
+      spaceFile = idx2.stageGet("test|space")?.artifactFilename ?? "";
+      noSpaceFile = idx2.stageGet("test|nospace")?.artifactFilename ?? "";
+    } finally {
+      idx2.close();
+    }
+    writeRolloutSummary(dir, spaceFile, "space recap");
+    writeRolloutSummary(dir, noSpaceFile, "nospace recap");
+    const counted = await registerMemoryUsage(dir, [
+      `-rollout_summaries/${noSpaceFile}`,
+      `- rollout_summaries/${spaceFile}`,
+    ]);
+    expect(counted).toEqual(["test|space"]);
+  });
+});
+
+/** Round-3 review O7: the search scan budget was charged in UTF-16 code units
+ *  (CJK under-charged ~3x) and had no line/wall-clock ceiling. */
+describe("search scan budgets (R3-O7)", () => {
+  test("the byte budget counts UTF-8 bytes, so CJK cannot exceed it", async () => {
+    // 40 CJK chars = 120 UTF-8 bytes but only 40 UTF-16 units.
+    writeWorkspaceText(dir, "skills/budget/SKILL.md", `${"记忆预算测试内容".repeat(5)}\n`);
+    const small = await searchMemory(dir, "记忆预算", 10, { maxScanBytes: 100 });
+    expect(small.truncated).toBe(true);
+    expect(small.hits).toHaveLength(0);
+    const enough = await searchMemory(dir, "记忆预算", 10, { maxScanBytes: 300 });
+    expect(enough.truncated).toBeUndefined();
+    expect(enough.hits.length).toBeGreaterThan(0);
+  });
+
+  test("the line budget truncates and is audited", async () => {
+    writeWorkspaceText(
+      dir,
+      "skills/lines/SKILL.md",
+      ["- line-token one", "- line-token two", "- line-token three", ""].join("\n"),
+    );
+    const result = await searchMemory(dir, "line-token", 10, { maxScanLines: 2 });
+    expect(result.truncated).toBe(true);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const row = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='warn.search_skip'")[0];
+      expect(row?.detail ?? "").toContain("line budget");
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("the wall-clock budget truncates and is audited", async () => {
+    writeWorkspaceText(dir, "skills/time/SKILL.md", "- time-token\n");
+    const result = await searchMemory(dir, "time-token", 10, { maxScanMs: -1 });
+    expect(result.truncated).toBe(true);
+    expect(result.hits).toHaveLength(0);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const row = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='warn.search_skip'")[0];
+      expect(row?.detail ?? "").toContain("time budget");
+    } finally {
+      idx.close();
+    }
+  });
+});
+

@@ -25,14 +25,15 @@
  * registry. The host-facing API is re-exported from api.ts by impl-recovery.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, unlinkSync, } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { constants as fsConstants, closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, unlinkSync, } from "node:fs";
+import { join, relative, resolve } from "node:path";
 import { DEFAULT_MAX_INJECT_TOKENS, evaluateSummary } from "./budget.js";
+import { citationLineFilename } from "./capacity.js";
 import { loadConfig } from "./config.js";
 import { withWorkspaceWriteLease } from "./consolidate.js";
 import { Index } from "./db.js";
 import { inspectGenerationManifests, isRecoveryPending, readRecoveryPending, unresolvedConflictBundles } from "./generation.js";
-import { configPath, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
+import { assertStatePath, configPath, ensureStateDir, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
 import { atomicWrite } from "./transaction.js";
 import { utf8ByteLength } from "./utf8.js";
@@ -139,16 +140,21 @@ function inspectHistoryDir(root) {
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
         return { kind: "unsafe", reason: "state/history is not a regular directory (symlink or file)" };
     }
+    // Reuse the store-wide state fence (paths.ts) instead of a second
+    // lstat+realpath implementation: a symlinked state/ parent or an escaping
+    // mount must fail here exactly like it does for generation/prune state.
+    try {
+        assertStatePath(root, "state/history");
+    }
+    catch (err) {
+        return { kind: "unsafe", reason: String(err) };
+    }
     let real;
     try {
         real = realpathSync(dir);
     }
     catch (err) {
         return { kind: "unsafe", reason: `history directory is unreadable: ${String(err)}` };
-    }
-    const rootReal = realpathSync(root);
-    if (real !== rootReal && !real.startsWith(`${rootReal}${sep}`)) {
-        return { kind: "unsafe", reason: "state/history resolves outside the store root" };
     }
     return { kind: "ok", dir: real };
 }
@@ -326,38 +332,15 @@ export function listRestoreHistory(root, rel) {
 }
 // ------------------------------------------------------------ history writer
 function ensureHistoryDir(root) {
-    const rootReal = realpathSync(root);
-    const stateDir = join(rootReal, "state");
-    const dir = join(stateDir, HISTORY_SUBDIR);
-    for (const [path, label] of [
-        [stateDir, "state"],
-        [dir, "state/history"],
-    ]) {
-        let stat;
-        try {
-            stat = lstatSync(path);
-        }
-        catch (err) {
-            if (err.code !== "ENOENT") {
-                throw new RestoreError("unsafe-history", `${label} is unreadable: ${String(err)}`);
-            }
-            try {
-                mkdirSync(path, { recursive: true, mode: 0o700 });
-            }
-            catch (mkdirErr) {
-                throw new RestoreError("unsafe-history", `cannot create ${label}: ${String(mkdirErr)}`);
-            }
-            stat = lstatSync(path);
-        }
-        if (stat.isSymbolicLink() || !stat.isDirectory()) {
-            throw new RestoreError("unsafe-history", `${label} is not a regular directory (symlink or file)`);
-        }
+    // The store-wide state fence (paths.ts) creates/validates state/history and
+    // rejects a symlinked component or an escaping mount; the RestoreError code
+    // stays stable for the CLI/tests.
+    try {
+        return ensureStateDir(root, `state/${HISTORY_SUBDIR}`);
     }
-    const dirReal = realpathSync(dir);
-    if (dirReal !== rootReal && !dirReal.startsWith(`${rootReal}${sep}`)) {
-        throw new RestoreError("unsafe-history", "state/history resolves outside the store root");
+    catch (err) {
+        throw new RestoreError("unsafe-history", `cannot prepare state/${HISTORY_SUBDIR}: ${String(err)}`);
     }
-    return dirReal;
 }
 /** Trim the per-document ring. `keep` protects entries an in-flight restore
  *  still needs (its plan source): evicting the source while the restore fails
@@ -372,7 +355,7 @@ function pruneHistoryRing(root, rel, keep = new Set()) {
             continue;
         }
         try {
-            unlinkSync(join(historyDir(root), name));
+            unlinkSync(assertStatePath(root, `state/${HISTORY_SUBDIR}/${name}`));
             removed.push(name);
         }
         catch {
@@ -408,7 +391,7 @@ export function recordHistoryEntry(root, rel, content, opts = {}) {
         stamp += 1;
         name = `${origin}-${formatEntryTs(stamp)}-${safeRel}`;
     }
-    atomicWrite(join(dir, name), content);
+    atomicWrite(assertStatePath(storeRoot, `state/${HISTORY_SUBDIR}/${name}`), content);
     pruneHistoryRing(storeRoot, safeRel, new Set(opts.keep ?? []));
     return makeHistoryEntry(name, content);
 }
@@ -432,7 +415,6 @@ function analyzeSafety(root, rel, content) {
         : null;
     return { safe: injection.length === 0 && !secrets && summaryViolation === null, injection, secrets, summaryViolation };
 }
-const CITATION_LINE_RE = /^\s*-\s+rollout_summaries\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md)(?:\s|$)/gm;
 const STRAY_REFERENCE_RE = /rollout_summaries\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md)/g;
 function artifactFileExists(root, name) {
     try {
@@ -450,8 +432,12 @@ function analyzeProvenance(idx, root, rel, content) {
         return { checked: false, ok: true, degraded: false, cited: [], missing: [], tombstoned: [], unbacked: [], stray: [] };
     }
     const cited = new Set();
-    for (const match of content.matchAll(CITATION_LINE_RE)) {
-        const name = match[1];
+    // Same citation grammar as the capacity keep-set and the consolidation
+    // provenance validator (capacity.ts): restore must never accept a citation
+    // those two would reject, or it can resurrect a block they consider dangling
+    // (round-3 optimality O1).
+    for (const line of content.split("\n")) {
+        const name = citationLineFilename(line);
         if (name) {
             cited.add(name);
         }
@@ -738,7 +724,7 @@ function rollbackWrite(root, rel, previous, idx, actor, reason) {
         return false;
     }
 }
-function resultOf(status, root, plan, previous, provenance, safety, warnings, historyEntry, actor) {
+function resultOf(status, root, plan, previous, provenance, safety, warnings, historyEntry, actor, audit) {
     return {
         status,
         rel: plan.rel,
@@ -753,7 +739,7 @@ function resultOf(status, root, plan, previous, provenance, safety, warnings, hi
         warnings,
         historyEntry,
         actor,
-        audit: status === "dry-run" ? "restore.dry_run" : "restore.applied",
+        audit: audit ?? (status === "dry-run" ? "restore.dry_run" : "restore.applied"),
     };
 }
 /** Apply (or dry-run) a plan. All checks are repeated inside the workspace
@@ -769,6 +755,7 @@ export async function executeRestore(root, plan, opts = {}) {
     const rel = plan.rel;
     const dryRun = opts.dryRun === true;
     const allowDegraded = opts.allowDegraded === true;
+    const allowUnsafe = opts.allowUnsafe === true;
     const actor = normalizeActor(opts.actor);
     const expectedConfirm = plan.current.sha256.slice(0, CONFIRM_HEX_CHARS);
     if (opts.confirm !== undefined && !confirmMatches(opts.confirm, expectedConfirm)) {
@@ -825,8 +812,15 @@ export async function executeRestore(root, plan, opts = {}) {
                 unbacked: provenance.unbacked,
             }));
         }
+        // G5: restored bytes are injected into every later session. A target that
+        // matches an injection pattern is refused by default (dry-run stays
+        // read-only and only reports it); the operator must pass allowUnsafe.
+        const injectionHits = safety.injection.length;
+        if (!dryRun && injectionHits > 0 && !allowUnsafe) {
+            refuse(idx, plan, actor, new RestoreError("injection-blocked", `restored ${rel} would inject content matching ${String(injectionHits)} injection pattern(s); pass allowUnsafe to accept`, { injection: safety.injection }));
+        }
         if (dryRun) {
-            idx.audit("restore.dry_run", rel, `source=${plan.source.entry}; actor=${actor}; from=${current.sha256.slice(0, CONFIRM_HEX_CHARS)}; to=${plan.target.sha256.slice(0, CONFIRM_HEX_CHARS)}; degraded=${provenance.degraded ? "1" : "0"}`);
+            idx.audit("restore.dry_run", rel, `source=${plan.source.entry}; actor=${actor}; from=${current.sha256.slice(0, CONFIRM_HEX_CHARS)}; to=${plan.target.sha256.slice(0, CONFIRM_HEX_CHARS)}; degraded=${provenance.degraded ? "1" : "0"}; unsafe=${injectionHits > 0 ? "1" : "0"}`);
             return resultOf("dry-run", storeRoot, plan, current, provenance, safety, warnings, null, actor);
         }
         // Snapshot the pre-restore bytes first: if the write below fails or the
@@ -867,7 +861,10 @@ export async function executeRestore(root, plan, opts = {}) {
             const rolledBack = rollbackWrite(storeRoot, rel, current, idx, actor, "post-write provenance check failed");
             throw new RestoreError("provenance-blocked", `${rel} failed the post-write provenance check; ${rolledBack ? "pre-restore bytes were restored" : "ROLLBACK FAILED"}`, { provenance: postProvenance, rolledBack, historyEntry });
         }
-        idx.audit("restore.applied", rel, `source=${plan.source.entry}; actor=${actor}; previous=${current.present ? current.sha256.slice(0, CONFIRM_HEX_CHARS) : "absent"}; target=${plan.target.sha256.slice(0, CONFIRM_HEX_CHARS)}; bytes=${String(plan.target.bytes)}; backup=${historyEntry ?? "none"}; degraded=${postProvenance.degraded ? "1" : "0"}`);
-        return resultOf("applied", storeRoot, plan, current, postProvenance, safety, warnings, historyEntry, actor);
+        // An operator-forced unsafe write is a distinct audit action: evidence
+        // readers must be able to tell it apart from a normal restore (G5).
+        const appliedAudit = injectionHits > 0 ? "restore.applied_unsafe" : "restore.applied";
+        idx.audit(appliedAudit, rel, `source=${plan.source.entry}; actor=${actor}; previous=${current.present ? current.sha256.slice(0, CONFIRM_HEX_CHARS) : "absent"}; target=${plan.target.sha256.slice(0, CONFIRM_HEX_CHARS)}; bytes=${String(plan.target.bytes)}; backup=${historyEntry ?? "none"}; degraded=${postProvenance.degraded ? "1" : "0"}; unsafe=${injectionHits > 0 ? "1" : "0"}`);
+        return resultOf("applied", storeRoot, plan, current, postProvenance, safety, warnings, historyEntry, actor, appliedAudit);
     });
 }

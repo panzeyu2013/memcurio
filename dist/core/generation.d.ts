@@ -197,11 +197,12 @@ export declare function unresolvedConflictBundles(root: string): string[];
 /** True while any manifest, invalid manifest or blocking conflict bundle
  * remains (the exact condition the read face degrades on). */
 export declare function hasPendingRecovery(root: string): boolean;
-/** Remove one resolved conflict bundle and re-evaluate the degradation marker.
- * Operator action (docs/operations); returns false when it did not exist.
- * TODO(A8, owner=restore/ops): there is no operator CLI for the conflict
- * bundle yet — restore.ts only refuses while one is pending. The CLI/API
- * surface for inspecting + resolving state/conflicts belongs to A8/A7 docs. */
+/** Remove one resolved conflict bundle without replaying either staged side,
+ * then re-evaluate the degradation marker; returns false when it did not exist.
+ * INTERNAL/legacy helper only: api.ts no longer re-exports it and it is not a
+ * model tool. Operators resolve a real conflict through
+ * {@link resolveConflictBundle}; this raw discard stays for internal cleanup
+ * and tests that simulate an already-handled bundle. */
 export declare function clearRecoveryConflict(root: string, id: string): boolean;
 export type ConflictResolution = "rollback-to-before" | "accept-current";
 export interface ConflictResolveResult {

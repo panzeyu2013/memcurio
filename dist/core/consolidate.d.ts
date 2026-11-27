@@ -320,12 +320,6 @@ export interface MemoryKeepSet {
  *  which then deleted cited rows and their files. Here the failure is explicit:
  *  `degraded` means "do not prune by citation this round". */
 export declare function currentMemoryKeepSet(root: string): MemoryKeepSet;
-/** Rollout summary filenames cited by the CURRENT on-disk MEMORY.md (A3
- *  keep-set). The engine's entry-side retention recycle and orphan sweep use
- *  this so every prune path shares the single parser above. A degraded
- *  (partially unreadable) handbook returns only the citations it could see;
- *  callers MUST consult {@link MemoryKeepSet.degraded} before deleting. */
-export declare function currentMemoryCitations(root: string): string[];
 /** Codex-style extension-resource retention: the ELIGIBILITY SCAN for markdown
  *  resources under extensions/<name>/resources/ that are older than the
  *  retention window.

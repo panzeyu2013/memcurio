@@ -5,15 +5,12 @@ import type { StoreGcPolicy } from "./core/store-gc.js";
 /**
  * Crash-recovery surface.
  *
- * `clearRecoveryConflict` is retained for compatibility but is NOT a supported
- * operator convergence path: it only deletes the parked bundle and clears the
- * marker, leaving any half-applied target mixed (review R2-2). Resolve a bundle
+ * There is deliberately NO clear-only convergence export (R2-2/R3-S4):
+ * deleting a parked bundle and clearing the marker leaves any half-applied
+ * target mixed, so it is not an operator convergence path. Resolve a bundle
  * through {@link integrationResolveConflict} / {@link resolveConflictBundle},
  * which rewrite the legal side of every target based on the committed marker.
- *
- * @deprecated use `integrationResolveConflict` (or core `resolveConflictBundle`).
  */
-export { clearRecoveryConflict } from "./core/generation.js";
 export { GenerationConflictError, hasPendingRecovery, inspectConflictBundles, inspectGenerationManifests, isRecoveryPending, readRecoveryPending, RecoveryPendingError, recoverPendingGenerations, resolveConflictBundle, unresolvedConflictBundles, } from "./core/generation.js";
 export type { ConflictBundleInfo, ConflictResolution, ConflictResolveResult, GenerationManifestInfo, GenerationRecoveryFailure, GenerationRecoveryOptions, GenerationRecoveryResult, RecoveryPendingState, } from "./core/generation.js";
 export { recoverWorkspaceState } from "./core/consolidate.js";
@@ -75,6 +72,7 @@ export declare function integrationStatus(root: string): Promise<{
         pending: number;
         deferred: number;
     };
+    notesQuota: import("./core/adhoc.js").AdHocNotesUsage;
     extraction: {
         pending: number;
         processing: number;
@@ -114,8 +112,8 @@ export declare function integrationStatus(root: string): Promise<{
  * operator: `rollback-to-before` is legal only for a generation the DB did NOT
  * commit, `accept-current` only for the committed one; the wrong direction is
  * refused. Hand-edited targets are kept untouched (the operator's bytes win)
- * and reported in `kept`. Prefer this over the deprecated
- * {@link clearRecoveryConflict}. */
+ * and reported in `kept`. This is the only exposed convergence entry point
+ * (the old clear-only helper is no longer re-exported, R3-S4). */
 export declare function integrationResolveConflict(root: string, id: string, resolution: ConflictResolution, options?: {
     actor?: string;
     bundlePath?: string;

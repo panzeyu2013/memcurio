@@ -218,7 +218,11 @@ export interface WriteApprovalContext {
     mode: WriteApprovalMode;
     hasChannel: boolean;
     policy: "ask" | "never";
-    audit: (runtime: SessionRuntime, kind: string, decision: string) => Promise<void>;
+    /** Evidence seam: it runs after the decision and never throws, because the
+     *  row is evidence, not a gate (a failed evidence write must neither fail nor
+     *  silently bless the memory write). Receives the live execution so the row
+     *  can attribute the session/tool/call (R3-S5). */
+    audit: (runtime: SessionRuntime, exec: ToolExecution, kind: string, decision: string) => Promise<void>;
     ask: (runtime: SessionRuntime, exec: ToolExecution, kind: MemoryWriteKind) => Promise<"granted" | "denied" | "unavailable">;
 }
 /** A10: resolve one memory-write approval through the policy table, asking the

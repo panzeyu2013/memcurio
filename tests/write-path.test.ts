@@ -67,6 +67,7 @@ const PINNED_RECOVERY_ACTIONS = [
   "recovery.pending",
   "recovery.skipped",
   "restore.applied",
+  "restore.applied_unsafe",
   "restore.dry_run",
   "restore.refused",
   "restore.rollback",

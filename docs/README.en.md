@@ -107,7 +107,7 @@ Upgrade, rollback, uninstall and FAQ: [operations.md](operations.md).
 
 - **Memory data**: under `<DSH home>/memcurio/dsh/<workspace-key>/` — `memory/` (Markdown source of truth), `index.sqlite` (stage-1, audit, jobs, lease, prune outbox/ledger), `config.json`, plus `state/` (history ring, `pruned/` archive, half-applied `consolidation/`, conflict `conflicts/`, the read-face degradation marker `recovery_pending.json`, and other runtime state).
 - **Plugin config**: `scope` / `injectContext` / `registerTools` / `injectBudgetTokens` / `provider` / `model` / `writeApproval` / `subagentExtraction` / `defaultWorkspaceEnabled` / `workspaceOverrides` in the profile entry; prefer the Settings page (including the **Workspaces** block).
-- **Operator surfaces**: `bun scripts/memcurio-restore.ts list|plan|apply` (document restore) and `… conflicts list|resolve` (conflict resolution); see [operations.md](operations.md) for details and backup guidance.
+- **Operator surfaces**: `bun scripts/memcurio-restore.ts list|plan|apply` (document restore) and `… conflicts list|resolve` (conflict resolution); run from a **source checkout** (the published tarball ships only `dist/`/`lib/`). Details, local trust boundary and backup guidance: [operations.md](operations.md).
 - **Environment**: `DSH_HOME`, `MEMCURIO_ROOT` (override the data base), `MEMCURIO_LLM_PROVIDER=none` (disable LLM consolidation; falls back to the deterministic rule provider).
 
 ## Related projects and positioning
@@ -141,7 +141,7 @@ The DSH ecosystem already has other memory plugins, and the wider community has 
 The dev toolchain runs on bun 1.3.14 (pinned to match CI); the shipped runtime is node (a CI node smoke imports the plugin entry).
 
 ```bash
-bun run test          # full suite (parallel, isolated by file; ~15s locally)
+bun run test          # full suite (parallel, isolated by file; ~2.6s on 28 cores)
 bun run test:coverage # CI gate: serial + coverage floors (90% functions / 93% lines)
 bun run test:serial   # single-process isolation (debugging)
 bun run smoke:node    # real node:sqlite exercise (node >= 22.13, node on PATH)

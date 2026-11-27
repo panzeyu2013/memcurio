@@ -116,6 +116,7 @@ export const WRITE_PATH_PREFIXES = ["extract.", "adhoc.", "consolidate.", "prune
  *  rest of restore./recovery. is booked as a notice below. */
 export const WRITE_PATH_ACTIONS: ReadonlySet<string> = new Set([
   "restore.applied",
+  "restore.applied_unsafe",
   "restore.rollback",
   "recovery.conflict_resolved",
 ]);

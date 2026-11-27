@@ -15,6 +15,7 @@ import { join } from "node:path";
 
 import type { Fiber } from "@deepseek-ai/cordis";
 import type { Context } from "@deepseek-ai/cordis";
+import type { Message } from "@deepseek-ai/cordis";
 import { CompactionId } from "@deepseek-ai/dsh-compaction";
 import { ToolCallId } from "@deepseek-ai/dsh-llm";
 import { SessionId } from "@deepseek-ai/dsh-session";
@@ -169,6 +170,12 @@ describe("A10 writeApprovalVerdict policy table", () => {
   });
 });
 
+/** R3-S5: an evidence row is `<decision>; session=…; tool=…; call=…`, so a
+ *  decision assertion matches the row prefix rather than the whole string. */
+function hasDecision(details: readonly string[], decision: string): boolean {
+  return details.some((detail) => detail.startsWith(decision));
+}
+
 describe("A10 approval integration", () => {
   test("no approval channel: additive remember allowed + self-audited, destructive rejected", async () => {
     const h = await setup("approval-no-channel", { mountApproval: false });
@@ -181,8 +188,8 @@ describe("A10 approval integration", () => {
     try {
       expect(idx.noteList().map((note) => note.kind)).toEqual(["remember"]);
       const details = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'").map((row) => row.detail);
-      expect(details).toContain("allow:additive:no-channel");
-      expect(details).toContain("reject:forget");
+      expect(hasDecision(details, "allow:additive:no-channel")).toBe(true);
+      expect(hasDecision(details, "reject:forget")).toBe(true);
     } finally {
       idx.close();
     }
@@ -200,8 +207,8 @@ describe("A10 approval integration", () => {
     const idx = await Index.create(indexDb(h.root));
     try {
       const details = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'").map((row) => row.detail);
-      expect(details).toContain("allow:additive:policy-never");
-      expect(details).toContain("reject:forget");
+      expect(hasDecision(details, "allow:additive:policy-never")).toBe(true);
+      expect(hasDecision(details, "reject:forget")).toBe(true);
     } finally {
       idx.close();
     }
@@ -296,7 +303,7 @@ describe("A10 approval integration", () => {
     try {
       expect(idx.noteList()).toHaveLength(0);
       const details = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'").map((row) => row.detail);
-      expect(details).toContain("reject:host-denied");
+      expect(hasDecision(details, "reject:host-denied")).toBe(true);
     } finally {
       idx.close();
     }
@@ -313,8 +320,8 @@ describe("A10 approval integration", () => {
     const idx = await Index.create(indexDb(h.root));
     try {
       const details = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'").map((row) => row.detail);
-      expect(details).toContain("allow:additive:no-answerer");
-      expect(details).toContain("reject:no-answerer");
+      expect(hasDecision(details, "allow:additive:no-answerer")).toBe(true);
+      expect(hasDecision(details, "reject:no-answerer")).toBe(true);
     } finally {
       idx.close();
     }
@@ -333,8 +340,8 @@ describe("A10 approval integration", () => {
     const idx = await Index.create(indexDb(h.root));
     try {
       const details = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'").map((row) => row.detail);
-      expect(details).toContain("allow:additive:subagent");
-      expect(details).toContain("reject:forget");
+      expect(hasDecision(details, "allow:additive:subagent")).toBe(true);
+      expect(hasDecision(details, "reject:forget")).toBe(true);
     } finally {
       idx.close();
     }
@@ -426,6 +433,62 @@ describe("A10 approval integration", () => {
     expect(first.isError).toBe(false);
     expect(second.isError).toBe(false);
     expect(h.asked).toHaveLength(1);
+    await h.dispose();
+  });
+});
+
+describe("R3-S5 write.approval evidence", () => {
+  test("evidence rows are attributable to a session, tool and call", async () => {
+    const h = await setup("approval-attributable", { mountApproval: false });
+    h.openTurn();
+    expect((await h.exec("remember")).isError).toBe(false);
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      const rows = idx.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action='write.approval'");
+      expect(rows).toHaveLength(1);
+      const detail = rows[0]?.detail ?? "";
+      // The decision stays first (existing evidence consumers keep matching),
+      // but the row is now traceable to the exact session/tool/call.
+      expect(detail.startsWith("allow:additive:no-channel")).toBe(true);
+      expect(detail).toContain(`session=${String(h.session.id)}`);
+      expect(detail).toContain("tool=memory_remember");
+      expect(detail).toContain("call=");
+    } finally {
+      idx.close();
+    }
+    await h.dispose();
+  });
+
+  test("a failed evidence write is logged and counted, never silently dropped (R3-S5)", async () => {
+    const h = await setup("approval-audit-down", { answer: () => "allowed-once" });
+    const logs: Message[] = [];
+    h.ctx.logger.exporter({ levels: { default: 3 }, export: (message) => { logs.push(message); } });
+    // Only the write.approval INSERT fails: a statement-level fault, exactly
+    // the case where the write itself must not be turned into a tool error.
+    const writer = await Index.create(indexDb(h.root));
+    try {
+      writer.driver.exec(
+        "CREATE TRIGGER fail_write_approval BEFORE INSERT ON audit WHEN NEW.action = 'write.approval' BEGIN SELECT RAISE(ABORT, 'audit down'); END",
+      );
+    } finally {
+      writer.close();
+    }
+    h.openTurn();
+    // Audit rows are evidence, never approval: the host-approved destructive
+    // write still lands, but it must leave a trace (log + durable counter).
+    expect((await h.exec("forget")).isError).toBe(false);
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      expect(idx.rawAll("SELECT rowid FROM audit WHERE action='write.approval'")).toHaveLength(0);
+      expect(idx.noteList().map((note) => note.kind)).toEqual(["forget"]);
+      expect(idx.metaGet("write_approval_audit_failures")).toBe("1");
+    } finally {
+      idx.close();
+    }
+    const warning = logs.find((message) => message.type === "warn" && String(message.args[0]).includes("write.approval audit failed"));
+    expect(warning).toBeDefined();
+    // The warn itself names the kind/session/tool so the operator can scope it.
+    expect(warning?.args.map(String).join(" ")).toContain(String(h.session.id));
     await h.dispose();
   });
 });

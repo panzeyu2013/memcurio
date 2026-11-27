@@ -211,7 +211,8 @@ prune（引擎内自动执行，无 CLI；两阶段、可恢复）：
   崩溃后 recoverPendingGenerations：DB (id,seq) 匹配 → 前滚 after；manifest.seq > DB seq → 回滚 before；
   其余（legacy committed 无 marker / seq 不符 / 更旧）→ 泊位 state/conflicts/<id>/ 且不写盘（blocking）
   入口破坏性 prune 先过恢复门：pending 时先 recoverWorkspaceState；仍不安全则本轮跳过 prune（只删除空窗，
-  避免回滚侧 citation 指向已被剪掉的证据），其余流程继续，整合内部会按 blocked(recovery) 处理
+  避免回滚侧 citation 指向已被剪掉的证据），其余流程继续，整合内部会按 blocked(recovery) 处理；
+   入口 prune 本身在 workspace write lease 内同步执行（被外部 writer 占用则跳过并审计一次，下一轮补）
   → 期间 state/recovery_pending.json 存在：search/list/read/inject/cite 统一降级，绝不提供半应用内容
   → 恢复安全后清 marker；未解决冲突阻塞后续提交，直到 operator 收敛
 冲突收敛（A1，operator）
@@ -224,7 +225,10 @@ prune（引擎内自动执行，无 CLI；两阶段、可恢复）：
   → plan（CAS：root/rel/source sha256/bytes/current sha/confirm）
   → execute 在 workspace write lease 内：重算 provenance（citation 指向已删/墓碑 rollout → 阻断；degraded 需显式放行）
   → 当前文件先写成 origin=restore 的 history 快照 → 原子写 → 回读校验 → 审计 restore.applied/dry_run/refused/rollback
-  不推进 .baseline、不写 generation marker：恢复内容等价一次手工编辑，下次整合按 diff 重新折入
+  注入扫描命中默认拒绝（injection-blocked）；operator 显式 --allow-unsafe 才写并单独审计 restore.applied_unsafe；
+   信任边界：CLI 是源码检出脚本（tarball 不含 scripts/），任何能写 store 的进程都能执行；history 不认证、--actor 自报；
+   audit 是 20k 行裁剪的 best-effort 证据，不是防篡改账本
+   不推进 .baseline、不写 generation marker：恢复内容等价一次手工编辑，下次整合按 diff 重新折入
 ```
 
 ### 容量（A12/A13）与 deferred

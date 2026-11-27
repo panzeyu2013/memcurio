@@ -1,8 +1,10 @@
+import { citationLineFilename, parseMemoryGroups } from "./capacity.js";
 import { Index } from "./db.js";
 import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
 import { lenientFileStat, readLenientText } from "./lenient.js";
 import { indexDb } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
+import { utf8ByteLength } from "./utf8.js";
 import { listWorkspaceFiles, readWorkspaceText } from "./workspace.js";
 
 export interface MemoryHit {
@@ -47,8 +49,16 @@ export function clampSearchTopK(value: unknown): number {
 /** Per-call scan budget: the workspace can hold up to 4096 files × 1 MiB, and
  *  a model can serialize many searches, so one call must never scan the whole
  *  corpus (worst case ≈ 4 GiB). Files past the budget are skipped; normal
- *  memory workspaces are orders of magnitude smaller and never hit it. */
+ *  memory workspaces are orders of magnitude smaller and never hit it.
+ *  Counted in UTF-8 BYTES: the old UTF-16 `text.length` accounting let a CJK
+ *  workspace scan ~3x its nominal budget (round-3 optimality O7). */
 const MAX_SEARCH_SCAN_BYTES = 32 * 1024 * 1024;
+/** Second (independent) budgets behind the byte cap: 32 MiB of newline-dense
+ *  text can still mean millions of lines / 2-3 s of blocked event loop, which
+ *  the byte cap alone does not bound. Both are per call; a normal workspace is
+ *  orders of magnitude below them (a 0.8 MiB/200-file store scans in ~0.1s). */
+const MAX_SEARCH_SCAN_LINES = 200_000;
+const MAX_SEARCH_SCAN_MS = 2_000;
 /** Bound the query-word count: a 10k-char query would otherwise score every
  *  line against thousands of words (query × corpus blow-up). */
 const MAX_SEARCH_QUERY_WORDS = 32;
@@ -68,8 +78,9 @@ const ROLLOUT_REL_PREFIX = "rollout_summaries/";
  *  rollout summary (or rollout key) bumps its stage-1
  *  `usage_count`/`last_usage`, which drives the Phase 2 selection window.
  *  Entries may be workspace-relative paths (optionally with a `:line` or
- *  `:line-end` suffix), text containing `rollout_summaries/<file>.md`
- *  citations, or bare rollout keys. */
+ *  `:line-end` suffix), text containing formal citation LINES
+ *  (`- rollout_summaries/<file>.md`, the one grammar in capacity.ts), or bare
+ *  rollout keys. */
 /** Returns the rollout keys actually counted (rows that exist in
  *  stage1_outputs and received a usage bump); unknown keys/citations are
  *  silently dropped. Callers that surface usage to a UI should only
@@ -101,9 +112,12 @@ export async function registerMemoryUsage(
     }
     if (stripped.includes("/") || /\s/.test(stripped)) {
       // A workspace path (MEMORY.md, memory_summary.md, skills/…) or text:
-      // scan for embedded rollout_summaries/ citations.
-      for (const m of stripped.matchAll(/rollout_summaries\/([^\s()]+\.md)/g)) {
-        const name = m[1];
+      // scan for embedded citations with the ONE shared citation grammar
+      // (capacity.ts). The old substring matcher counted
+      // "-rollout_summaries/a.md" (no list space) as usage while the keep-set
+      // and provenance validator did not (round-3 optimality O1).
+      for (const line of stripped.split("\n")) {
+        const name = citationLineFilename(line);
         if (name) {
           usedKeys.add(name);
         }
@@ -183,38 +197,27 @@ export const MAX_USAGE_BLOCKS_PER_CALL = 8;
 /** Per-block citation cap (block → citation 上限). */
 export const MAX_USAGE_REFS_PER_BLOCK = 8;
 
-const TASK_GROUP_LINE = /^# Task Group: (.+)$/;
-/** Same citation line the consolidation provenance validator accepts
- *  (consolidate.ts / restore.ts): a list item naming exactly one rollout
- *  summary file under rollout_summaries/. The filename allowlist keeps a
- *  hand-edited MEMORY.md from smuggling a path escape into usage resolution. */
-const ROLLOUT_CITATION_LINE = /^\s*-\s*rollout_summaries\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md)(?:\s|$)/;
+const TASK_GROUP_HEADER = "# Task Group: ";
 
 /** Parse MEMORY.md into Task Group blocks with their cited rollout summaries. A
- *  block runs from its header line up to the line before the next header. */
+ *  block runs from its header line up to the line before the next header.
+ *  Derived from the ONE handbook parser (capacity.ts#parseMemoryGroups) with
+ *  1-based line numbers added: a second structural parser used to disagree
+ *  with the keep-set/provenance validator about citations (round-3 O1). */
 export function parseMemoryBlocks(memory: string): MemoryBlock[] {
-  const lines = memory.split("\n");
-  const blocks: MemoryBlock[] = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const match = TASK_GROUP_LINE.exec(lines[i] ?? "");
-    if (!match) continue;
-    blocks.push({ header: (match[1] ?? "").trim(), startLine: i + 1, endLine: lines.length, citations: [] });
-  }
-  for (let b = 0; b < blocks.length; b += 1) {
-    const block = blocks[b];
-    if (!block) continue;
-    const next = blocks[b + 1];
-    const end = next === undefined ? lines.length : next.startLine - 1;
-    block.endLine = end;
-    for (let line = block.startLine; line <= end; line += 1) {
-      const match = ROLLOUT_CITATION_LINE.exec(lines[line - 1] ?? "");
-      const name = match?.[1];
-      if (name && !block.citations.includes(name)) {
-        block.citations.push(name);
-      }
-    }
-  }
-  return blocks;
+  const parsed = parseMemoryGroups(memory);
+  const totalLines = memory.split("\n").length;
+  return parsed.groups.map((group, index) => {
+    const next = parsed.groups[index + 1];
+    return {
+      header: group.header.startsWith(TASK_GROUP_HEADER)
+        ? group.header.slice(TASK_GROUP_HEADER.length).trim()
+        : group.header,
+      startLine: group.lineIndex + 1,
+      endLine: next === undefined ? totalLines : next.lineIndex,
+      citations: [...group.citations],
+    };
+  });
 }
 
 /** One locator resolved to usage: a workspace file plus an optional 1-based
@@ -384,6 +387,10 @@ export async function searchMemory(
     isPaused?: () => boolean;
     /** Internal/testing override of the per-call scan budget. */
     maxScanBytes?: number;
+    /** Internal/testing override of the per-call line budget. */
+    maxScanLines?: number;
+    /** Internal/testing override of the per-call wall-clock budget. */
+    maxScanMs?: number;
   } = {},
 ): Promise<{ hits: MemoryHit[]; blocked: number; truncated?: boolean; degraded?: boolean }> {
   const limit = clampSearchTopK(topK);
@@ -423,12 +430,29 @@ export async function searchMemory(
   let scannedBytes = 0;
   const skipped: string[] = [];
   const maxScanBytes = opts.maxScanBytes ?? MAX_SEARCH_SCAN_BYTES;
+  const maxScanLines = opts.maxScanLines ?? MAX_SEARCH_SCAN_LINES;
+  const maxScanMs = opts.maxScanMs ?? MAX_SEARCH_SCAN_MS;
+  const scanStartedAt = Date.now();
   let scanCapped = false;
-  const scan = (rel: string, text: string, pending: boolean): void => {
+  let capReason = "";
+  const timeBudgetExhausted = (): boolean => Date.now() - scanStartedAt > maxScanMs;
+  /** Scan one text; returns false when a second budget (lines/wall clock) ran
+   *  out, in which case the caller stops and surfaces `truncated`. */
+  const scan = (rel: string, text: string, pending: boolean): boolean => {
     const lines = text.split("\n");
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i] ?? "";
       lineCount += 1;
+      if (lineCount > maxScanLines) {
+        capReason = `line budget ${String(maxScanLines)} lines`;
+        return false;
+      }
+      // Wall clock is sampled, not per line: a coarse check every 2048 lines
+      // bounds the blocked loop without turning the scan into a timer loop.
+      if ((lineCount & 0x7ff) === 0 && timeBudgetExhausted()) {
+        capReason = `time budget ${String(maxScanMs)}ms`;
+        return false;
+      }
       const lower = line.toLowerCase();
       const counts = new Map<string, number>();
       for (const w of lowerWords) {
@@ -447,8 +471,10 @@ export async function searchMemory(
       }
       candidates.push({ rel, line: i + 1, text: line, pending, counts });
     }
+    return true;
   };
   for (const rel of searchableRels(listWorkspaceFiles(root))) {
+    if (scanCapped) break;
     // A6: one hand-edited >1 MiB file must not wedge the whole search. Skip it
     // with an audit row; the remaining files still answer.
     const stat = lenientFileStat(root, rel);
@@ -470,7 +496,11 @@ export async function searchMemory(
       skipped.push(`${rel} (unreadable)`);
       continue;
     }
-    if (scannedBytes + text.length > maxScanBytes) {
+    // Charge real UTF-8 bytes (round-3 O7): text.length is UTF-16 code units,
+    // which under-charged CJK by up to 3x and let ~96 MiB of text through a
+    // nominal 32 MiB budget.
+    const fileBytes = utf8ByteLength(text);
+    if (scannedBytes + fileBytes > maxScanBytes) {
       // The per-call scan budget is exhausted. Stop BEFORE scanning this file
       // and record it in the same audit row as the skipped/unreadable entries,
       // so a truncated answer is visible instead of silently partial.
@@ -478,16 +508,43 @@ export async function searchMemory(
       scanCapped = true;
       break;
     }
-    scannedBytes += text.length;
-    scan(rel, text, false);
+    if (timeBudgetExhausted()) {
+      skipped.push(`${rel} (time budget ${String(maxScanMs)}ms)`);
+      scanCapped = true;
+      break;
+    }
+    scannedBytes += fileBytes;
+    if (!scan(rel, text, false)) {
+      skipped.push(`${rel} (${capReason})`);
+      scanCapped = true;
+      break;
+    }
   }
   // Unapplied ad-hoc notes are searchable too: a note the agent just wrote
   // must be findable before the next consolidation folds it into MEMORY.md
   // (the workspace scan cannot see it — notes live outside searchableRels).
   // Applied notes are skipped: consolidation already put them in the handbook,
-  // and reporting both would double-count.
-  for (const note of await pendingNotes(root)) {
-    scan(`extensions/ad_hoc/notes/${note.filename}`, note.content, true);
+  // and reporting both would double-count. They share the same per-call
+  // budgets, so a poisoned store cannot bypass the byte/line/time caps here.
+  for (const note of scanCapped ? [] : await pendingNotes(root)) {
+    const noteRel = `extensions/ad_hoc/notes/${note.filename}`;
+    const noteBytes = utf8ByteLength(note.content);
+    if (scannedBytes + noteBytes > maxScanBytes) {
+      skipped.push(`${noteRel} (scan budget ${String(scannedBytes)}B of ${String(maxScanBytes)}B)`);
+      scanCapped = true;
+      break;
+    }
+    if (timeBudgetExhausted()) {
+      skipped.push(`${noteRel} (time budget ${String(maxScanMs)}ms)`);
+      scanCapped = true;
+      break;
+    }
+    scannedBytes += noteBytes;
+    if (!scan(noteRel, note.content, true)) {
+      skipped.push(`${noteRel} (${capReason})`);
+      scanCapped = true;
+      break;
+    }
   }
 
   // Score every candidate line, then de-duplicate by exact text across the

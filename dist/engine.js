@@ -4,13 +4,13 @@ import { ConsolidationSummaryError } from "./core/consolidate.js";
 import { resolve } from "node:path";
 import { loadConfig } from "./core/config.js";
 import { pipelineConfig } from "./core/config.js";
-import { ConsolidationContentionError, currentMemoryKeepSet, drainPruneOutbox, LlmLoopConsolidateProvider, recoverWorkspaceState, RuleConsolidateProvider, runConsolidation, WorkspaceOversizedError } from "./core/consolidate.js";
+import { ConsolidationContentionError, currentMemoryKeepSet, drainPruneOutbox, LlmLoopConsolidateProvider, recoverWorkspaceState, RuleConsolidateProvider, runConsolidation, WORKSPACE_WRITE_LEASE_KEY, WORKSPACE_WRITE_LEASE_MS, WorkspaceOversizedError } from "./core/consolidate.js";
 import { CAPACITY_BACKOFF_MS, CapacityError, MEMORY_HARD_BYTES } from "./core/capacity.js";
 import { Index } from "./core/db.js";
 import { createEvidenceSnapshot, enqueueExtractionJob, LlmExtractProvider, policyRepairAuditor, processExtractionQueue, ProviderNotConfiguredError, stageSession } from "./core/extract.js";
 import { renderHitBlock, renderStaticContext } from "./core/inject.js";
 import { readLenientText } from "./core/lenient.js";
-import { memoryWorkspace, rootDir as coreRoot, ensureLayout, indexDb } from "./core/paths.js";
+import { StateLayoutError, assertStateLayout, memoryWorkspace, rootDir as coreRoot, ensureLayout, indexDb } from "./core/paths.js";
 import { resolveMemoryUsage, searchMemory, registerMemoryUsage, usageRefsOfPlan } from "./core/search.js";
 import { clearSessionLease, markActivityFailure, publishActivitySafely, readActivityState, readStoreOrigin, recordStoreOrigin, touchSessionLease, touchStoreOriginActivity, writeActivityToken } from "./core/store-meta.js";
 import { hasWorkspaceChanges, listWorkspaceFiles, readWorkspaceText } from "./core/workspace.js";
@@ -1202,6 +1202,7 @@ export class MemcurioAdapter {
      *  run over a store whose crash recovery has not converged. */
     pruneEntryRetention(idx, cfg) {
         idx.metaDelete("retention_skipped_recovery");
+        idx.metaDelete("retention_skipped_lease");
         // A3/R1T-3: the citation keep-set is read LENIENTLY. A handbook that
         // exists but cannot be read in full (oversized hand edit) means the
         // citations are UNKNOWN, not empty: every destructive retention step
@@ -1254,6 +1255,70 @@ export class MemcurioAdapter {
                 for (const failure of drained.failed) {
                     idx.audit("prune.failed", failure.rel, failure.error.slice(0, 300));
                 }
+            }
+        }
+    }
+    /** R3-S6: the destructive entry-side retention step runs INSIDE the
+     *  workspace write lease, after recovery has converged. Without it the prune
+     *  could delete an artifact/orphan while another process holds the lease
+     *  (e.g. a restore re-checking provenance under it), which contract.md used
+     *  to deny by claiming the entry path was serialized.
+     *
+     *  Deliberately SYNCHRONOUS on the caller's Index connection: the step was
+     *  synchronous before the lease was added, and making it async (an extra
+     *  Index.open + await inside the turn/end event handler) shifted the event
+     *  ordering — a dispose-time pause could land before the retire-time
+     *  extraction drain, turning a routed-provider failure into a paused release
+     *  (plugin-telemetry regression). The lease acquire/prune/release sequence
+     *  never yields, so the caller's ordering is unchanged. */
+    pruneEntryRetentionWithLease(idx, cfg) {
+        const root = this.root;
+        const owner = randomUUID();
+        if (!idx.consolidationAcquire(WORKSPACE_WRITE_LEASE_KEY, owner, new Date().toISOString(), WORKSPACE_WRITE_LEASE_MS)) {
+            // A foreign writer owns the store right now: skip this pass (audited
+            // once) and let the next one prune. Contention is never an error.
+            if (idx.metaGet("retention_skipped_lease") !== "1") {
+                idx.metaSet("retention_skipped_lease", "1");
+                idx.audit("prune.failed", "-", "entry retention skipped: another writer holds the workspace lease; no evidence deleted this pass");
+            }
+            return;
+        }
+        try {
+            // The lease is also a recovery fence: a writer that crashed mid-apply
+            // before we acquired it leaves a pending generation whose rollback side
+            // may cite the very evidence this prune would delete. Re-check under the
+            // lease instead of trusting the earlier probe.
+            if (isRecoveryPending(root) || hasPendingRecovery(root)) {
+                if (idx.metaGet("retention_skipped_recovery") !== "1") {
+                    idx.metaSet("retention_skipped_recovery", "1");
+                    idx.audit("prune.failed", "-", "entry retention skipped: crash recovery is pending under the workspace lease; no evidence deleted this pass");
+                }
+                return;
+            }
+            try {
+                // Round-3 S1: never prune through an unsafe state/ tree. The fence is
+                // cheap and keeps the destructive step fail-closed with evidence.
+                assertStateLayout(root);
+            }
+            catch (err) {
+                if (err instanceof StateLayoutError) {
+                    if (idx.metaGet("retention_skipped_unsafe_layout") !== "1") {
+                        idx.metaSet("retention_skipped_unsafe_layout", "1");
+                        idx.audit("prune.failed", "-", `entry retention skipped: unsafe state layout (${err.message})`.slice(0, 300));
+                    }
+                    return;
+                }
+                throw err;
+            }
+            idx.metaDelete("retention_skipped_unsafe_layout");
+            this.pruneEntryRetention(idx, cfg);
+        }
+        finally {
+            try {
+                idx.consolidationRelease(WORKSPACE_WRITE_LEASE_KEY, owner);
+            }
+            catch {
+                void 0;
             }
         }
     }
@@ -1332,7 +1397,7 @@ export class MemcurioAdapter {
                 // MEMORY.md blocks (codex-style).
                 try {
                     if (entryPruneSafe) {
-                        this.pruneEntryRetention(idx, cfg);
+                        this.pruneEntryRetentionWithLease(idx, cfg);
                     }
                     else if (idx.metaGet("retention_skipped_recovery") !== "1") {
                         idx.metaSet("retention_skipped_recovery", "1");
@@ -1854,35 +1919,6 @@ export class MemcurioAdapter {
         finally {
             idx.close();
         }
-    }
-    // Reserved engine API: DSH exposes no compaction-prompt seam, so the
-    // plugin never calls this; kept for future host services.
-    async buildCompactionContext(sessionId, workdir) {
-        const s = this.sessions.get(sessionId);
-        const staticCtx = await this.buildStaticContext(workdir, this.#injectionBudget());
-        if (!s) {
-            return staticCtx;
-        }
-        return `${staticCtx}\n\nSession files touched: ${[...s.touchedFiles].slice(0, 10).join(", ") || "none"}`;
-    }
-    // Reserved engine API: see buildCompactionContext.
-    buildReplacePrompt(sessionId, context) {
-        const s = this.sessions.get(sessionId);
-        const files = s ? [...s.touchedFiles].slice(0, 10).join(", ") : "";
-        return [
-            "You are generating a continuation summary for this agent session. Preserve:",
-            "1. The current task and its status",
-            "2. Decisions and constraints made so far",
-            "3. Files being actively worked on",
-            "4. Next steps / blockers",
-            "",
-            s ? `Session files touched: ${files || "none yet"}` : "",
-            "",
-            "Relevant long-term memory to consider:",
-            context,
-        ]
-            .filter((l) => l !== "")
-            .join("\n");
     }
     #injectionBudget() {
         const configured = typeof this.injectBudgetTokens === "function" ? this.injectBudgetTokens() : this.injectBudgetTokens;

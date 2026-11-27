@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
+import type { Stats } from "node:fs";
 
 export function rootDir(): string {
   const env = process.env.MEMCURIO_ROOT;
@@ -32,6 +33,12 @@ export function ensureLayout(root: string): void {
   } catch {
     void 0;
   }
+  // The state/ tree is the store's internal write surface (markers, staged
+  // generations, conflict bundles, prune archives, history ring). A symlinked
+  // state/ or an escaping component would redirect every one of those writes
+  // outside the store, so the layout refuses to be set up over such a tree
+  // instead of letting individual writers discover it (round-3 review S1).
+  assertStateLayout(root);
   sweepStaleTmpFiles(root);
 }
 
@@ -147,4 +154,115 @@ function realpathOrSelf(path: string): string {
     }
     throw err;
   }
+}
+
+// --------------------------------------------------------- state tree fence
+
+/** Thrown when a path inside the store's `state/` tree is not what the store
+ *  layout requires: a symlinked component, an escaping relative path, or a
+ *  component that resolves outside the store root. */
+export class StateLayoutError extends Error {
+  readonly rel: string;
+  constructor(rel: string, reason: string) {
+    super(`unsafe state path ${JSON.stringify(rel)}: ${reason}`);
+    this.name = "StateLayoutError";
+    this.rel = rel;
+  }
+}
+
+/** Split a store-relative state path into components; rejects anything that is
+ *  not a plain path strictly inside `state/` (absolute paths, empty/"."/".."
+ *  segments, a different top-level directory). */
+function stateRelSegments(rel: string): string[] {
+  if (typeof rel !== "string" || rel.trim() === "") {
+    throw new StateLayoutError(rel, "path must be a non-empty string");
+  }
+  const normalized = rel.replaceAll("\\", "/");
+  if (normalized.startsWith("/")) {
+    throw new StateLayoutError(rel, "path must be store-relative, not absolute");
+  }
+  const segments = normalized.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    throw new StateLayoutError(rel, "path must not contain empty, \".\" or \"..\" segments");
+  }
+  if (segments[0] !== "state") {
+    throw new StateLayoutError(rel, "path must live under the store's state/ directory");
+  }
+  return segments;
+}
+
+/**
+ * The single fence for the store's internal `state/` tree.
+ *
+ * Every state write, archive, and cleanup (recovery marker, staged generations,
+ * conflict bundles, prune archives, history ring) must route through this
+ * function first (round-3 review S1). It walks the existing components of the
+ * path with lstat (never following a symlink), requires each component's
+ * realpath to stay inside the store root, and only then returns the absolute
+ * path to use. A missing tail is allowed — the caller is about to create it —
+ * and is returned under the last validated directory.
+ *
+ * The check is per call, so a symlink planted between the check and the
+ * following write is still a residual TOCTOU window (closing it needs
+ * openat-style APIs Node does not expose here); everything that can be
+ * validated up front is.
+ */
+export function assertStatePath(root: string, rel: string): string {
+  const segments = stateRelSegments(rel);
+  const absRoot = resolve(root);
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(absRoot);
+  } catch (err) {
+    throw new StateLayoutError(rel, `store root is unreadable: ${String(err)}`);
+  }
+  let current = absRoot;
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index] as string;
+    const candidate = join(current, segment);
+    let stat: Stats;
+    try {
+      stat = lstatSync(candidate);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        // Nothing exists from here on: the remaining components are plain
+        // names below a validated parent, so creating them cannot escape.
+        return join(root, ...segments);
+      }
+      throw new StateLayoutError(rel, `component ${JSON.stringify(segment)} is unreadable: ${String(err)}`);
+    }
+    if (stat.isSymbolicLink()) {
+      throw new StateLayoutError(rel, `component ${JSON.stringify(segment)} is a symlink (never followed)`);
+    }
+    let real: string;
+    try {
+      real = realpathSync(candidate);
+    } catch (err) {
+      throw new StateLayoutError(rel, `component ${JSON.stringify(segment)} is unreadable: ${String(err)}`);
+    }
+    if (real !== rootReal && !real.startsWith(`${rootReal}${sep}`)) {
+      throw new StateLayoutError(rel, `component ${JSON.stringify(segment)} resolves outside the store root`);
+    }
+    if (index < segments.length - 1 && !stat.isDirectory()) {
+      throw new StateLayoutError(rel, `component ${JSON.stringify(segment)} is not a directory`);
+    }
+    current = candidate;
+  }
+  return join(root, ...segments);
+}
+
+/** Validate and (when missing) create one directory inside `state/`, 0700.
+ *  The tree is re-validated after creation: the mkdir may have raced a
+ *  symlink planted at one of the newly created components. */
+export function ensureStateDir(root: string, rel: string): string {
+  assertStatePath(root, rel);
+  mkdirSync(join(root, ...stateRelSegments(rel)), { recursive: true, mode: 0o700 });
+  return assertStatePath(root, rel);
+}
+
+/** Validate (and create) the store's `state/` root. The layout is fixed: the
+ *  state directory must be a real directory inside the store, never a symlink
+ *  or an escaping mount. */
+export function assertStateLayout(root: string): string {
+  return ensureStateDir(root, "state");
 }

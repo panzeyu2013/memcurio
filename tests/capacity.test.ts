@@ -10,6 +10,8 @@ import {
   ADHOC_SOFT_BYTES,
   CAPACITY_BACKOFF_MS,
   CapacityError,
+  CITATION_LINE_RE,
+  citationLineFilename,
   GROUP_COUNT_HARD,
   GROUP_COUNT_SOFT,
   GROUP_HARD_BYTES,
@@ -635,5 +637,33 @@ describe("A12/A13 commit gate and engine blocked(capacity)", () => {
     } finally {
       idx.close();
     }
+  });
+});
+
+/** Round-3 review O1: one citation grammar backs the keep-set, the provenance
+ *  validator and usage telemetry. The divergent copies are gone, so the
+ *  no-space variant below cannot be "usage evidence" that no other consumer
+ *  protects or validates. */
+describe("one citation grammar (R3-O1)", () => {
+  test("a no-space bullet is not a citation for ANY consumer", () => {
+    const memory = [
+      "# Task Group: alpha",
+      "-rollout_summaries/no-space.md",
+      "- rollout_summaries/with-space.md",
+      "",
+    ].join("\n");
+    expect(citationLineFilename("-rollout_summaries/no-space.md")).toBeUndefined();
+    expect(CITATION_LINE_RE.exec("-rollout_summaries/no-space.md")).toBeNull();
+    expect(citationLineFilename("- rollout_summaries/with-space.md")).toBe("with-space.md");
+    expect(parseMemoryGroups(memory).citedFilenames).toEqual(["with-space.md"]);
+    expect(parseCitedRolloutFilenames(memory)).toEqual(["with-space.md"]);
+    // The consolidation keeper/provenance entry point agrees.
+    expect(parseCitations(memory)).toEqual(["with-space.md"]);
+  });
+
+  test("the grammar name allowlist keeps hand-edited paths out", () => {
+    expect(citationLineFilename("- rollout_summaries/../escape.md")).toBeUndefined();
+    expect(citationLineFilename("- rollout_summaries/a b.md")).toBeUndefined();
+    expect(citationLineFilename("- rollout_summaries/valid-name_1.md")).toBe("valid-name_1.md");
   });
 });

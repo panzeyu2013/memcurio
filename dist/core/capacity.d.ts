@@ -46,10 +46,20 @@ export interface MemoryParse {
     /** Union of every group's citations (stable first-seen order). */
     citedFilenames: string[];
 }
+/** THE citation grammar: one MEMORY.md citation line is
+ *  `- rollout_summaries/<safe-name>.md` (a list item, one space after the
+ *  dash, the name bounded to 128 chars). This is the single definition —
+ *  search/restore/consolidate import {@link citationLineFilename} or build
+ *  their global matcher from this source instead of re-declaring a variant
+ *  (round-3 optimality O1: a divergent loose copy counted
+ *  `-rollout_summaries/a.md`, which the keep-set and provenance validator did
+ *  not, so one line could count as usage without being protected/validated).
+ *  Non-global on purpose: line classification has no shared lastIndex state. */
+export declare const CITATION_LINE_RE: RegExp;
 /** Filename cited by ONE MEMORY.md citation line, or undefined for any other
- *  line. The single-line twin of the block parser below (same shape): the
- *  R2-7 stale-citation degrader removes citation LINES, so it must classify
- *  them with the same regex the keep-set/validator use. */
+ *  line. The single-line entry point of the shared grammar: the R2-7
+ *  stale-citation degrader removes citation LINES, so it must classify them
+ *  with the same regex the keep-set/validator use. */
 export declare function citationLineFilename(line: string): string | undefined;
 /** ONE structural parse of a MEMORY.md handbook. Provenance validation and the
  *  retention keep-set both consume this: a block is cited iff a line inside it

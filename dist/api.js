@@ -1,5 +1,5 @@
 /** Stable host-integration surface. Harness packages should import only here. */
-import { addAdHocNote } from "./core/adhoc.js";
+import { addAdHocNote, adHocNotesUsage } from "./core/adhoc.js";
 import { withWorkspaceWriteLease } from "./core/consolidate.js";
 import { Index } from "./core/db.js";
 import { hasPendingRecovery, inspectConflictBundles, isRecoveryPending, readRecoveryPending, resolveConflictBundle, } from "./core/generation.js";
@@ -14,22 +14,23 @@ import { status as memoryServiceStatus } from "./services/memory.js";
 /**
  * Crash-recovery surface.
  *
- * `clearRecoveryConflict` is retained for compatibility but is NOT a supported
- * operator convergence path: it only deletes the parked bundle and clears the
- * marker, leaving any half-applied target mixed (review R2-2). Resolve a bundle
+ * There is deliberately NO clear-only convergence export (R2-2/R3-S4):
+ * deleting a parked bundle and clearing the marker leaves any half-applied
+ * target mixed, so it is not an operator convergence path. Resolve a bundle
  * through {@link integrationResolveConflict} / {@link resolveConflictBundle},
  * which rewrite the legal side of every target based on the committed marker.
- *
- * @deprecated use `integrationResolveConflict` (or core `resolveConflictBundle`).
  */
-export { clearRecoveryConflict } from "./core/generation.js";
 export { GenerationConflictError, hasPendingRecovery, inspectConflictBundles, inspectGenerationManifests, isRecoveryPending, readRecoveryPending, RecoveryPendingError, recoverPendingGenerations, 
 // R1R-2/R2-2: the convergence primitive an operator (or the CLI) runs.
 resolveConflictBundle, unresolvedConflictBundles, } from "./core/generation.js";
 export { recoverWorkspaceState } from "./core/consolidate.js";
 // A8 restore surface. Restore reuses the generation-recovery helpers above
 // (pending-generation refusal) and withWorkspaceWriteLease; keep those
-// signatures stable.
+// signatures stable. `executeRestore` is fail-closed when the restored bytes
+// match an injection pattern: the write is refused unless the caller sets
+// `RestoreExecuteOptions.allowUnsafe`, which then records `restore.applied_unsafe`
+// instead of `restore.applied` (R3-G5). A plan only warns about injection
+// hits; the CLI exposes the opt-in as `--allow-unsafe`.
 export { executeRestore, HISTORY_RING_LIMIT, listRestoreHistory, planRestore, recordHistoryEntry, RESTORE_RELS, RestoreError, } from "./core/restore.js";
 export { MemcurioAdapter } from "./engine.js";
 async function withIndex(root, run) {
@@ -118,6 +119,10 @@ export async function integrationStatus(root) {
                 deleted: stage1.filter((row) => row.status === "deleted").length,
             },
             notes: { total: notes.length, pending: notes.filter((note) => !note.applied).length, deferred: deferredNotes },
+            // R3-S2: the notes-directory hard quota is part of the model-facing
+            // status too, not only of the write path's refusal: a store close to the
+            // cap must be visible before a remember fails (core audits "adhoc.quota").
+            notesQuota: adHocNotesUsage(root),
             extraction: {
                 pending: jobs.filter((job) => job.status === "pending").length,
                 processing: jobs.filter((job) => job.status === "processing").length,
@@ -170,8 +175,8 @@ export async function integrationStatus(root) {
  * operator: `rollback-to-before` is legal only for a generation the DB did NOT
  * commit, `accept-current` only for the committed one; the wrong direction is
  * refused. Hand-edited targets are kept untouched (the operator's bytes win)
- * and reported in `kept`. Prefer this over the deprecated
- * {@link clearRecoveryConflict}. */
+ * and reported in `kept`. This is the only exposed convergence entry point
+ * (the old clear-only helper is no longer re-exported, R3-S4). */
 export async function integrationResolveConflict(root, id, resolution, options = {}) {
     if (resolution !== "rollback-to-before" && resolution !== "accept-current") {
         throw new Error(`invalid conflict resolution: ${JSON.stringify(resolution)} (expected rollback-to-before or accept-current)`);

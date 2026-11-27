@@ -10,10 +10,23 @@
  *   bun scripts/memcurio-restore.ts list  --root <store> [--rel MEMORY.md]
  *   bun scripts/memcurio-restore.ts plan  --root <store> --rel MEMORY.md [--source latest|<entry>]
  *   bun scripts/memcurio-restore.ts apply --root <store> --rel memory_summary.md \
- *       --source <entry> --confirm <sha12> [--dry-run] [--allow-degraded] [--actor ops]
+ *       --source <entry> --confirm <sha12> [--dry-run] [--allow-degraded] \
+ *       [--allow-unsafe] [--actor ops]
  *   bun scripts/memcurio-restore.ts conflicts list --root <store> [--json]
  *   bun scripts/memcurio-restore.ts conflicts resolve --root <store> --id <bundle-id> \
  *       --resolution rollback-to-before|accept-current [--actor ops] [--json]
+ *
+ * Restored bytes are fail-closed on the injection scan (R3-G5): a history
+ * source that matches an injection pattern is refused unless the operator
+ * passes --allow-unsafe, and that write is audited separately as
+ * restore.applied_unsafe. Injection is the only thing --allow-unsafe relaxes:
+ * provenance, CAS/confirm and the lease still apply. --allow-degraded stays
+ * independent (provenance only).
+ *
+ * Trust model: this is an operator surface, not a model tool. --actor is
+ * self-reported and the history ring is not authenticated, so any process that
+ * can write the store can run these commands; the lease/CAS checks are
+ * accidental-corruption guards, not an identity boundary.
  *
  * Exit codes: 0 success, 1 refused/failed, 2 usage error.
  */
@@ -45,11 +58,14 @@ const USAGE = [
   "  --source <name>     \"latest\" or a state/history entry name (default: latest)",
   "  --confirm <sha12>   current file sha256 prefix printed by plan (required for apply)",
   "  --id <bundle>       conflict bundle id (required for conflicts resolve)",
-  "  --resolution <dir>  rollback-to-before | accept-current (required; the",
+  "  --resolution <value>",
+  "                      rollback-to-before | accept-current (required; the",
   "                      committed SQLite marker decides which one is legal)",
   "  --actor <name>      operator identity recorded in the audit row (default: operator)",
   "  --dry-run           validate everything inside the lease, write nothing",
   "  --allow-degraded    accept history whose citations exist only as files",
+  "  --allow-unsafe      write history bytes that match an injection pattern",
+  "                      (default: refuse; audited as restore.applied_unsafe)",
   "  --json              machine-readable output",
   "  -h, --help          show this help",
 ].join("\n");
@@ -69,6 +85,9 @@ interface CliArgs {
   actor?: string;
   dryRun: boolean;
   allowDegraded: boolean;
+  /** R3-G5: write history bytes that trip the injection scan (fail-closed by
+   *  default). Only meaningful for apply. */
+  allowUnsafe: boolean;
   json: boolean;
 }
 
@@ -140,6 +159,7 @@ function parseArgs(argv: string[]): CliArgs {
   let actor: string | undefined;
   let dryRun = false;
   let allowDegraded = false;
+  let allowUnsafe = false;
   let json = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? "";
@@ -182,6 +202,10 @@ function parseArgs(argv: string[]): CliArgs {
       allowDegraded = true;
       continue;
     }
+    if (arg === "--allow-unsafe") {
+      allowUnsafe = true;
+      continue;
+    }
     if (arg === "--json") {
       json = true;
       continue;
@@ -198,6 +222,7 @@ function parseArgs(argv: string[]): CliArgs {
     source,
     dryRun,
     allowDegraded,
+    allowUnsafe,
     json,
   };
   if (rel !== undefined) {
@@ -214,6 +239,11 @@ function parseArgs(argv: string[]): CliArgs {
   }
   if (command === "apply" && !dryRun && args.confirm === undefined) {
     throw new UsageError("--confirm is required for apply (copy it from the plan output)");
+  }
+  if (args.allowUnsafe && command !== "apply") {
+    // A dangerous opt-in must never look like it did something on a read-only
+    // command: refuse loudly instead of silently ignoring it.
+    throw new UsageError("--allow-unsafe is only valid for apply");
   }
   if (command === "conflicts.resolve") {
     if (id === undefined) {
@@ -301,6 +331,11 @@ function printPlan(plan: RestorePlan, args: CliArgs): void {
   }
   if (args.allowDegraded) {
     next.push("--allow-degraded");
+  }
+  if (plan.safety.injection.length > 0) {
+    // Fail-closed on apply (R3-G5): the operator must copy the opt-in into the
+    // command, exactly like --allow-degraded.
+    next.push("--allow-unsafe");
   }
   console.log(`  next        ${next.join(" ")}`);
 }
@@ -440,6 +475,9 @@ async function main(argv: string[]): Promise<number> {
       ...(args.actor === undefined ? {} : { actor: args.actor }),
       dryRun: args.dryRun,
       allowDegraded: args.allowDegraded,
+      // R3-G5: fail-closed by default; --allow-unsafe is the explicit opt-in
+      // (the core audits such a write as restore.applied_unsafe).
+      allowUnsafe: args.allowUnsafe,
     });
     if (args.json) {
       console.log(JSON.stringify(result, null, 2));

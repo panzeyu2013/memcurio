@@ -89,7 +89,11 @@ export declare class Index {
     }): boolean;
     /** Restore a validated backup row without resetting lifecycle/usage state.
      * Artifact identity is always re-derived from rolloutKey so a backup cannot
-     * inject conflicting filenames or IDs. */
+     * inject conflicting filenames or IDs.
+     * @internal Test-only seeding helper: shipped code never calls stageRestore
+     * (round-3 optimality O4 kept it because the db/capacity/consolidate/recovery
+     * test suites seed restored rows through it; deleting it needs those suites
+     * rewritten to raw INSERTs). Not part of the supported api.ts surface. */
     stageRestore(out: {
         rolloutKey: string;
         rawMemory: string;

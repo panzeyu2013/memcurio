@@ -37,8 +37,9 @@ export declare const MAX_LOCATORS_PER_HIT = 50;
  *  rollout summary (or rollout key) bumps its stage-1
  *  `usage_count`/`last_usage`, which drives the Phase 2 selection window.
  *  Entries may be workspace-relative paths (optionally with a `:line` or
- *  `:line-end` suffix), text containing `rollout_summaries/<file>.md`
- *  citations, or bare rollout keys. */
+ *  `:line-end` suffix), text containing formal citation LINES
+ *  (`- rollout_summaries/<file>.md`, the one grammar in capacity.ts), or bare
+ *  rollout keys. */
 /** Returns the rollout keys actually counted (rows that exist in
  *  stage1_outputs and received a usage bump); unknown keys/citations are
  *  silently dropped. Callers that surface usage to a UI should only
@@ -79,7 +80,10 @@ export declare const MAX_USAGE_BLOCKS_PER_CALL = 8;
 /** Per-block citation cap (block → citation 上限). */
 export declare const MAX_USAGE_REFS_PER_BLOCK = 8;
 /** Parse MEMORY.md into Task Group blocks with their cited rollout summaries. A
- *  block runs from its header line up to the line before the next header. */
+ *  block runs from its header line up to the line before the next header.
+ *  Derived from the ONE handbook parser (capacity.ts#parseMemoryGroups) with
+ *  1-based line numbers added: a second structural parser used to disagree
+ *  with the keep-set/provenance validator about citations (round-3 O1). */
 export declare function parseMemoryBlocks(memory: string): MemoryBlock[];
 /** One locator resolved to usage: a workspace file plus an optional 1-based
  *  line range inside it. A locator without a line means "the whole file". */
@@ -124,6 +128,10 @@ export declare function searchMemory(root: string, query: string, topK: number, 
     isPaused?: () => boolean;
     /** Internal/testing override of the per-call scan budget. */
     maxScanBytes?: number;
+    /** Internal/testing override of the per-call line budget. */
+    maxScanLines?: number;
+    /** Internal/testing override of the per-call wall-clock budget. */
+    maxScanMs?: number;
 }): Promise<{
     hits: MemoryHit[];
     blocked: number;

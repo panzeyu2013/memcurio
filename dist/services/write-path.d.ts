@@ -19,6 +19,8 @@ export declare const WRITE_PATH_PREFIXES: readonly ["extract.", "adhoc.", "conso
  *  blanket "restore."/"recovery." prefix would raise a write toast for an
  *  inspection or a failed recovery:
  *  - restore.applied / restore.rollback rewrite MEMORY.md|memory_summary.md;
+ *  - restore.applied_unsafe is the same write with the operator's
+ *    injection-pattern override (round-3 G5): still a durable memory write;
  *  - recovery.conflict_resolved converges a parked half-applied generation.
  *  Everything else under restore./recovery. is listed in
  *  {@link NON_WRITE_OTHER_ACTIONS}. */

@@ -80,17 +80,26 @@ export interface MemoryParse {
 }
 
 const TASK_GROUP_LINE_RE = /^# Task Group: /;
-/** Same shape as consolidate.ts provenance validation: one citation line is
- *  `- rollout_summaries/<safe-name>.md`, the name bounded to 128 chars. */
-const CITATION_LINE_RE = /^\s*-\s+rollout_summaries\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md)(?:\s|$)/gm;
+/** THE citation grammar: one MEMORY.md citation line is
+ *  `- rollout_summaries/<safe-name>.md` (a list item, one space after the
+ *  dash, the name bounded to 128 chars). This is the single definition —
+ *  search/restore/consolidate import {@link citationLineFilename} or build
+ *  their global matcher from this source instead of re-declaring a variant
+ *  (round-3 optimality O1: a divergent loose copy counted
+ *  `-rollout_summaries/a.md`, which the keep-set and provenance validator did
+ *  not, so one line could count as usage without being protected/validated).
+ *  Non-global on purpose: line classification has no shared lastIndex state. */
+export const CITATION_LINE_RE = /^\s*-\s+rollout_summaries\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md)(?:\s|$)/;
+/** Global twin used only by the block parser below (matchAll clones it, so the
+ *  exported constant's state is never mutated). */
+const CITATION_BLOCK_RE = new RegExp(CITATION_LINE_RE.source, "gm");
 
 /** Filename cited by ONE MEMORY.md citation line, or undefined for any other
- *  line. The single-line twin of the block parser below (same shape): the
- *  R2-7 stale-citation degrader removes citation LINES, so it must classify
- *  them with the same regex the keep-set/validator use. */
+ *  line. The single-line entry point of the shared grammar: the R2-7
+ *  stale-citation degrader removes citation LINES, so it must classify them
+ *  with the same regex the keep-set/validator use. */
 export function citationLineFilename(line: string): string | undefined {
-  const match = /^\s*-\s+rollout_summaries\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md)(?:\s|$)/.exec(line);
-  return match?.[1];
+  return CITATION_LINE_RE.exec(line)?.[1];
 }
 
 /** ONE structural parse of a MEMORY.md handbook. Provenance validation and the
@@ -113,7 +122,7 @@ export function parseMemoryGroups(content: string, opts: MemoryParseOptions = {}
     const end = starts[index + 1] ?? lines.length;
     const text = lines.slice(start, end).join("\n");
     const citations: string[] = [];
-    for (const match of text.matchAll(CITATION_LINE_RE)) {
+    for (const match of text.matchAll(CITATION_BLOCK_RE)) {
       const name = match[1];
       if (!name || citations.includes(name)) {
         continue;

@@ -506,3 +506,51 @@ describe("conflict resolution (R1R-2)", () => {
     expect(resolved.unchanged).toContain("workspace/memory_summary.md");
   });
 });
+
+/** Round-3 review S1: every write/cleanup under state/ goes through the one
+ *  state fence (paths.ts#assertStatePath), so a hand-placed symlink inside the
+ *  state tree can never redirect a marker/manifest/archive write or a cleanup
+ *  outside the store. */
+describe("state tree fence (R3-S1)", () => {
+  test("a symlinked recovery marker is refused and its target is never written", () => {
+    root = mkdtempSync(join("/tmp", "memcurio-generation-"));
+    ensureLayout(root);
+    const outside = mkdtempSync(join("/tmp", "memcurio-outside-"));
+    try {
+      const victim = join(outside, "victim.txt");
+      writeFileSync(victim, "ORIGINAL-USER-DATA\n");
+      symlinkSync(victim, join(root, "state", "recovery_pending.json"));
+      const id = "dddddddddddddddddddddddddddddddd";
+      expect(() =>
+        prepareGeneration(root, id, {}, { "MEMORY.md": snapshot(true, "after\n") }, {}, {}, scope()),
+      ).toThrow(/symlink|unsafe state path/);
+      expect(readFileSync(victim, "utf-8")).toBe("ORIGINAL-USER-DATA\n");
+      // The aborted prepare removed its own generation directory.
+      expect(existsSync(join(root, "state", "consolidation", id))).toBe(false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("a symlinked state/ directory is refused before any state write", () => {
+    root = mkdtempSync(join("/tmp", "memcurio-generation-"));
+    mkdirSync(join(root, "memory"), { recursive: true });
+    const outside = mkdtempSync(join("/tmp", "memcurio-outside-"));
+    try {
+      symlinkSync(outside, join(root, "state"));
+      const id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+      expect(() =>
+        prepareGeneration(root, id, {}, { "MEMORY.md": snapshot(true, "after\n") }, {}, {}, scope()),
+      ).toThrow(/symlink|unsafe state path/);
+      expect(readdirSync(outside)).toEqual([]);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("clearRecoveryConflict rejects a traversal id instead of deleting outside the store", () => {
+    root = mkdtempSync(join("/tmp", "memcurio-generation-"));
+    ensureLayout(root);
+    expect(() => clearRecoveryConflict(root, "../../outside")).toThrow(/unsafe state path/);
+  });
+});

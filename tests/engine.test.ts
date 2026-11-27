@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,7 +7,7 @@ import { MemcurioAdapter, parseConsolidationTimestamp } from "../src/engine.js";
 import { LlmExtractProvider, ProviderNotConfiguredError } from "../src/core/extract.js";
 import type { ExtractProvider, RolloutSnapshot } from "../src/core/extract.js";
 import { WorkerAbortedError, WorkerProviderError, WorkerTimeoutError } from "../src/core/channel.js";
-import { ConsolidationContentionError } from "../src/core/consolidate.js";
+import { ConsolidationContentionError, withWorkspaceWriteLease } from "../src/core/consolidate.js";
 import type { LlmChannel } from "../src/core/channel.js";
 import { addAdHocNote } from "../src/core/adhoc.js";
 import { Index } from "../src/core/db.js";
@@ -1152,5 +1152,77 @@ describe("MemcurioAdapter automatic consolidation channel gate", () => {
     } finally {
       idx.close();
     }
+  });
+});
+
+/** Round-3 review S6: the entry-side retention prune deletes artifacts/orphans,
+ *  so it must run under the workspace write lease (and re-check recovery) like
+ *  every other destructive writer. A foreign lease holder makes the pass skip
+ *  instead of deleting while another process owns the store. */
+describe("entry retention prune owns the workspace lease (R3-S6)", () => {
+  test("a foreign writer holding the lease blocks the prune until it releases", async () => {
+    const adapter = new MemcurioAdapter({ durableQueue: true });
+    const idx = await Index.create(indexDb(dir));
+    let artifactFilename = "";
+    try {
+      idx.stageUpsert({
+        rolloutKey: "dsh|entry-prune",
+        rawMemory: "raw",
+        rolloutSummary: "summary",
+        rolloutSlug: "entry-prune",
+        sourceUpdatedAt: daysAgo(5),
+      });
+      artifactFilename = idx.stageList().find((entry) => entry.rolloutKey === "dsh|entry-prune")?.artifactFilename ?? "";
+      idx.stageMarkDeleted(["dsh|entry-prune"]);
+    } finally {
+      idx.close();
+    }
+    const artifactPath = join(dir, "memory", "rollout_summaries", artifactFilename);
+    writeWorkspaceText(dir, `rollout_summaries/${artifactFilename}`, "# deleted row artifact\n");
+    const orphan = join(dir, "memory", "rollout_summaries", "entry-prune-orphan.md");
+    writeWorkspaceText(dir, "rollout_summaries/entry-prune-orphan.md", "# orphan\n");
+    await withWorkspaceWriteLease(dir, async () => {
+      await adapter.maybeConsolidate();
+      expect(existsSync(artifactPath)).toBe(true);
+      expect(existsSync(orphan)).toBe(true);
+    });
+    const idx2 = await Index.create(indexDb(dir));
+    try {
+      expect(
+        idx2.rawAll<{ detail: string }>(
+          "SELECT detail FROM audit WHERE action='prune.failed' AND detail LIKE '%workspace lease%'",
+        ).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      idx2.close();
+    }
+    // Once the lease is released the next entry pass prunes normally.
+    await adapter.maybeConsolidate();
+    expect(existsSync(artifactPath)).toBe(false);
+    expect(existsSync(orphan)).toBe(false);
+  });
+});
+
+/** Round-3 review S1: an unsafe state/ tree (symlink or escaping component) is
+ *  rejected fail-closed AND leaves evidence, not a silently swallowed error. */
+describe("unsafe state layout is audited (R3-S1)", () => {
+  test("a symlinked state/ skips the entry prune and audits prune.failed", async () => {
+    const adapter = new MemcurioAdapter({ durableQueue: true });
+    const outside = join(dir, "outside-state");
+    rmSync(join(dir, "state"), { recursive: true, force: true });
+    symlinkSync(outside, join(dir, "state"));
+    await adapter.maybeConsolidate();
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(
+        idx.rawAll<{ detail: string }>(
+          "SELECT detail FROM audit WHERE action='prune.failed' AND detail LIKE '%unsafe state layout%'",
+        ).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      idx.close();
+    }
+    // Fail-closed: nothing was created through the symlink.
+    expect(existsSync(outside)).toBe(false);
   });
 });

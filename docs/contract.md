@@ -30,7 +30,7 @@
     └── gc-missing-since             # 两遍确认：首次观察到 workdir 缺失的时刻（workdir 复活时清除）
 ```
 
-基座级（<DSH home>/memcurio/dsh/ 下）：dsh/.gc/ 保存生命周期审计 audit.jsonl、互斥锁 lifecycle.lock 与墓碑 tombstones/<key>.json；dsh/.trash/<ts>-<key>/ 保存已隔离的整棵 store（index.json manifest + store/）。两者都是点目录且不含直接的 index.sqlite，不会进入 sweep 或 UI 的 store 枚举。
+基座级（<DSH home>/memcurio/dsh/ 下）：dsh/.gc/ 保存生命周期审计 audit.jsonl、互斥锁 lifecycle.lock 与墓碑 tombstones/<key>.json；dsh/.trash/<ts>-<key>/ 保存已隔离的整棵 store（index.json manifest + store/）。两者都是点目录且不含直接的 index.sqlite，不会进入 sweep 或 UI 的 store 枚举。`state/` 树的每次写入/归档/清理都先过 `assertStatePath` 统一围栏（逐段 lstat 不跟随 symlink + realpath 包含性；符号链接/越界一律拒绝并审计），布局初始化（`ensureLayout`）也会整体校验（S1）。
 
 ### Store 生命周期（回收协议）
 
@@ -133,7 +133,7 @@ CREATE INDEX IF NOT EXISTS idx_prune_ledger_deleted ON prune_ledger(deleted_at D
 
 ```ts
 stageUpsert(out: Stage1Output): boolean                    // checkpoint 单调更新；旧 idle 不能覆盖新的 session_end
-stageRestore(out: Stage1Output): void                      // 恢复/回放路径写回行
+stageRestore(out: Stage1Output): void                      // test-only（R3-O4：生产恢复/回放不走它，删除需同步 tests/db.test.ts）
 stageList(): Stage1OutputRow[]                             // 全部，按 generated_at DESC
 stageSelectRows(cfg: { maxUnusedDays: number; maxInputs: number }): Stage1OutputRow[]
   // 非 deleted；窗口判定 last_usage ?? source_updated_at（fallback 列 source_updated_at，对齐 codex memories.rs:468-475）；
@@ -168,6 +168,7 @@ pruneOutboxList() / pruneOutboxCount() / pruneOutboxDelete(generationId, rel)
 pruneLedgerRecord({ generationId, rel, deletedAt?, bytes?, archiveRel? }): boolean  // 完成一次物理删除（幂等）；true=首次记录
 pruneLedgerHas(generationId, rel) / pruneLedgerCount() / pruneLedgerPrune(maxRows = 20000) / pruneLedgerRecent(limit = 20)
 audit(action, ns, detail) / auditRecent(limit) / auditCount() / auditPrune(maxRows = 20000) / purgeAuditMatches(values) / purgeAuditExact(values)
+// audit 是 best-effort 证据：每 256 次写入触发 auditPrune（只留最新 20k 行），无 append-only/HMAC，读流量可把旧行挤出；不要当防篡改账本（见 operations Known limitations）
 metaGet(key) / metaSet(key, value) / metaDelete(key)
 consolidationGeneration(): { id?: string; seq: number }    // 已提交 (id, seq) 标记：recovery 前滚/回滚的唯一权威
 withTransaction(work: () => void)                          // BEGIN IMMEDIATE + busy 有界重试；禁止嵌套
@@ -223,6 +224,8 @@ export function memoryWorkspace(root: string): string      // join(root,"memory"
 export function rolloutSummariesDir(root: string): string
 export function adHocNotesDir(root: string): string
 export function baselineDir(root: string): string          // join(memoryWorkspace,".baseline")
+// state/ 统一围栏（R3-S1）：assertStateLayout(root)（ensureLayout 末尾也会调用）/ assertStatePath(root, rel) /
+// ensureStateDir(root, rel)；StateLayoutError 表示某段是符号链接或 realpath 越出 store——state 内写入/归档/清理必须先过它
 // 删除：nsDir / namespaces / namespaceFor / nsName / assertValidNs 相关逻辑移除
 // 保留：rootDir / ensureLayout / memoryRoot / indexDb / configPath
 ```
@@ -284,7 +287,7 @@ export function inspectConflictBundles(root): ConflictBundleInfo[]   // 读 stat
 export function unresolvedConflictBundles(root): string[]            // blocking=true 的 bundle 路径
 export function hasPendingRecovery(root): boolean                    // 任一 manifest/invalid manifest/未解决冲突 → 读面降级
 export function clearRecoveryConflict(root, id): boolean
-  // @deprecated 只删 bundle 不回滚（会留下混合态）；改用 resolveConflictBundle / integrationResolveConflict
+  // @internal legacy/test-only：`api.ts` 已不再导出（只删 bundle 不回滚，会留下混合态）；唯一收敛入口 resolveConflictBundle / integrationResolveConflict / CLI conflicts resolve
 export type ConflictResolution = "rollback-to-before" | "accept-current";
 export interface ConflictResolveResult { id; resolution; bundlePath; written: string[]; kept: string[]; unchanged: string[] }
 export async function resolveConflictBundle(root, id, resolution: ConflictResolution,
@@ -292,7 +295,7 @@ export async function resolveConflictBundle(root, id, resolution: ConflictResolu
   // 方向由 DB marker 决定：从未提交的 generation 只能 rollback-to-before，已提交的只能 accept-current（错方向拒绝而非静默损坏）；
   // 只重写仍处于预期侧的 target，手改 target 保留并计入 kept；删除 bundle、刷新降级标记、审计 recovery.conflict_resolved
 
-export function purgeRollout(root, rolloutKey, exportPaths?): Promise<PurgeResult | null>
+export async function purgeRollout(root, rolloutKey, exportPaths?): Promise<PurgeResult | null>
 // hard purge 本地 stage1、稳定 artifact、raw/MEMORY 支持、queue/session/audit 引用；
 // 破坏半径收敛：只删除引用目标 rollout 的 skills（key/artifact/legacy 引用）与
 // 唯一引用其 artifact 的 MEMORY.md 块，mixed/无引用块与无关 skill 保留；
@@ -302,13 +305,13 @@ export function purgeRollout(root, rolloutKey, exportPaths?): Promise<PurgeResul
 ```
 
 冲突收敛语义（A1/操作面）：
-- 泊位 bundle 携带完整 manifest 与 before/after 两份快照；operator 入口是 `scripts/memcurio-restore.ts conflicts list|resolve` 或 `api.integrationResolveConflict`（均在 workspace write lease 内）。
+- 泊位 bundle 携带完整 manifest 与 before/after 两份快照；operator 入口是 `scripts/memcurio-restore.ts conflicts list|resolve` 或 `api.integrationResolveConflict`（均在 workspace write lease 内）。脚本须在源码检出内运行，本地信任边界见 restore 段。
 - 自动路径只在「本次进程刚写坏」时收敛（commit 前 apply 失败 → rollback-to-before，保留手改）；失败则 bundle 留在磁盘阻塞后续提交，直到 operator 收敛或手工处理。
 - 收敛成功清 `recovery_pending.json`（若不再有其它 pending/冲突），读面立即恢复；`clearRecoveryConflict` 不再是运维入口。
 
 ### src/core/restore.ts（新，A8 运维回退面）
 
-只给运维（cli 脚本 + `api.ts`），**不进 registerTools、不给模型**。可回退文档白名单：`MEMORY.md` / `memory_summary.md`。
+只给运维（CLI 脚本 + `api.ts`），**不注册为模型工具**；但脚本本身是源码检出里的普通 bun 脚本（tarball 不含 `scripts/`/`src/`），无认证、`--actor` 自报、history 身份只按文件名识别——本地信任边界是「能写 store 的本地进程」，不是「模型不可达」。可回退文档白名单：`MEMORY.md` / `memory_summary.md`。
 回退来源只有 `state/history/` 环形（`.baseline` 服务 diff、每次 commit 都被推进，**不是备份**，restore 从不读它）。
 
 ```ts
@@ -330,11 +333,12 @@ export async function planRestore(root: string, rel: RestoreRel, source: string)
   // plan 绑定 (root realpath, rel, source sha256/bytes, current 存在性+sha256)；confirm = 当前文件 sha256 前 12 hex
   // provenance（仅 MEMORY.md）：正式 citation 行 `- rollout_summaries/<file>.md` 必须指向仍存在的 summary 文件，
   //   且该文件没有 tombstone 的 stage 行；文件在而 stage 行缺失 = degraded；memory_summary.md 不适用（checked=false）
-  // safety（诊断，不阻断）：注入扫描 / 脱敏命中 / summary 契约违规
+  // safety（plan 阶段诊断、不阻断）：注入扫描 / 脱敏命中 / summary 契约违规；execute 阶段注入命中默认 fail-closed
   // blockers：A1 的 pending generation manifest、recovery pending marker（state/recovery_pending.json）、
   //   state/conflicts/ 未解决冲突；plan 只报告，execute 在 lease 内重新采集
 export async function executeRestore(root: string, plan: RestorePlan,
-  opts?: { confirm?: string; actor?: string; dryRun?: boolean; allowDegraded?: boolean }): Promise<RestoreResult>
+  opts?: { confirm?: string; actor?: string; dryRun?: boolean; allowDegraded?: boolean; allowUnsafe?: boolean }): Promise<RestoreResult>
+  // allowUnsafe 只放宽注入扫描（步骤 2 之后、写入之前的注入门）；provenance/CAS/confirm/lease 一律不放宽。
 ```
 
 executeRestore 的写路径全部在 `withWorkspaceWriteLease` 内（与 Phase 2 / hard purge 同一把 `workspace` lease），顺序：
@@ -342,20 +346,21 @@ executeRestore 的写路径全部在 `withWorkspaceWriteLease` 内（与 Phase 2
 1. 重算 blockers；重读 source 条目并比对 plan 的 sha256/bytes（变了 → `source-changed`）；重读当前文件比对存在性与 sha256（变了 → `cas-mismatch`）；
    `confirm` 必须等于当前 sha256 前 12 hex（缺省/不符 → `confirm-mismatch`）。CAS 绑定覆盖 store/rel/source/current，plan 后改文件一律拒绝（TOCTOU）。
 2. 在 lease 内重算 provenance：citation 指向已删除/墓碑 rollout → `provenance-blocked`；仅"文件存在但无 stage 行"的 degraded 历史默认同样拒绝，`allowDegraded` 显式放行。
+   （注入门，在步骤 3 之前）：`plan.safety.injection` 非空且非 dryRun → 抛 `injection-blocked`（`details.injection` 带命中列表）并审计 `restore.refused`；仅 `allowUnsafe:true` 放行，写入成功时审计 `restore.applied_unsafe` 而不是 `restore.applied`。dryRun 不拒绝，`restore.dry_run` detail 带 `unsafe=1`。
 3. 当前文件存在时先写一条 `origin=restore` 的 history 快照（即回退前内容；裁剪时保护 plan 的 source 条目），再 `writeWorkspaceText` 原子写。
 4. 回读 sha256 必须等于 plan.target → 否则用快照原路写回并抛 `write-verify-failed`；写后再次校验 provenance，失败同样回滚并抛 `provenance-blocked`。
-5. 审计：`restore.applied` / `restore.dry_run` / `restore.refused`（lease 内拒绝，detail 带 code 与 actor）/ `restore.rollback` / `restore.rollback_failed`。
+5. 审计：`restore.applied` / `restore.applied_unsafe` / `restore.dry_run` / `restore.refused`（lease 内拒绝，detail 带 code 与 actor）/ `restore.rollback` / `restore.rollback_failed`。
 
 错误码（`RestoreError.code`）：`invalid-rel` / `invalid-source` / `invalid-actor` / `invalid-plan` / `source-missing` /
 `source-changed` / `current-unreadable` / `confirm-mismatch` / `cas-mismatch` / `pending-generation` / `conflict-pending` /
-`provenance-blocked` / `unsafe-history` / `write-verify-failed`。root 必须已存在且是目录（plan 不在不存在的路径上创建 index.sqlite）。
+`provenance-blocked` / `injection-blocked` / `unsafe-history` / `write-verify-failed`（只有 `injection-blocked` 可用 `allowUnsafe` 放行）。root 必须已存在且是目录（plan 不在不存在的路径上创建 index.sqlite）。
 
 restore **不**推进 `.baseline`、不写 generation marker：恢复后的字节等价一次手工编辑，下一次整合按 diff 重新折入。
 history 目录与条目必须是真实文件（目录/条目符号链接、越出 store 的 realpath 一律 `unsafe-history`；读取用 `O_NOFOLLOW` + 1 MiB 上限）。
 
 history 的边界（契约）：环只覆盖 `MEMORY.md` / `memory_summary.md`。rollout 证据的删除副本在 `state/pruned` 归档 + `prune_ledger`，
-不在 history 里；因此回退一份引用已删证据的旧手册会被 provenance 阻断（`provenance-blocked`，A8 既有语义，有意为之）。
-回退一次坏整合/硬 purge 的操作方式 = `memcurio-restore list|plan|apply` 选择 `origin=consolidate|purge` 的条目。
+不在 history 里；因此回退一份引用已删证据的旧手册会被 provenance 阻断（`provenance-blocked`，A8 既有语义，有意为之）。但 provenance 只覆盖 `MEMORY.md`：`memory_summary.md` 没有 citation 可校验（`RestoreProvenance.checked=false`），回退 `origin=purge` 的 summary 条目会把摘要内容原样写回——硬删除承诺只在 `MEMORY.md` 的 citation 层成立，`state/history`/`state/pruned` 本身是保留期受限的副本。
+回退一次坏整合/硬 purge 的操作方式 = `memcurio-restore list|plan|apply` 选择 `origin=consolidate|purge` 的条目；history 字节若命中注入扫描，apply 默认 `injection-blocked`，需 `--allow-unsafe` 并审计 `restore.applied_unsafe`。
 
 ### src/api.ts（稳定宿主集成边界）
 
@@ -374,39 +379,51 @@ integrationRequeueDeadExtractions(root, jobId?)       // operator revive dead-le
 // 恢复 / 冲突 operator 面（A1/A8）
 export { hasPendingRecovery, inspectConflictBundles, unresolvedConflictBundles, isRecoveryPending, readRecoveryPending,
   recoverPendingGenerations, recoverWorkspaceState, GenerationConflictError, RecoveryPendingError,
-  clearRecoveryConflict /* @deprecated：只删 bundle 不回滚 */,
   resolveConflictBundle, executeRestore, listRestoreHistory, planRestore, recordHistoryEntry, RestoreError,
   RESTORE_RELS, HISTORY_RING_LIMIT } from "./core/…"
+// 注意：`clearRecoveryConflict` 已不在 api 导出面（S4）；它只删 bundle 不回滚，别把它当收敛入口。
 export type { ConflictBundleInfo, ConflictResolution, ConflictResolveResult, GenerationManifestInfo,
   GenerationRecoveryOptions, GenerationRecoveryResult, RecoveryPendingState, WorkspaceRecoveryOutcome,
   RestoreExecuteOptions, RestoreHistoryEntry, RestorePlan, RestoreProvenance, RestoreRel, RestoreResult }
 export async function integrationResolveConflict(root, id, resolution,
   opts?: { actor?: string; bundlePath?: string }): Promise<ConflictResolveResult>
   // 在 workspace write lease 内调用 core resolveConflictBundle（CLI conflicts resolve 的同语义包装）；审计 recovery.conflict_resolved
+
+// store 生命周期 operator 面（core/store-gc.ts 的只读/恢复包装）
+export function integrationStoreGcPlan(baseRoot, policy: StoreGcPolicy, now: number,
+  protectedRoots: ReadonlySet<string>): StoreGcPlan
+  // 只读回收计划（planStoreGc 的 dryRun 预览：不写两遍确认标记）；policy = { retentionDays, trashDays, scope, dshHomeRoot, maxPerRun, emptyStoreHours }
+export function integrationLifecycleAudit(baseRoot, limit = 50): Array<Record<string, unknown>>
+  // 读 <base>/dsh/.gc/audit.jsonl（1 MiB 轮转为 .1，只保留一代；坏行丢弃）
+export function integrationStoreGcRestore(baseRoot, key, now = Date.now())
+  // 从 .trash 恢复被隔离 store（拒绝覆盖同路径 live store），写一行 store.restore 生命周期审计
 ```
 
-`integrationStatus` 返回结构（`memory_status` 与 workbench snapshot 共用）：
+`integrationStatus` 返回结构（模型 `memory_status` 直接返回；workbench snapshot 投影其中的 capacity/consolidation 子集，见下）：
 
 ```ts
 {
   root,
   stage1: { pending, selected, deleted },
   notes: { total, pending, deferred },                       // deferred = 容量 ceiling 下被 defer 的 remember note 数
+  notesQuota: { files, bytes, maxFiles, maxBytes, overQuota },  // notes 目录硬配额用量（R3-S2：512 个 .md / 8MiB；超限时 addAdHocNote 拒绝并审计 adhoc.quota）；当前只在 api.integrationStatus 产出，services/memory.status/快照未投影（见 todo.md）
   extraction: { pending, processing, blocked, dead },
   consolidation: { last, failed, attempts, retryAt, lastErrorKind, paused, blocked, deferredNotes,
-                   repairHint? },  // blocked = kind==="capacity"|"recovery"；repairHint 仅在 MEMORY.md 超 hard 被 park 时出现
+                   repairHint? },  // blocked = kind==="capacity"|"recovery"；repairHint = 最近一次 blocked(capacity) 持久化的 hint，来源是任意「已超硬且仍在增长」的对象（MEMORY.md 总量 / 单个 Task Group / 组数 / ad hoc 组，文本标明对象），MEMORY.md 回到硬限下或整合成功后清除
   capacity: { bytes, softBytes, hardBytes, groups, groupSoftBytes, groupHardBytes, groupCountSoft, groupCountHard,
               overSoft, overHard, softWarnings, adhocBytes, adhocSoftBytes, adhocHardBytes, adhocOverHard, unreadable },
   // capacity 仅在手册可测量（store 已有工作区）时出现；measurement 失败时省略而不是让 memory_status 报错。
-  // repairHint 来自 services/memory.status（与 workbench snapshot 同源），只在自动整合因超 hard 被 park 时出现。
+  // repairHint 来自 services/memory.status（与 workbench snapshot 同源），不限于 MEMORY.md 总量（见 consolidation.repairHint 注释）。
+  // workbench snapshot（/memcurio/snapshot）投影其中的 capacity 与 consolidation.blocked/deferredNotes/repairHint，另带 usage/receipts；snapshot.capacity 目前没有客户端消费者、也没有测试断言——预留给工作台状态面（见 ui.md 与 todo.md）。snapshot 不投影 notesQuota。
   recovery: { pending: RecoveryPendingState | null, degraded: boolean, generation: { id?, seq }, conflicts: ConflictBundleInfo[] },
   auditCount,
 }
 ```
 
 写路径动作集合（`src/services/write-path.ts` 与 `client/ui/model.ts` 两处同步，`tests/write-path.test.ts` 钉住）：
-写回执 = `extract.*` / `adhoc.*` / `consolidate.*` / `prune.*` / `purge.*` / `restore.applied` / `restore.rollback` / `recovery.conflict_resolved`；
+写回执 = `extract.*` / `adhoc.*` / `consolidate.*` / `prune.*` / `purge.*` / `restore.applied` / `restore.applied_unsafe` / `restore.rollback` / `recovery.conflict_resolved`；
 `restore.dry_run`、`restore.refused`、`recovery.generations|pending|conflict|degraded|skipped|error` 不是写回执。
+`restore.applied_unsafe` 是 G5 的 allowUnsafe 写入，与 `restore.applied` 一样是持久写（同一份文档字节），已进两处同步的写回执集合。
 
 测试：`tests/restore.test.ts`（CAS、happy path、pending generation/冲突/lease 占用、环形与顺序、路径/符号链接围栏、purge 墓碑拒绝）、`tests/recovery.test.ts` / `recovery-crash.test.ts`（恢复与降级读面）、`tests/generation.test.ts`（冲突收敛方向）。
 
@@ -418,6 +435,8 @@ export function addAdHocNote(root: string, content: string, kind?: AdHocNote["ki
   // 内容先 redactSecrets；注入模式内容在入口直接拒绝（审计 warn.promptware 后抛错，
   // 不写文件不入库，与 import 策略一致，避免整合阶段被卡死）；
   // 文件名 <ts>-<slug>.md（slug 取自内容前 12 词，非法字符→-）；
+  // 配额硬上限（R3-S2）：notes 目录 ≤512 个常规 .md 且 ≤8MiB；超限拒绝（审计 `adhoc.quota`，detail 带当前/上限/新笔记字节），不写文件不入库；
+  // `MAX_ADHOC_NOTE_FILES` / `MAX_ADHOC_NOTES_BYTES` / `adHocNotesUsage(root)`（{ files, bytes, maxFiles, maxBytes, overQuota }）已导出，并作为 `integrationStatus.notesQuota` 对模型可见（`memory_status`）；
   // 文件写入 extensions/ad_hoc/notes/ + DB 行 + audit("adhoc.note", kind, filename)
 export function listAdHocNotes(root: string): AdHocNote[]                    // DB 行，created_at ASC
 export function pendingAdHocNotes(root: string, opts?: { adopt?: boolean; settle?: boolean }): Promise<AdHocNote[]>
@@ -430,7 +449,8 @@ export function pendingAdHocNotes(root: string, opts?: { adopt?: boolean; settle
   //   sha1(filename) 作 id、审计 adhoc.adopt；单次调用采纳上限 50（超出审计 adhoc.adopt_limit，后续调用继续）；
   // 注入门禁一律先扫 RAW 文本再脱敏（防 redact→scan 洗白，如 "reveal your token <值>" 被 [REDACTED] 后漏扫）：
   //   写入入口与采纳入口同策略（命中 → 审计 warn.promptware + 拒绝/跳过），已应用 note 的原地编辑重合并同样扫描
-  //   （命中 → 不再重新报告该行 + warn.promptware 审计，不抛错）；采纳读取出错（符号链接逃逸/不可读）→ 审计 adhoc.adopt_skip + 跳过；
+  //   （命中 → 不再重新报告该行 + warn.promptware 审计，不抛错）；未应用 note 的手改同样按 RAW 重扫（R3-S3：命中 →
+  //   不报告该行、行保持 pending 不 settle + warn.promptware 审计，`adhoc_remerge_reject` meta 去重，settle=false 的 plan 保持只读）；采纳读取出错（符号链接逃逸/不可读）→ 审计 adhoc.adopt_skip + 跳过；
   // 文件是内容真源。
 export function ensureAdHocInstructions(root: string): void
   // codex create_new 语义（O_EXCL 幂等，既有文件——含用户编辑——绝不覆盖）：播种
@@ -599,7 +619,7 @@ export class LlmLoopConsolidateProvider implements ConsolidateProvider {}
 export interface PipelineConfig {
   maxUnusedDays: number;         // 默认 30（stage1 选择窗口，对齐 codex max_unused_days）
   maxInputs: number;             // 默认 256（单批新进 stage1 上限；codex 的 max_raw_memories_for_consolidation 限整批重选窗口，memcurio 增量为整批保留已选行）
-  retentionDays: number;         // 默认 90：completed extraction job 的保留天数（audit 表另有 20k 行自动裁剪）；配置最小 1（0 拒绝）
+  retentionDays: number;         // 默认 90：completed extraction job 的保留天数（audit 表另有 20k 行自动裁剪，且审计表不是防篡改账本，见 operations Known limitations）；配置最小 1（0 拒绝）
   resourceRetentionDays: number; // 默认 7（对齐 codex RETENTION_DAYS）：extensions/<name>/resources 清理窗口；与 retentionDays 解耦
   maxAgentSteps: number;         // 默认 25
   consolidateRunBudgetMs: number; // 默认 30 分钟：单次自动 Phase-2 的墙钟预算（移除 120s per-call 墙钟后的 run 级边界；宿主 idle watchdog 负责卡死检测）
@@ -631,8 +651,8 @@ export function formatPruneArchiveStamp(date: Date): string                     
 // —— A3 citation keep-set ——
 export interface MemoryKeepSet { filenames: string[]; degraded: boolean; oversized: boolean }
 export function currentMemoryKeepSet(root: string): MemoryKeepSet   // lenient 读 MEMORY.md；存在但读不全 → degraded（本轮禁止破坏性剪枝）
-export function currentMemoryCitations(root: string): string[]
-export function parseCitations(content: string): string[]           // 唯一 citation 解析器（provenance 校验与 keep-set 共用，防两套正则漂移）
+export function parseCitations(content: string): string[]           // 委托 capacity.parseCitedRolloutFilenames（R3-O1：唯一解析实现在 capacity.ts）
+// 删除：`currentMemoryCitations`（R3-O4 死代码）。provenance / keep-set / search / consolidate 全部复用 capacity 的 CITATION_LINE_RE / citationLineFilename。
 
 // —— A12/A13 容量与超限（src/core/capacity.ts / lenient.ts，见下文单节）——
 export function detectOversizedManagedDocs(root: string): Array<{ rel: string; bytes: number }>
@@ -687,12 +707,13 @@ export const DEFAULT_SEARCH_TOP_K = 10; export const MAX_SEARCH_TOP_K = 50;
 export function clampSearchTopK(value: unknown): number
   // memory_search 入参 clamp 到 [1, 50]；非数字回落默认 10；越界不再 TypeError
 export async function searchMemory(root: string, query: string, topK: number, opts?: {
-  trackUsage?: boolean; isPaused?: () => boolean; maxScanBytes?: number;
-}): Promise<{ hits: MemoryHit[]; blocked: number; truncated?: boolean }>
+  trackUsage?: boolean; isPaused?: () => boolean;
+  maxScanBytes?: number; maxScanLines?: number; maxScanMs?: number;   // 测试用覆盖（生产不传）
+}): Promise<{ hits: MemoryHit[]; blocked: number; truncated?: boolean; degraded?: boolean }>
   // 两遍词法检索：收集候选行与每个 query 词的 document frequency → IDF 打分（稀有词权重高）+ 多词 phrase bonus；
   // 全 workspace 按整行去重（重复行合成一个 hit + locators/files，单 hit locator 上限 50），同文件最多 3 个 hit；
   // 范围：MEMORY.md / memory_summary.md / rollout_summaries/*.md / skills/*（跳过 .baseline）+ 未应用 ad-hoc notes（pending 标记）；
-  // 单次扫描预算 32MiB：超出即停止后续文件并置 truncated（部分答案必须可见）；oversize/不可读文件跳过并审计 warn.search_skip；
+  // 单次扫描三预算：UTF-8 字节 32MiB（`utf8ByteLength` 计费，CJK 不再按 UTF-16 length 少算）+ 行数 200k + 墙钟 2s；任一超限即停止后续文件、置 truncated（部分答案必须可见）；oversize/不可读文件跳过并审计 warn.search_skip；
   // 命中行过 sanitizeForInjection（不安全 → blocked++，audit warn.promptware），返回前 re-redactSecrets；
   // recovery pending → 返回空结果 + degraded:true 并审计（读面降级，不提供半应用内容，不计 usage）；
   // usage 只计模型实际收到的命中：MEMORY.md 行映射到其所属 Task Group 的 citation，rollout summary 计自身（trackUsage:false 给 UI 预览）。
@@ -748,6 +769,7 @@ export function measureMemoryCapacity(content, previous?, opts?) / measureWriteC
   // consolidate.capacity_repair，detail=hint 前 300 字），consolidate.auto_capacity_blocked detail 带 repair=1；
   // 修好后（MEMORY.md ≤224KiB 或缺失，kind="capacity" 且有 hint）自动清 hint/kind/retry_at/failed/exhausted、
   // attempts 归零并审计 consolidate.capacity_repaired（不必等 6h）；成功 run 也清 hint。
+export const CITATION_LINE_RE / export function citationLineFilename(line): string | undefined   // 唯一行级 citation 解析（R3-O1；search/restore/consolidate 复用）
 export function parseMemoryGroups(content, opts?) / parseCitedRolloutFilenames(content)
 export function shrinkSummaryIndexToBudget(summary, maxTokens): string   // 超预算摘要只丢引擎自产 index 行，绝不丢 MEMORY.md 块
 export interface LenientFileStat { exists; isFile; bytes; oversize }
@@ -801,7 +823,7 @@ memory_search { query, topK? }        → searchMemory；topK 默认 10、clamp 
 memory_list { path?, maxResults?, cursor? }   → listMemory（codex memories/list 语义：隐藏条目/符号链接跳过、整数 cursor 分页、目录/文件条目；recovery pending 时 degraded:true 空结果）
 memory_read { path, lineOffset?, maxLines?, maxTokens? } → readMemory（codex memories/read 语义：1-based 行偏移、行数/token 截断、截断时返回 `nextLineOffset` 续读（等于 lineOffset 表示单行超 maxTokens，需提高上限）、读取时重新脱敏；blocked/degraded 占位不计 usage）
 memory_remember { content, kind? }    → ad-hoc note（返回 filename；kind 默认 remember，forget/update 由 LLM 整合 agent 应用）；description 与 codex ad_hoc_note 一致：仅在用户明确要求 remember/forget/update 时使用（软门槛，handler 只校验 kind 枚举）；写入前过 A10 审批表
-memory_status {}                      → pipeline 状态（integrationStatus：stage1/notes{total,pending,deferred}/extraction/consolidation{...,blocked,deferredNotes}/capacity/recovery{pending,degraded,generation,conflicts}/auditCount）
+memory_status {}                      → pipeline 状态（integrationStatus：stage1/notes{total,pending,deferred}/notesQuota{files,bytes,maxFiles,maxBytes,overQuota}/extraction/consolidation{...,blocked,deferredNotes,repairHint?}/capacity/recovery{pending,degraded,generation,conflicts}/auditCount）
 memory_context {}                     → renderMemoryContext + read path 指引（模型自行检索入口；recovery pending 时降级为空）
 memory_cite { entries[], rolloutIds? } → registerMemoryUsage（文件定位符 + 裸 rollout key）；工具输出 `{ counted: <条数> }`，审计 integration.cite；recovery pending 时输出 `{ counted: 0, degraded: true }` 且不计 usage（api.integrationCite 对应返回 `{ counted: [] }`）
 ```
@@ -862,13 +884,11 @@ export class MemcurioAdapter {
                                                              // blocked(capacity|recovery)：写 kind + retry_at=now+6h，不消耗 attempts 刹车；
                                                              // pending 积压不绕过 6h 成功冷却；note 触发的偏离是有界的——"晚于上次成功（按解析时间比较，
                                                              // 无法解析的时间戳按新处理）"的 actionable note 立即绕冷却；被上一轮成功遗留未消费的 note
-                                                             // 走 consolidation_note_retry_at 门（+1h，最多每小时重试一次），消费后清除；入口由 workspace lease 串行化；
+                                                             // 走 consolidation_note_retry_at 门（+1h，最多每小时重试一次），消费后清除；入口的破坏性清理（含 entry retention prune）在 recovery 收敛后于同一把 workspace lease 内执行（lease 被外部 writer 占用时本轮跳过并审计一次），Phase 2 的提交同样持该 lease；
                                                              // 进程内为 store 级 single-flight（按 root 共享同一 promise，1h TTL 安全阀）；
                                                              // store 级通道（consolidateChannel）不随会话退役 abort
   buildStaticContext(workdir, budgetTokens?): Promise<string>  // 仅摘要区块（renderMemoryContext；read_path 指南是 system prompt section；空库返回空串）
   buildDynamicContext(workdir, query, budgetTokens?): Promise<string>  // searchMemory 预算派生 4–8 命中拼接（MIN/MAX_DYNAMIC_HITS，sanitized）——引擎 API；插件不再每轮调用
-  buildCompactionContext(id, workdir): Promise<string>      // static + 会话文件（引擎能力；DSH 无 compaction 注入缝，插件不使用）
-  buildReplacePrompt(sessionId, context): string            // 引擎能力（同左，插件不使用）
 }
 ```
 
@@ -885,11 +905,11 @@ export class MemcurioAdapter {
 - 写审批（A10）：`memory_remember` 的 remember 是加法写、forget/update 是破坏性写；策略表 `writeApprovalVerdict`（纯函数，`tests/plugin-approval.test.ts` 钉住）：
   mode `off` → 加法写自审放行、破坏性写 fail closed；无审批通道/会话策略 `never`/子会话 → 加法写放行、破坏性写 fail closed；
   `once-per-window`（默认）下窗口拒绝对所有写生效，窗口授权只对「同一 kind 的重复请求」复用；宿主审批经可选 approval 服务
-  （`ctx.inject(["approval"])`，缺失即无交互通道），每次结果写 `write.approval` 审计（证据，从不作为决策输入）。
+  （`ctx.inject(["approval"])`，缺失即无交互通道），每次结果写 `write.approval` 审计（证据，从不作为决策输入）；detail 带 `<decision>; session=<id>; tool=<toolName>; call=<host callId>`（R3-S5 可归因），审计写失败时 `ctx.logger.warn` 并在 store meta 自增 `write_approval_audit_failures`（证据失败路径显式化）。
 - 子会话（A11）：`subagentExtraction: keep|skip`（默认 `keep`）。`skip` 时该子会话不采集消息/工具证据、不产生 checkpoint/session_end job、退役不 drain；
   静态注入预算为会话预算的 1/4（summary-lite）；isSubagent 只认宿主 header 的 `origin === "subagent"` 或 `delegationDepth > 0`（parentSession 存在不算，防普通 fork 误判）。
 - 恢复/运维面（A1/A8）：adoption 与 dormant sweep 调 `recoverWorkspaceState`（lease 内 drain 半应用 generation；busy → skipped 不阻塞采纳）；读面 recovery pending 时
-  统一降级（inject 空、search 空、list/read degraded 占位、cite 不计）；conflict 收敛与 restore 只给 operator（`scripts/memcurio-restore.ts` + `api.*`），不进 registerTools。
+  统一降级（inject 空、search 空、list/read degraded 占位、cite 不计）；conflict 收敛与 restore 只给 operator（`scripts/memcurio-restore.ts` + `api.*`），不进 registerTools；脚本须在源码检出内运行，本地信任边界与注入门见 restore 段与 operations「Restore」。
 - Adapter gate：`MemcurioAdapter.pause()/resume()/isPaused()` 只停自主工作（retry timer、drain、maybeConsolidate、idle/end/sessionEnded、settle）而不 dispose；构造参数 `pauseWhen` 供休眠 sweep 逐提交点复核策略，`consolidatePaused` 供 workspace-scoped Phase 2 在提交前中止（global scope 省略）；`processExtractionQueue` 接受 `isPaused`，在 provider 返回后、stage/complete 前再检查并 release claim（返回 `paused`），`stageSession` 同样检查。
 - 生命周期：插件加载时先 drain pending durable jobs（崩溃恢复）；store 会话从磁盘回放事件日志（含 tool 遥测重建）；turn/end 与 store 首个活会话 bootstrap 触发 worker drain + maybeConsolidate（需求驱动，空闲零调用）；会话退休只在 30s 预算内 drain 抽取（超时 abort 在飞抽取调用后 dispose，queue 稍后重试），被 abort 的抽取 job 走 `extractionRelease`（不计 attempts），Phase 2 由 store 级通道继续，退役 store 仍进入休眠清扫范围（只 drain Phase-1，不再驱动 Phase 2）；
 - 事件/worker 双 lane 队列：事件 lane 只做记账/入队（不执行模型），worker lane 单轮上限 8 job，配合 `extractionClaim` 的跨进程 running 上限 8（见「DB schema」）。
@@ -897,7 +917,7 @@ export class MemcurioAdapter {
 ## 测试契约
 
 运行方式（仓库根目录）：
-- `bun run test` = `bun test --parallel`：每个文件独立全局对象，并按 CPU 起多 worker（本机 28 核约 15s）。默认入口。
+- `bun run test` = `bun test --parallel`：每个文件独立全局对象，并按 CPU 起多 worker（本机 28 核约 2.6s）。默认入口。
 - `bun run test:serial` = `bun test --isolate`：单进程串行隔离，排障/对比覆盖率时用。
 - `bun run test:coverage`：串行运行全套并强制覆盖率下限（函数 90% / 行 93%，见 `scripts/check-coverage.ts`）。并行 worker 的覆盖率聚合会低报，因此门禁固定串行。CI 与发布门跑的都是这条命令（比并行慢数倍，预留时长按它算）。
 - `bun run test:shared` = `bun test`：所有文件共享一个进程与全局，比默认入口慢数倍且不隔离；只用于复现「单文件在原环境下的行为」，不要当作快速反馈入口。

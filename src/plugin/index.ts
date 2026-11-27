@@ -589,6 +589,12 @@ function summaryFingerprint(root: string): string {
   }
 }
 
+/** Durable meta key counting failed write-approval evidence rows (R3-S5).
+ *  The counter lives in the store's `meta` table under a fixed key so a failed
+ *  audit row stays observable after the fact; the increment itself is
+ *  best-effort because the failure may mean the store is unusable. */
+const WRITE_APPROVAL_AUDIT_FAILURES = "write_approval_audit_failures";
+
 /** One once-per-window approval decision. A host grant names the action it
  *  was asked for (`memory_remember:<kind>`), so a granted window is reusable
  *  only for a repeat of that same kind; a denial closes the window for every
@@ -714,7 +720,11 @@ export interface WriteApprovalContext {
   mode: WriteApprovalMode;
   hasChannel: boolean;
   policy: "ask" | "never";
-  audit: (runtime: SessionRuntime, kind: string, decision: string) => Promise<void>;
+  /** Evidence seam: it runs after the decision and never throws, because the
+   *  row is evidence, not a gate (a failed evidence write must neither fail nor
+   *  silently bless the memory write). Receives the live execution so the row
+   *  can attribute the session/tool/call (R3-S5). */
+  audit: (runtime: SessionRuntime, exec: ToolExecution, kind: string, decision: string) => Promise<void>;
   ask: (runtime: SessionRuntime, exec: ToolExecution, kind: MemoryWriteKind) => Promise<"granted" | "denied" | "unavailable">;
 }
 
@@ -736,26 +746,26 @@ export async function resolveWriteApproval(
     ...(runtime.writeApproval.window === undefined ? {} : { window: runtime.writeApproval.window }),
   });
   if (verdict.decision === "allow") {
-    await context.audit(runtime, kind, verdict.audit);
+    await context.audit(runtime, exec, kind, verdict.audit);
     return { decision: "allow" };
   }
   if (verdict.decision === "reject") {
-    await context.audit(runtime, kind, "reject:" + kind);
+    await context.audit(runtime, exec, kind, "reject:" + kind);
     return { decision: "reject", reason: verdict.reason };
   }
   const outcome = await context.ask(runtime, exec, kind);
   if (outcome === "granted") {
     if (context.mode === "once-per-window") runtime.writeApproval.window = { state: "granted", kind };
-    await context.audit(runtime, kind, "allow:host-approved");
+    await context.audit(runtime, exec, kind, "allow:host-approved");
     return { decision: "allow" };
   }
   if (outcome === "unavailable" && kind === "remember") {
     // Additive write, no answerer: additive must not break, log the evidence.
-    await context.audit(runtime, kind, "allow:additive:no-answerer");
+    await context.audit(runtime, exec, kind, "allow:additive:no-answerer");
     return { decision: "allow" };
   }
   if (outcome === "denied" && context.mode === "once-per-window") runtime.writeApproval.window = { state: "denied" };
-  await context.audit(runtime, kind, outcome === "unavailable" ? "reject:no-answerer" : "reject:host-denied");
+  await context.audit(runtime, exec, kind, outcome === "unavailable" ? "reject:no-answerer" : "reject:host-denied");
   return {
     decision: "reject",
     reason:
@@ -1646,17 +1656,51 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
   };
 
   /** A10: plugin-side approval evidence row. "Audit is evidence, not
-   *  approval": this row is never read back to decide a write. */
-  const auditWriteApproval = async (runtime: SessionRuntime, kind: string, decision: string): Promise<void> => {
+   *  approval": this row is never read back to decide a write. A failed row
+   *  must not fail (or silently bless) the write, but it may not be silent
+   *  either: R3-S5 logs it and bumps a durable best-effort counter, so a
+   *  destructive host-approved write is never a zero-trace event. */
+  const auditWriteApproval = async (
+    runtime: SessionRuntime,
+    exec: ToolExecution,
+    kind: string,
+    decision: string,
+  ): Promise<void> => {
+    // Attributable evidence (R3-S5): rows used to carry only the decision (the
+    // namespace already had the kind), so concurrent sessions/calls were
+    // indistinguishable. toolName + host callId now ride in the detail.
+    const detail = `${decision}; session=${runtime.session.id}; tool=${exec.name}; call=${String(exec.callId)}`;
     try {
       const idx = await Index.create(indexDb(runtime.root));
       try {
-        idx.audit("write.approval", kind, decision);
+        idx.audit("write.approval", kind, detail);
       } finally {
         idx.close();
       }
-    } catch {
-      void 0;
+    } catch (error) {
+      ctx.logger.warn(
+        "memcurio: write.approval audit failed (kind=%s; session=%s; tool=%s): %s",
+        kind,
+        runtime.session.id,
+        exec.name,
+        String(error),
+      );
+      // Best-effort durable count on a fresh connection: the failed INSERT may
+      // have been a statement-level failure, not an unusable store.
+      try {
+        const idx = await Index.create(indexDb(runtime.root));
+        try {
+          const previous = Number.parseInt(idx.metaGet(WRITE_APPROVAL_AUDIT_FAILURES) ?? "0", 10);
+          idx.metaSet(
+            WRITE_APPROVAL_AUDIT_FAILURES,
+            String((Number.isFinite(previous) && previous > 0 ? previous : 0) + 1),
+          );
+        } finally {
+          idx.close();
+        }
+      } catch {
+        // The store itself is unavailable: the warn above is the only trace.
+      }
     }
   };
 

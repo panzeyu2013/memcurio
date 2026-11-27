@@ -79,7 +79,7 @@ DSH Web（浏览器）
 | 上下文 | `store.list()` | → 可浏览的工作区 store 列表（只读） | scope 派生 + 各 store config 存在性 |
 | 读 | `memory.search(query, topK)` | → hits（rel/line/content 截断 500）+ blocked 计数；**服务端再脱敏 + 注入过滤** | `api.ts` integrationSearch → `core/search.ts` |
 | 读 | `memory.tree/list/read` | 目录树/分页/内容（行/Token 截断、再脱敏、符号链接拒绝） | `api.ts` integrationList/Read → `core/read.ts` |
-| 读 | `memory.status` | stage1 计数/notes/队列/审计数 | `api.ts` integrationStatus |
+| 读 | `memory.status` | stage1 计数/notes/队列/审计数 + notesQuota（files/bytes/上限/overQuota；仅 `api.integrationStatus` 的模型面，`services/memory.status` 暂未接）+ capacity（软/硬限、组数、adhoc、unreadable）+ consolidation.blocked/deferredNotes/repairHint + recovery（pending/degraded/conflicts） | `api.ts` integrationStatus（模型 `memory_status`）；workbench 快照取自 `services/memory.status` |
 | 注入 | `inject.static()` | → 静态上下文全文 + 预算内裁剪后形态（预览） | `engine.buildStaticContext` |
 | 注入 | `inject.simulate(query)` | **注入模拟器**（手动预览，非自动注入）：query → 预算派生 4–8 命中+来源+blocked+脱敏预览+预算占用 | `engine.buildDynamicContext` / `searchMemory` 内部组装 |
 | 用量 | `usage.list/byKey` | usage_count/last_usage（db stage 行；预览路径不计数） | `src/services/usage.ts`（最近命中时间线为客户端对 usage-tick 增量的折叠，宿主无内存态） |
@@ -189,6 +189,7 @@ DSH Web（浏览器）
 
 - **队列**：pending/processing/blocked/dead 计数卡 + 明细（attempts、next_attempt、脱敏 lastError、provider 名；completed 为终态不入列表，折叠后移除）；blocked 原因引导（如"无模型路由"）。
 - **整合**：上次自动整合时间/结果、冷却/退避倒计时、`attempts`、`retryAt`、`lastErrorKind`（aborted|timeout|provider|internal|unknown）、"将要自动整合的候选"（usage/maxInputs 推导）——**整合雷达**。
+- **容量/降级**：`capacity`（bytes/softBytes/hardBytes、groups、adhoc、overSoft/overHard/unreadable）已由宿主快照（`snapshot.capacity`）与 `memory_status` 提供；工作台目前不消费该字段（预留，见 todo.md），当前可用信号是整合雷达的 blocked/deferredNotes/repairHint 与 recovery 降级标记。
 - **审计流**：最近写路径收据（时间/动作/对象/结果），支持过滤；新收据实时插入。
 - **隔离/健康**：store 根路径、no-cwd 告警、config 关键值摘要（只读展示）。
 
@@ -274,7 +275,7 @@ node 半侧（`src/plugin/bridge.ts` + `src/services/snapshot.ts`；恒开，无
 - **测试策略**：Services 层单测复用引擎测试基建（`tests/engine.test.ts` 模式）：每个读服务（脱敏/截断/注入过滤断言）+ 意图草稿（措辞模板/引用转义）+ 投影器（事件→delta 映射 + 脱敏）；门禁回归并入 `bun test`；客户端 bundle 测试按 DSH 客户端约定。
 - **浏览器半侧打包**：`dsh.client`（platform web + inject 官方 client 包）+ `exports["./client"]` → `lib/client.js`；`scripts/build-client.ts`（esbuild，CJS + `window.__ModuleLoader__.load({id, factory})` 包裹，external = 平台 seed 表）；产物提交入 git，CI/release 做 drift 校验（`dist/` 与 `lib/`）。
 - **打包**：单包新增 `dsh.client` 声明（`platform: web`、`./client` bundle）；若 bundle 只依赖 9 个 seed 模块（react、react/jsx-runtime、react-dom、react-dom/client、@deepseek-ai/cordis、dsh-client-store、dsh-client-ui-slots、dsh-client-ui-primitives、@deepseek-ai/dsh-client-ui-dockkit），则**无需 `dsh.client.external`**，服务一律经 ctx.* 注入；`files` 增加客户端产物；构建需为 loader 产物（`factory(require)` Lazy-CJS + revisioned /plugins 服务）增加打包步骤（dist/ 纯 ESM tsc 产物不满足 loader 契约）；dist 提交制纪律不变。
-- **版本契约**：沿用"每次 DSH 升级重核 peer/client 契约"纪律（当前宿主线 0.2.2-rc.3）。rc.2 起客户端注入包（`ui-settings`/`ui-renderer`/`ui-slots`/`ui-session`/`ui-chat`/`ui-conversation`/`ui-tool`/`locale`）随宿主版本整体更新，rc.2 与 rc.3 的注入包 `lib/client.js` 字节相同；设置外壳 `settings-general` 由宿主提供，rc.3 仅把内嵌版本号改为 `0.2.2-rc.3`。
+- **版本契约**：沿用"每次 DSH 升级重核 peer/client 契约"纪律（当前验证宿主线 = `SUPPORTED_HOSTS`：`0.2.2-rc.5` 与 `0.2.3-alpha.2`；peer 下限 `^0.2.2-rc.3`，`rc.3`/`rc.4` 可装但不进矩阵，见 operations.md）。rc.2 起客户端注入包（`ui-settings`/`ui-renderer`/`ui-slots`/`ui-session`/`ui-chat`/`ui-conversation`/`ui-tool`/`locale`）随宿主版本整体更新，rc.2 与 rc.3 的注入包 `lib/client.js` 字节相同；设置外壳 `settings-general` 由宿主提供，rc.3 仅把内嵌版本号改为 `0.2.2-rc.3`。
 - **性能**：读服务分页/截断沿用既有上限；推送增量合并节流（如 usage 跳动按 500ms 合并）；工作台打开时惰性加载（客户端模块惰性语义）。
 - **i18n**：UI 文案跟随 DSH 客户端语言约定；记忆内容原样展示（不翻译）。
 

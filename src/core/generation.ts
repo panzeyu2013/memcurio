@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -16,7 +15,7 @@ import { join, relative, resolve, sep } from "node:path";
 import { atomicWrite, withFileLock } from "./transaction.js";
 import { assertWorkspaceRel, MAX_WORKSPACE_FILE_BYTES } from "./workspace.js";
 import { Index } from "./db.js";
-import { indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
+import { assertStatePath, ensureStateDir, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
 import { utf8ByteLength } from "./utf8.js";
 
 /** A file snapshot used by the generation protocol. `present` is kept
@@ -190,6 +189,14 @@ function manifestPath(root: string, id: string): string {
   return join(generationPath(root, id), "manifest.json");
 }
 
+/** Write one manifest through the state fence: manifest.json is the durable
+ *  authority recovery replays, so a symlinked path here could park forged
+ *  generations outside the store (round-3 review S1). */
+function writeManifestFile(root: string, id: string, manifest: GenerationManifest): void {
+  const rel = `${GENERATION_DIR}/${id}/manifest.json`;
+  atomicWrite(assertStatePath(root, rel), `${JSON.stringify(manifest, null, 2)}\n`);
+}
+
 function hashSnapshot(value: GenerationFileSnapshot): string {
   return createHash("sha256")
     .update(JSON.stringify({ present: value.present, content: value.present ? value.content : "" }))
@@ -215,7 +222,10 @@ function writeStagedSnapshot(root: string, id: string, side: GenerationDirection
     return undefined;
   }
   const absolute = stagePath(root, id, side, kind, rel);
-  atomicWrite(absolute, snapshot.content);
+  // Staged sides live under state/consolidation/<id>/: a symlinked component
+  // there would make atomicWrite follow the link and clobber a store-external
+  // file (round-3 review S1). The fence runs on every staged write.
+  atomicWrite(assertStatePath(root, `${GENERATION_DIR}/${id}/${kind}/${side}/${assertWorkspaceRel(rel)}`), snapshot.content);
   return relative(generationPath(root, id), absolute);
 }
 
@@ -233,7 +243,10 @@ function normalizeSnapshot(snapshot: GenerationFileSnapshot | undefined): Genera
  * is published so a crash can never expose a half-applied generation without
  * the marker (and is re-asserted on commit). */
 export function markRecoveryPending(root: string, state: RecoveryPendingState): void {
-  atomicWrite(recoveryMarkerPath(root), `${JSON.stringify(state, null, 2)}\n`);
+  // The marker is written before every generation and re-asserted on commit: an
+  // existing symlink at state/recovery_pending.json (or a symlinked state/)
+  // must never let atomicWrite clobber a file outside the store (round-3 S1).
+  atomicWrite(assertStatePath(root, RECOVERY_MARKER), `${JSON.stringify(state, null, 2)}\n`);
 }
 
 export function readRecoveryPending(root: string): RecoveryPendingState | undefined {
@@ -272,7 +285,7 @@ export function isRecoveryPending(root: string): boolean {
 
 export function clearRecoveryPending(root: string): void {
   try {
-    unlinkSync(recoveryMarkerPath(root));
+    unlinkSync(assertStatePath(root, RECOVERY_MARKER));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       throw err;
@@ -362,11 +375,12 @@ export function prepareGeneration(
   for (const rel of sortedKeys(beforeWorkspace, afterWorkspace, beforeBaseline, afterBaseline)) {
     assertWorkspaceRel(rel);
   }
-  mkdirSync(generationRoot(root), { recursive: true, mode: 0o700 });
-  const directory = generationPath(root, id);
+  // Validate the id (MANIFEST_ID_RE) before any directory is created.
+  generationPath(root, id);
+  ensureStateDir(root, GENERATION_DIR);
   let created = false;
   try {
-    mkdirSync(directory, { mode: 0o700 });
+    ensureStateDir(root, `${GENERATION_DIR}/${id}`);
     created = true;
     // Degrade every reader from the first staged byte until recovery/commit
     // clears the marker: readers must never observe a half-applied side.
@@ -416,12 +430,17 @@ export function prepareGeneration(
       createdAt: new Date().toISOString(),
       targets,
     };
-    atomicWrite(manifestPath(root, id), `${JSON.stringify(manifest, null, 2)}\n`);
+    writeManifestFile(root, id, manifest);
     generationCrashPoint("after-prepare");
     return manifest;
   } catch (err) {
     if (created) {
-      rmSync(directory, { recursive: true, force: true });
+      try {
+        // Never let a cleanup failure hide the original error.
+        rmSync(assertStatePath(root, `${GENERATION_DIR}/${id}`), { recursive: true, force: true });
+      } catch {
+        void 0;
+      }
     }
     refreshRecoveryMarker(root);
     throw err;
@@ -505,14 +524,20 @@ function readCurrentTarget(root: string, kind: GenerationTargetKind, rel: string
   return { snapshot: { present: true, content: readFileSync(path, "utf-8") }, regular: true };
 }
 
+/** Pick a fresh bundle name under state/conflicts and return it store-relative.
+ *  Past 100 suffixes the old code returned an EXISTING path (idempotent
+ *  conflict.json overwrite, rename into a non-empty directory); refuse loudly
+ *  instead (round-3 optimality report, over-design table). */
 function uniqueConflictBundle(root: string, id: string): string {
-  const base = conflictRoot(root);
-  mkdirSync(base, { recursive: true, mode: 0o700 });
-  let candidate = join(base, id);
-  for (let index = 2; index <= 100 && existsSync(candidate); index += 1) {
-    candidate = join(base, `${id}-${String(index)}`);
+  ensureStateDir(root, CONFLICTS_DIR);
+  let candidate = `${CONFLICTS_DIR}/${id}`;
+  for (let index = 2; index <= 100; index += 1) {
+    if (!existsSync(join(root, candidate))) {
+      return candidate;
+    }
+    candidate = `${CONFLICTS_DIR}/${id}-${String(index)}`;
   }
-  return candidate;
+  throw new Error(`cannot allocate a conflict bundle for generation ${id}: 100 suffixed bundles already exist under ${CONFLICTS_DIR}`);
 }
 
 interface ConflictBundleInput {
@@ -534,12 +559,12 @@ interface ConflictBundleInput {
  * (review S3). */
 function quarantineGeneration(root: string, input: ConflictBundleInput, opts: ApplyGenerationOptions | GenerationRecoveryOptions = {}): string {
   const { manifest } = input;
-  const bundle = uniqueConflictBundle(root, manifest.id);
-  mkdirSync(bundle, { recursive: true, mode: 0o700 });
+  const bundleRel = uniqueConflictBundle(root, manifest.id);
+  const bundle = ensureStateDir(root, bundleRel);
   const current = input.current;
   if (current?.regular && current.snapshot.present && input.kind !== undefined && input.rel !== undefined) {
     const safe = assertWorkspaceRel(input.rel);
-    atomicWrite(join(bundle, "current", input.kind, safe), current.snapshot.content);
+    atomicWrite(assertStatePath(root, `${bundleRel}/current/${input.kind}/${safe}`), current.snapshot.content);
   }
   const blocking = input.blocking ?? true;
   const details = {
@@ -564,10 +589,10 @@ function quarantineGeneration(root: string, input: ConflictBundleInput, opts: Ap
         }
       : {}),
   };
-  atomicWrite(join(bundle, "conflict.json"), `${JSON.stringify(details, null, 2)}\n`);
+  atomicWrite(assertStatePath(root, `${bundleRel}/conflict.json`), `${JSON.stringify(details, null, 2)}\n`);
   const generationDirectory = generationPath(root, manifest.id);
   if (existsSync(generationDirectory)) {
-    renameSync(generationDirectory, join(bundle, "generation"));
+    renameSync(assertStatePath(root, `${GENERATION_DIR}/${manifest.id}`), join(bundle, "generation"));
   }
   if (blocking) {
     markRecoveryPending(root, {
@@ -674,7 +699,7 @@ export function applyGeneration(
 
 export function markGenerationCommitted(root: string, manifest: GenerationManifest): GenerationManifest {
   const committed: GenerationManifest = { ...manifest, phase: "committed" };
-  atomicWrite(manifestPath(root, manifest.id), `${JSON.stringify(committed, null, 2)}\n`);
+  writeManifestFile(root, manifest.id, committed);
   markRecoveryPending(root, {
     id: committed.id,
     seq: committed.seq,
@@ -686,7 +711,8 @@ export function markGenerationCommitted(root: string, manifest: GenerationManife
 }
 
 export function discardGeneration(root: string, id: string): void {
-  rmSync(generationPath(root, id), { recursive: true, force: true });
+  generationPath(root, id); // validates the id before it reaches the fs call
+  rmSync(assertStatePath(root, `${GENERATION_DIR}/${id}`), { recursive: true, force: true });
   refreshRecoveryMarker(root);
 }
 
@@ -895,13 +921,16 @@ export function hasPendingRecovery(root: string): boolean {
   );
 }
 
-/** Remove one resolved conflict bundle and re-evaluate the degradation marker.
- * Operator action (docs/operations); returns false when it did not exist.
- * TODO(A8, owner=restore/ops): there is no operator CLI for the conflict
- * bundle yet — restore.ts only refuses while one is pending. The CLI/API
- * surface for inspecting + resolving state/conflicts belongs to A8/A7 docs. */
+/** Remove one resolved conflict bundle without replaying either staged side,
+ * then re-evaluate the degradation marker; returns false when it did not exist.
+ * INTERNAL/legacy helper only: api.ts no longer re-exports it and it is not a
+ * model tool. Operators resolve a real conflict through
+ * {@link resolveConflictBundle}; this raw discard stays for internal cleanup
+ * and tests that simulate an already-handled bundle. */
 export function clearRecoveryConflict(root: string, id: string): boolean {
-  const bundle = join(conflictRoot(root), id);
+  // The fence also rejects a traversal-style id ("../..") that the old
+  // join()+existsSync() path never validated (round-3 review S1).
+  const bundle = assertStatePath(root, `${CONFLICTS_DIR}/${id}`);
   if (!existsSync(bundle)) {
     return false;
   }
@@ -998,7 +1027,12 @@ export async function resolveConflictBundle(
   resolution: ConflictResolution,
   opts: { bundlePath?: string; actor?: string } = {},
 ): Promise<ConflictResolveResult> {
-  const bundlePath = locateConflictBundle(root, id, opts.bundlePath);
+  const located = locateConflictBundle(root, id, opts.bundlePath);
+  // A resolution removes the bundle and writes its staged sides back: validate
+  // it through the same state fence as the writer that created it (S1). The
+  // explicit --bundle path is accepted only when it normalizes inside
+  // state/conflicts/ of THIS store.
+  const bundlePath = assertStatePath(root, relative(resolve(root), located));
   const generationDir = join(bundlePath, "generation");
   const manifest = parseManifestAt(generationDir, id);
   if (!manifest) {
@@ -1047,7 +1081,7 @@ export async function resolveConflictBundle(
       writeResolvedTarget(root, target.kind, target.rel, desired);
       result.written.push(label);
     }
-    rmSync(bundlePath, { recursive: true, force: true });
+    rmSync(assertStatePath(root, relative(resolve(root), bundlePath)), { recursive: true, force: true });
     refreshRecoveryMarker(root);
     try {
       idx.audit(
