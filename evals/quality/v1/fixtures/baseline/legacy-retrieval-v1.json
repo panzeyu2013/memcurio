@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "suite": "legacy-retrieval-v1",
+  "runner": {
+    "name": "memcurio-eval-retrieval",
+    "version": 1,
+    "topK": 5
+  },
+  "fixtures": [
+    {
+      "path": "evals/fixtures/retrieval.json",
+      "sha256": "4aa9a3163e933202b83cc8fc55f779c05646f4a9469f9ce5820b72310c9221a0",
+      "units": 5
+    }
+  ],
+  "metrics": {
+    "recallAt5": 1,
+    "injectionBlockRate": 1,
+    "redactionCheckRate": 1,
+    "leakageCount": 0
+  },
+  "units": {
+    "fts5-memory": {
+      "recallAt5": 1,
+      "leakageCount": 0
+    },
+    "opencode-idle": {
+      "recallAt5": 1,
+      "leakageCount": 0
+    },
+    "codex-session-end": {
+      "recallAt5": 1,
+      "leakageCount": 0
+    },
+    "injection-is-blocked": {
+      "injectionBlockRate": 1,
+      "leakageCount": 0
+    },
+    "secret-is-redacted": {
+      "recallAt5": 1,
+      "redactionCheckRate": 1,
+      "leakageCount": 0
+    }
+  },
+  "provenance": null,
+  "source": {
+    "gitHead": "8c06a570fb8d87669e059272173d6d1285cecd9a",
+    "dirtyPaths": 12,
+    "note": "recorded with 12 in-flight path(s) under src/scripts/client; regenerate after those merges land"
+  }
+}

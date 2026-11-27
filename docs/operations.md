@@ -200,6 +200,25 @@ A store publishes its dirty token (state/activity) after every checkpoint transa
 
 A second, cheaper tier reclaims stores that never produced any memory content (no document, rollout summary or ad-hoc note, no staged rows) once storeEmptyStoreHours is set (default 3; 0 = off). Reclamation is on by default (storeRetentionDays: 0.5 = 12h; 0 = off); storeGcScope defaults to all and dsh-home narrows the orphan tier to <DSH home>/worktrees. Stores whose workspace has an explicit workspaceOverrides entry with enabled:false are added to the GC protected roots, so neither the orphan nor the empty tier automatically reclaims them; remove the explicit override or delete the store explicitly to reclaim the space. Removing a workspace from DSH's workspace registry does not delete the folder or the memcurio store; deleting the folder makes the store an orphan subject to the rules above. When enabled, a store is quarantined only if its recorded workspace path (raw and canonical spelling) is gone, its last activity is older than the threshold, it lives under the selected scope (all by default; dsh-home restricts the orphan tier to <DSH home>/worktrees/**), its tokens are settled, and a live transaction confirms extractionPendingCount() == 0 with no consolidation lease. Quarantine renames the store into <base>/dsh/.trash/ (restorable for storeTrashDays), writes a per-key tombstone, and audits the move; a post-rename re-check rolls the move back if a job appeared in the meantime. Orphan moves require two independent passes (a one-hour confirmation marker), a fresh session lease written by any process blocks the move, and a restore conflict keeps its data for twice the trash window before expiring. Adopting a workspace whose store was quarantined restores it from the trash instead of starting empty.
 
+### Restore（MEMORY.md / memory_summary.md 回退，仅运维）
+
+`.baseline` 只服务整合 diff，**不是备份**。0.0.15 起回退来源是 store 内 `state/history/`：每个删除/覆盖 `MEMORY.md`、`memory_summary.md` 的写者先留档一条 `<origin>-<ts>-<rel>`，每个文档环形保留 5 份（restore 在裁剪时会保护本次回退的源条目，可能短暂多 1 份）。restore 是运维动作，**不是** purge 的撤销：硬 purge 掉的证据不允许通过回退复活。
+
+入口是仓库/包源码里的 bun 脚本（不新增 bin、不注册模型工具）：
+
+```bash
+bun scripts/memcurio-restore.ts list  --root <store> [--rel MEMORY.md] [--json]
+bun scripts/memcurio-restore.ts plan  --root <store> --rel MEMORY.md [--source latest|<entry>] [--json]
+bun scripts/memcurio-restore.ts apply --root <store> --rel memory_summary.md --source <entry> \
+    --confirm <sha12> [--dry-run] [--allow-degraded] [--actor ops] [--json]
+```
+
+- `--root` 省略时用 `MEMCURIO_ROOT` / `~/.memcurio`；plan 打印当前文件 sha256 前 12 位作为 `confirm` 与 provenance 结论；apply 必须回传同一个 confirm。plan 之后文件被手改/整合改写 → `cas-mismatch`（TOCTOU 拒绝），重新 plan 即可。
+- apply 全程在 store 的 workspace write lease 内：先拒绝未完成的 generation/recovery marker/`state/conflicts/` 冲突（`pending-generation`/`conflict-pending`），再在 lease 内重算 provenance（citation 指向已删/墓碑 rollout → `provenance-blocked`；文件存在但无 stage 行的 degraded 历史需 `--allow-degraded`）。
+- 成功时先把当前文件快照进 `state/history/`（origin=restore，可再次回退），再原子写 + 回读 sha256 校验；回读/写后 provenance 失败会用快照原路写回。审计：`restore.applied` / `restore.dry_run` / `restore.refused` / `restore.rollback`（actor 入 detail）。
+- `--dry-run` 走同一 lease 与全部检查但不写文件、不留档、不推进任何状态，只写 `restore.dry_run` 审计。
+- 限制：只覆盖两个文档（rollout summaries/skills 不在此面）；history 只含曾被留档的版本（默认仅 restore 自己写过；A2 prune 接入后才有删除前快照）；符号链接的 history 目录/条目一律拒绝；恢复后 `.baseline` 故意不推进，下一次整合把恢复内容当手动编辑重新折入（不会覆盖恢复结果）。
+
 ### Known limitations
 
 - DSH exposes no compaction-prompt injection seam, so DSH compaction summaries are produced without memcurio context; the plugin consumes the summary as evidence instead.

@@ -16,7 +16,8 @@
 │   └── .baseline/                   # 上次成功整合后的快照（MEMORY.md / memory_summary.md / raw_memories.md / rollout_summaries/ / skills/），用于 diff
 ├── index.sqlite                     # stage1_outputs / artifact IDs / ad_hoc_notes / sessions / audit / provider-scoped extraction_jobs / consolidation_leases / meta（schema v11）
 ├── config.json
-└── state/                           # 锁 + 生命周期元数据
+└── state/                           # 锁 + 生命周期元数据 + 回退环形
+    ├── history/                     # A8 回退环形：<origin>-<ts>-<rel>，每 rel 环形 5 份（进行中回退的源条目在裁剪时受保护，可能短暂多 1 份；restore 的唯一来源，.baseline 不是备份）
     ├── origin.json                  # 生命周期：workdir / realpath / firstSeenAt / lastActivityAt / source(live|backfill)（采纳时写 live、会话结束推进 lastActivityAt；ensureStoreOrigin 回填 source=backfill）
     ├── activity                     # 脏 token（每次检查点事务提交后写；裸写不 fsync，容忍撕裂）
     ├── swept                        # 已结算 token（只在“队列为空”确认后推进；restore 与清理路径会删除它）
@@ -233,6 +234,57 @@ export function purgeRollout(root, rolloutKey, exportPaths?): Promise<PurgeResul
 // 唯一引用其 artifact 的 MEMORY.md 块，mixed/无引用块与无关 skill 保留；
 // 仅对显式指定且格式正确的 JSONL export 做 scrub，远端/未列出的备份不在本地权限范围。
 ```
+
+### src/core/restore.ts（新，A8 运维回退面）
+
+只给运维（cli 脚本 + `api.ts`），**不进 registerTools、不给模型**。可回退文档白名单：`MEMORY.md` / `memory_summary.md`。
+回退来源只有 `state/history/` 环形（`.baseline` 服务 diff、每次 commit 都被推进，**不是备份**，restore 从不读它）。
+
+```ts
+export const RESTORE_RELS = ["MEMORY.md", "memory_summary.md"] as const;
+export type RestoreRel = (typeof RESTORE_RELS)[number];
+export const HISTORY_RING_LIMIT = 5;                  // 每 rel 环形份数
+export class RestoreError extends Error { readonly code: RestoreErrorCode; readonly details: Record<string, unknown> }
+export interface RestoreHistoryEntry { entry: string; origin: string; rel: RestoreRel; createdAt: string; bytes: number; sha256: string }
+export function listRestoreHistory(root: string, rel?: RestoreRel): RestoreHistoryEntry[]  // createdAt 降序
+export function recordHistoryEntry(root: string, rel: RestoreRel, content: string,
+  opts?: { origin?: string; now?: number; keep?: readonly string[] }): RestoreHistoryEntry
+  // 删除/覆盖 MEMORY.md|memory_summary.md 的写者（restore 自身、A2 prune）在破坏性写之前、workspace write lease 内留档；
+  // 名字 <origin>-<YYYYMMDDTHHMMSSmmmZ>-<rel>；原子写、0600、目录 0700；同毫秒冲突向前进位，绝不覆盖已有条目
+export async function planRestore(root: string, rel: RestoreRel, source: string): Promise<RestorePlan>
+  // source = "latest" | 条目文件名；只读（不写 workspace/history/audit；打开 store DB 与常规读路径一致）。
+  // plan 绑定 (root realpath, rel, source sha256/bytes, current 存在性+sha256)；confirm = 当前文件 sha256 前 12 hex
+  // provenance（仅 MEMORY.md）：正式 citation 行 `- rollout_summaries/<file>.md` 必须指向仍存在的 summary 文件，
+  //   且该文件没有 tombstone 的 stage 行；文件在而 stage 行缺失 = degraded；memory_summary.md 不适用（checked=false）
+  // safety（诊断，不阻断）：注入扫描 / 脱敏命中 / summary 契约违规
+  // blockers：A1 的 pending generation manifest、recovery pending marker（state/recovery_pending.json）、
+  //   state/conflicts/ 未解决冲突；plan 只报告，execute 在 lease 内重新采集
+export async function executeRestore(root: string, plan: RestorePlan,
+  opts?: { confirm?: string; actor?: string; dryRun?: boolean; allowDegraded?: boolean }): Promise<RestoreResult>
+```
+
+executeRestore 的写路径全部在 `withWorkspaceWriteLease` 内（与 Phase 2 / hard purge 同一把 `workspace` lease），顺序：
+
+1. 重算 blockers；重读 source 条目并比对 plan 的 sha256/bytes（变了 → `source-changed`）；重读当前文件比对存在性与 sha256（变了 → `cas-mismatch`）；
+   `confirm` 必须等于当前 sha256 前 12 hex（缺省/不符 → `confirm-mismatch`）。CAS 绑定覆盖 store/rel/source/current，plan 后改文件一律拒绝（TOCTOU）。
+2. 在 lease 内重算 provenance：citation 指向已删除/墓碑 rollout → `provenance-blocked`；仅"文件存在但无 stage 行"的 degraded 历史默认同样拒绝，`allowDegraded` 显式放行。
+3. 当前文件存在时先写一条 `origin=restore` 的 history 快照（即回退前内容；裁剪时保护 plan 的 source 条目），再 `writeWorkspaceText` 原子写。
+4. 回读 sha256 必须等于 plan.target → 否则用快照原路写回并抛 `write-verify-failed`；写后再次校验 provenance，失败同样回滚并抛 `provenance-blocked`。
+5. 审计：`restore.applied` / `restore.dry_run` / `restore.refused`（lease 内拒绝，detail 带 code 与 actor）/ `restore.rollback` / `restore.rollback_failed`。
+
+错误码（`RestoreError.code`）：`invalid-rel` / `invalid-source` / `invalid-actor` / `invalid-plan` / `source-missing` /
+`source-changed` / `current-unreadable` / `confirm-mismatch` / `cas-mismatch` / `pending-generation` / `conflict-pending` /
+`provenance-blocked` / `unsafe-history` / `write-verify-failed`。root 必须已存在且是目录（plan 不在不存在的路径上创建 index.sqlite）。
+
+restore **不**推进 `.baseline`、不写 generation marker：恢复后的字节等价一次手工编辑，下一次整合按 diff 重新折入。
+history 目录与条目必须是真实文件（目录/条目符号链接、越出 store 的 realpath 一律 `unsafe-history`；读取用 `O_NOFOLLOW` + 1 MiB 上限）。
+
+`api.ts` 导出（由 api.ts 属主加入，restore.ts 不反向 import api）：
+```ts
+export { executeRestore, listRestoreHistory, planRestore, recordHistoryEntry, RestoreError, RESTORE_RELS, HISTORY_RING_LIMIT } from "./core/restore.js";
+export type { RestoreExecuteOptions, RestoreHistoryEntry, RestorePlan, RestoreProvenance, RestoreRel, RestoreResult } from "./core/restore.js";
+```
+测试：`tests/restore.test.ts`（CAS、happy path、pending generation/冲突/lease 占用、环形与顺序、路径/符号链接围栏、purge 墓碑拒绝）。
 
 ### src/core/adhoc.ts（新）
 

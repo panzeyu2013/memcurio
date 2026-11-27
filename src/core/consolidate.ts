@@ -7,12 +7,19 @@ import { pendingAdHocNotes } from "./adhoc.js";
 import {
   applyGeneration,
   discardGeneration,
-  generationMarkerFromMeta,
+  GenerationConflictError,
+  generationCrashPoint,
   markGenerationCommitted,
   prepareGeneration,
+  RecoveryPendingError,
   recoverPendingGenerations,
 } from "./generation.js";
-import type { GenerationFileSnapshot, GenerationManifest } from "./generation.js";
+import type {
+  GenerationFileSnapshot,
+  GenerationManifest,
+  GenerationRecoveryOptions,
+  GenerationScope,
+} from "./generation.js";
 import { WorkerProviderError, WorkerTimeoutError } from "./channel.js";
 import type { AgentTurnMessage, LlmChannel, ToolCallRequest, ToolSpec } from "./channel.js";
 import { ensureLayout, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
@@ -592,7 +599,12 @@ export async function planConsolidation(
  *  does); it shares the generation-protocol stage with runConsolidation and
  *  purgeRollout, so a caller that skips the lease interleaves writes with an
  *  active consolidation. */
-export function syncArtifacts(root: string, plan: ConsolidatePlan): void {
+export function syncArtifacts(
+  root: string,
+  plan: ConsolidatePlan,
+  scope: GenerationScope,
+  recovery: GenerationRecoveryOptions,
+): void {
   ensureLayout(root);
   const beforeWorkspace = snapshotWorkspace(root);
   const beforeBaseline = snapshotBaseline(root);
@@ -604,6 +616,7 @@ export function syncArtifacts(root: string, plan: ConsolidatePlan): void {
     afterWorkspace,
     beforeBaseline,
     beforeBaseline,
+    scope,
   );
   try {
     applyGeneration(root, generation, "after");
@@ -612,8 +625,15 @@ export function syncArtifacts(root: string, plan: ConsolidatePlan): void {
   } catch (err) {
     // Reindex/repair has no SQLite commit of its own. A prepared manifest is
     // therefore rolled back on failure; the next normal startup/plan also
-    // sees the manifest and can deterministically recover it.
-    recoverPendingGenerations(root);
+    // sees the manifest and can deterministically recover it. The committed
+    // SQLite marker MUST be supplied here: a marker-less recovery could roll
+    // back a generation whose database commit already won (review S1/S5).
+    try {
+      recoverPendingGenerations(root, recovery);
+    } catch {
+      // Keep the manifest (and its degradation marker) for adoption/sweep;
+      // the original failure below is what the caller must see.
+    }
     throw err;
   }
 }
@@ -1928,12 +1948,46 @@ export function pruneExtensionResources(root: string, retentionDays: number): st
 export const WORKSPACE_WRITE_LEASE_KEY = "workspace";export const WORKSPACE_WRITE_LEASE_MS = 15 * 60_000;
 const WORKSPACE_WRITE_RENEW_MS = 60_000;
 
+/** Recovery inputs for the current SQLite connection: the committed (id, seq)
+ * generation marker is authoritative for forward-vs-rollback, and the lease
+ * probe fences a manifest whose writer may still be alive. */
+export function generationRecoveryOptions(idx: Index): GenerationRecoveryOptions {
+  const committed = idx.consolidationGeneration();
+  return {
+    ...(committed.id !== undefined ? { marker: committed.id } : {}),
+    seq: committed.seq,
+    isLeaseLive: (owner: string) => idx.consolidationLeaseOwner(WORKSPACE_WRITE_LEASE_KEY) === owner,
+  };
+}
+
+/** Reserve the next sequence for a generation prepared under the lease. Only
+ * the lease holder may allocate, so two writers can never claim one seq. */
+export function generationScope(idx: Index, owner: string): GenerationScope {
+  return { owner, seq: idx.consolidationGeneration().seq + 1 };
+}
+
+/** Per-target apply fence: the lease owner that prepared the manifest must
+ * still hold the workspace lease, otherwise the apply stops before writing
+ * (review S4 "ContentionError 后不写"). */
+export function generationApplyFence(idx: Index, owner: string): (manifestOwner: string) => void {
+  return (manifestOwner: string): void => {
+    if (
+      manifestOwner !== owner ||
+      !idx.consolidationRenew(WORKSPACE_WRITE_LEASE_KEY, owner, new Date().toISOString(), WORKSPACE_WRITE_LEASE_MS)
+    ) {
+      throw new ConsolidationContentionError("workspace lease lost during generation apply; retry");
+    }
+  };
+}
+
 /** Serialize operational artifact writers against Phase 2 and hard purge.
  * The callback receives the same Index connection that owns the lease so the
- * owner cannot be accidentally closed while recovery/reindex is running. */
+ * owner cannot be accidentally closed while recovery/reindex is running. The
+ * lease owner is handed to the callback so a prepared generation can record
+ * and fence on it. */
 export async function withWorkspaceWriteLease<T>(
   root: string,
-  work: (idx: Index, renew: () => void) => Promise<T> | T,
+  work: (idx: Index, renew: () => void, owner: string) => Promise<T> | T,
 ): Promise<T> {
   ensureLayout(root);
   const idx = await Index.create(indexDb(root));
@@ -1958,7 +2012,7 @@ export async function withWorkspaceWriteLease<T>(
   }, WORKSPACE_WRITE_RENEW_MS);
   (renewTimer as unknown as { unref?: () => void }).unref?.();
   try {
-    const result = await work(idx, renew);
+    const result = await work(idx, renew, owner);
     renew();
     return result;
   } finally {
@@ -1968,6 +2022,80 @@ export async function withWorkspaceWriteLease<T>(
     } finally {
       idx.close();
     }
+  }
+}
+
+export interface WorkspaceRecoveryOutcome {
+  /** clean: nothing to do; recovered: at least one manifest was applied;
+   *  skipped: a live writer held the lease (best effort, never fatal);
+   *  pending: the store still needs recovery (read face stays degraded);
+   *  error: an unexpected failure (audited, adoption continues). */
+  status: "clean" | "recovered" | "skipped" | "pending" | "error";
+  recovered: string[];
+  conflicts: string[];
+  error?: string;
+}
+
+/** Store-level crash-recovery entry for adoption and the dormant sweep.
+ * Acquires the workspace write lease (so recovery can never interleave with a
+ * live writer), drains every pending generation against the committed SQLite
+ * marker, and clears the read-face degradation marker when the store is safe
+ * again. Deliberately never throws: a busy lease is contention (audited and
+ * skipped) and must never fail adoption (review P1-2). */
+export async function recoverWorkspaceState(
+  root: string,
+  opts: { reason?: string; isPaused?: () => boolean } = {},
+): Promise<WorkspaceRecoveryOutcome> {
+  if (opts.isPaused?.()) {
+    return { status: "skipped", recovered: [], conflicts: [] };
+  }
+  const reason = opts.reason ?? "-";
+  try {
+    return await withWorkspaceWriteLease(root, (idx, renew) => {
+      try {
+        const result = recoverPendingGenerations(root, generationRecoveryOptions(idx));
+        idx.metaDelete("recovery_pending");
+        if (result.recovered.length > 0) {
+          idx.audit("recovery.generations", reason, result.recovered.join("; ").slice(0, 3_000));
+        }
+        renew();
+        return {
+          status: result.recovered.length > 0 ? "recovered" : "clean",
+          recovered: result.recovered,
+          conflicts: result.conflicts,
+        };
+      } catch (err) {
+        if (err instanceof RecoveryPendingError) {
+          idx.audit("recovery.pending", reason, String(err).slice(0, 300));
+          for (const conflict of err.result.conflicts) {
+            idx.audit("recovery.conflict", reason, `parked ${conflict}`);
+          }
+          return { status: "pending", recovered: err.result.recovered, conflicts: err.result.conflicts };
+        }
+        throw err;
+      }
+    });
+  } catch (err) {
+    const message = String(err).slice(0, 300);
+    if (err instanceof ConsolidationContentionError) {
+      await auditRecoveryQuietly(root, "recovery.skipped", reason, "workspace lease busy");
+      return { status: "skipped", recovered: [], conflicts: [] };
+    }
+    await auditRecoveryQuietly(root, "recovery.error", reason, message);
+    return { status: "error", recovered: [], conflicts: [], error: message };
+  }
+}
+
+async function auditRecoveryQuietly(root: string, action: string, ns: string, detail: string): Promise<void> {
+  try {
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.audit(action, ns, detail);
+    } finally {
+      idx.close();
+    }
+  } catch {
+    // best effort: recovery diagnostics must never fail the caller
   }
 }
 
@@ -2078,12 +2206,15 @@ export async function runConsolidation(
     idx.close();
     throw new ConsolidationContentionError("consolidation already in progress for this workspace");
   }
+  let leaseLost = false;
   const renewTimer = setInterval(() => {
     try {
       if (!idx.consolidationRenew(WORKSPACE_WRITE_LEASE_KEY, owner, new Date().toISOString(), WORKSPACE_WRITE_LEASE_MS)) {
+        leaseLost = true;
         console.warn("[memcurio] consolidation lease was lost");
       }
     } catch (err) {
+      leaseLost = true;
       console.warn(`[memcurio] consolidation lease renewal failed: ${String(err)}`);
     }
   }, WORKSPACE_WRITE_RENEW_MS);
@@ -2095,7 +2226,24 @@ export async function runConsolidation(
   let generation: GenerationManifest | undefined;
   let committed = false;
   try {
-    recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+    // Crash recovery comes first and aborts the run when it cannot make the
+    // store safe: committing over a half-applied generation would snapshot a
+    // mixed state as the next baseline (review S2).
+    try {
+      const recovery = recoverPendingGenerations(root, generationRecoveryOptions(idx));
+      if (recovery.recovered.length > 0) {
+        idx.audit("recovery.generations", "-", recovery.recovered.join("; ").slice(0, 3_000));
+      }
+      idx.metaDelete("recovery_pending");
+    } catch (recoveryErr) {
+      if (recoveryErr instanceof RecoveryPendingError) {
+        idx.audit("recovery.pending", "-", String(recoveryErr).slice(0, 300));
+        for (const conflict of recoveryErr.result.conflicts) {
+          idx.audit("recovery.conflict", "-", `parked ${conflict}`);
+        }
+      }
+      throw recoveryErr;
+    }
     const beforePlanStageRevision = stageRevision(idx);
     await planConsolidation(root, opts.config, { adopt: true, settle: true });
     if (opts.isPaused?.()) throw new Error("consolidation paused: workspace memory is disabled");
@@ -2166,7 +2314,7 @@ export async function runConsolidation(
     // commit below advances it, so a failed provider leaves the workspace diff
     // that drives the next retry intact.
     if (opts.isPaused?.()) throw new Error("consolidation paused: workspace memory is disabled");
-    syncArtifacts(root, freshPlan);
+    syncArtifacts(root, freshPlan, generationScope(idx, owner), generationRecoveryOptions(idx));
     // Codex-style extension-resource retention, BEFORE the provider sees the
     // workspace (alignment F2): the pruned resources are surfaced in the
     // provider prompt so the agent removes MEMORY.md content supported only
@@ -2279,10 +2427,12 @@ export async function runConsolidation(
       afterWorkspace,
       beforeBaseline,
       baselineAfterWorkspace(afterWorkspace),
+      generationScope(idx, owner),
     );
     try {
-      applyGeneration(root, generation, "after");
+      applyGeneration(root, generation, "after", { fence: generationApplyFence(idx, owner) });
       idx.withTransaction(() => {
+        generationCrashPoint("in-commit");
         const consumed = new Set(result.consumedNoteFilenames ?? []);
         for (const note of freshPlan.notes.filter((n) => consumed.has(n.filename))) {
           idx.noteMarkApplied([note.id]);
@@ -2294,6 +2444,13 @@ export async function runConsolidation(
         for (const p of freshPlan.pruned) {
           idx.stageMarkDeleted([p.rolloutKey]);
         }
+        // TODO(A2, owner=durability): the deletion half of the prune still
+        // runs inside the commit transaction (rows + artifact unlink + the
+        // resource prune below). A2 moves it after COMMIT with a ledger and a
+        // two-phase scanPrunable()/deletePrunable() split; do not change the
+        // ordering here without that work.
+        // TODO(A3, owner=retention): this prune call has no keep-set yet; the
+        // keepKeys parser + post-commit MEMORY.md reference set belongs to A3.
         // Codex-style retention cleanup: pruned rows are dead weight now.
         // stagePruneRetention also recycles never-selected rows outside the
         // unused-days window (age-based retention) and returns the deleted
@@ -2321,7 +2478,12 @@ export async function runConsolidation(
         }
         // Codex-style extension-resource retention.
         const resourcesPruned = pruneExtensionResources(root, opts.config?.resourceRetentionDays ?? DEFAULT_PIPELINE_CONFIG.resourceRetentionDays).length;
+        // Publish BOTH halves of the commit: the generation id lets recovery
+        // authenticate a forward apply, the sequence makes an older pending
+        // manifest impossible to mistake for the committed one (review S1).
         idx.metaSet("consolidation_generation", generation?.id ?? "");
+        idx.metaSet("consolidation_generation_seq", String(generation?.seq ?? 0));
+        idx.metaSet("recovery_pending", generation?.id ?? "");
         idx.audit(
           "consolidate.done",
           "-",
@@ -2331,14 +2493,29 @@ export async function runConsolidation(
           idx.audit("consolidate.rejected", r.rel, r.reason);
         }
       });
+      generationCrashPoint("after-commit");
       generation = markGenerationCommitted(root, generation);
       discardGeneration(root, generation.id);
+      idx.metaDelete("recovery_pending");
       committed = true;
     } catch (err) {
       // The manifest remains authoritative if a database commit or a file
-      // operation failed. Recovery chooses the side matching SQLite's marker;
-      // this also covers a process killed between two file writes.
-      recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+      // operation failed. Recovery chooses the side matching the SQLite
+      // marker; this also covers a process killed between two file writes. A
+      // lost lease (ContentionError) must NOT trigger a recovery attempt: the
+      // winning writer owns the files now.
+      if (err instanceof GenerationConflictError) {
+        idx.audit("recovery.conflict", err.detail.rel, `parked ${err.detail.bundlePath}: ${err.detail.reason}`.slice(0, 3_000));
+      }
+      if (!leaseLost && !(err instanceof ConsolidationContentionError)) {
+        try {
+          recoverPendingGenerations(root, generationRecoveryOptions(idx));
+          idx.metaDelete("recovery_pending");
+        } catch {
+          // Keep the manifest and its degradation marker: adoption/sweep (or
+          // the next run) retries; the original failure below wins.
+        }
+      }
       throw err;
     }
     return {
@@ -2348,8 +2525,14 @@ export async function runConsolidation(
       message: `consolidated: ${edits.length} file(s) updated by ${provider.name}${summaryInitialized ? " (memory_summary.md initialized)" : ""}`,
     };
   } catch (err) {
-    if (!committed && generation) {
-      recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+    if (!committed && generation && !leaseLost && !(err instanceof ConsolidationContentionError)) {
+      try {
+        recoverPendingGenerations(root, generationRecoveryOptions(idx));
+        idx.metaDelete("recovery_pending");
+      } catch {
+        // Recovery itself failed: the marker keeps readers degraded and the
+        // next adoption/sweep retries before any new commit.
+      }
     }
     throw err;
   } finally {

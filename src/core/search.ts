@@ -1,4 +1,5 @@
 import { Index } from "./db.js";
+import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
 import { indexDb } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
 import { listWorkspaceFiles, readWorkspaceText } from "./workspace.js";
@@ -127,6 +128,12 @@ export async function searchMemory(
   const q = query.trim();
   const hits: MemoryHit[] = [];
   let blocked = 0;
+  // Never serve hits from a half-applied generation: a stale line and a new
+  // line could otherwise be reported as one consistent memory (review P1-1).
+  if (isRecoveryPending(root)) {
+    auditRecoveryDegrade(root, "search");
+    return { hits, blocked };
+  }
   if (q.length < 2) {
     return { hits, blocked };
   }

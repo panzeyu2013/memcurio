@@ -1293,6 +1293,33 @@ export class Index {
     this.driver.run("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", [key, value]);
   }
 
+  // ------------------------------------------- generation recovery helpers
+
+  /** The committed file generation published by the last successful commit:
+   * the generation id whose database transaction won, and the monotonic
+   * sequence that makes a stale manifest detectable (recovery S1). A store
+   * that never committed (or a pre-seq store) reports seq 0. */
+  consolidationGeneration(): { id?: string; seq: number } {
+    const id = this.metaGet("consolidation_generation");
+    const rawSeq = this.metaGet("consolidation_generation_seq");
+    const seq = rawSeq !== undefined && /^\d+$/.test(rawSeq) ? Number.parseInt(rawSeq, 10) : 0;
+    return {
+      ...(id !== undefined && id !== "" ? { id } : {}),
+      seq: Number.isSafeInteger(seq) && seq >= 0 ? seq : 0,
+    };
+  }
+
+  /** Owner of the live (unexpired) consolidation lease, or undefined when free.
+   *  Recovery uses this fence: a manifest whose owner still holds a live lease
+   *  must never be touched, and the apply path revalidates its own owner. */
+  consolidationLeaseOwner(leaseKey: string, now = new Date().toISOString()): string | undefined {
+    const row = this.driver.get<{ owner: string; lease_until: string }>(
+      "SELECT owner, lease_until FROM consolidation_leases WHERE lease_key=?",
+      [leaseKey],
+    );
+    return row !== undefined && row.lease_until > now ? row.owner : undefined;
+  }
+
   rawAll<T = SqlRow>(sql: string, params?: unknown[]): T[] {
     return this.driver.all<T>(sql, params);
   }

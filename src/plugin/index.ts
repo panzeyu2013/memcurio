@@ -28,7 +28,7 @@ import type { AgentFinish, AgentTurnMessage, LlmChannel } from "../api.js";
 import { bootGcEnabled, dirtyStoreRoots, dshHome, liveSessions, memcurioBaseRoot, sweepBatch, storeRootsUnder, workspaceStoreRoot } from "./scope.js";
 import { Index } from "../core/db.js";
 import { withFileLock } from "../core/transaction.js";
-import { WORKSPACE_WRITE_LEASE_KEY } from "../core/consolidate.js";
+import { recoverWorkspaceState, WORKSPACE_WRITE_LEASE_KEY } from "../core/consolidate.js";
 import { appendLifecycleAudit, executeStoreGc, gcDirs, restoreTombstonedStore } from "../core/store-gc.js";
 import type { StoreGcPolicy } from "../core/store-gc.js";
 
@@ -1271,13 +1271,30 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
   const bootstrapRoot = (runtime: SessionRuntime): void => {
     if (bootstrappedRoots.has(runtime.root)) return;
     bootstrappedRoots.add(runtime.root);
+    // Crash recovery runs inside the workspace lease BEFORE any drain: a
+    // process killed mid-commit leaves a manifest plus a degradation marker,
+    // and this is the adoption-time owner that must settle it (review P1-1).
+    // A busy lease is contention, not failure — recoverWorkspaceState never
+    // throws, so adoption proceeds and the sweep retries later (review P1-2).
+    const recovered = recoverWorkspaceState(runtime.root, {
+      reason: "adoption",
+      isPaused: () => !runtime.enabled,
+    }).then((outcome) => {
+      if (outcome.status === "recovered" || outcome.status === "pending") {
+        ctx.logger.warn(
+          `memcurio: crash recovery ${outcome.status} for %s: recovered=${String(outcome.recovered.length)} conflicts=${String(outcome.conflicts.length)}`,
+          runtime.root,
+        );
+      }
+      return outcome;
+    });
     // Recover jobs a pre-repair policy false positive dead-lettered (the
     // parser now repairs those lines), then drain pending work and give Phase 2
     // its first user-activity trigger for this store (codex parity: the
     // pipeline is demand-driven, and a fresh session is demand). Phase 2 is
     // store-scoped and never tied to this session's startup/retirement abort.
-    void runtime.adapter
-      .requeuePolicyRejectedExtractions()
+    void recovered
+      .then(() => runtime.adapter.requeuePolicyRejectedExtractions())
       .then((revived) => {
         if (!runtime.enabled) return undefined;
         if (revived > 0) {
@@ -1447,6 +1464,15 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
         }
         if (readStoreOrigin(root) === undefined) continue;
         if (!storeRootPolicyEnabled(root)) continue;
+        // A dormant store has no live session to run adoption recovery: the
+        // sweep is its recovery owner (bounded, best effort, never fatal).
+        const recoveryOutcome = await recoverWorkspaceState(root, { reason: "sweep" });
+        if (recoveryOutcome.status === "recovered" || recoveryOutcome.status === "pending") {
+          ctx.logger.debug(
+            `memcurio: sweep crash recovery ${recoveryOutcome.status} for %s: recovered=${String(recoveryOutcome.recovered.length)} conflicts=${String(recoveryOutcome.conflicts.length)}`,
+            root,
+          );
+        }
         const adapter = openSweepAdapter(root);
         try {
           if (!storeRootPolicyEnabled(root)) continue;

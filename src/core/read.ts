@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { join, relative } from "node:path";
 
+import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
 import { memoryWorkspace } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
 import { registerMemoryUsage } from "./search.js";
@@ -12,6 +13,10 @@ import { estimateTokens } from "./budget.js";
 // default read tokens (ext/memories/src/lib.rs).
 const MAX_LIST_RESULTS = 2_000;
 const DEFAULT_READ_MAX_TOKENS = 20_000;
+/** Safe placeholder returned instead of file content while a crash-interrupted
+ * generation is being recovered: a half-applied file must never reach the
+ * model (read-face degradation, review P1-1). */
+const RECOVERY_PENDING_READ = "(memcurio memory is temporarily unavailable: crash recovery is pending)";
 
 export interface MemoryListEntry {
   path: string;
@@ -153,11 +158,23 @@ export async function readMemory(
   if (opts.maxLines === 0) {
     throw new Error("max_lines must be >= 1 when provided");
   }
+  if (isRecoveryPending(root)) {
+    auditRecoveryDegrade(root, "read");
+    return {
+      path: opts.path,
+      startLineNumber: Math.max(1, opts.lineOffset ?? 1),
+      content: RECOVERY_PENDING_READ,
+      truncated: true,
+    };
+  }
   const resolved = resolveStrictPath(root, opts.path);
   const meta = lstatSync(resolved);
   if (!meta.isFile()) {
     throw new Error(`memory path is not a file: ${JSON.stringify(opts.path)}`);
   }
+  // TODO(A6, owner=retrieval): a >1MiB hand-edited file still throws here.
+  // A6's lenient read helper (for inject/read/list/consolidate snapshot) is
+  // the fix; this read face only gained the recovery-pending degradation.
   if (meta.size > MAX_WORKSPACE_FILE_BYTES) {
     throw new Error(`memory file exceeds ${MAX_WORKSPACE_FILE_BYTES} byte limit`);
   }

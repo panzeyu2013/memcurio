@@ -11,6 +11,7 @@ import {
 } from "./budget.js";
 import { readWorkspaceText } from "./workspace.js";
 import { Index } from "./db.js";
+import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
 import { indexDb } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
 
@@ -40,6 +41,14 @@ export function renderHitBlock(hits: readonly { rel: string; line: number; conte
  *  instructions never ride an injected message, so a brand-new store injects
  *  nothing at all and a store with a summary injects only the summary. */
 export function renderMemoryContext(root: string, budgetTokens?: number): string {
+  // A crash-interrupted generation can leave workspace files with one target
+  // already applied and another not. Never inject from that half-state: skip
+  // the block entirely (no summary is strictly better than a mixed one) and
+  // audit the degradation.
+  if (isRecoveryPending(root)) {
+    auditRecoveryDegrade(root, "inject");
+    return "";
+  }
   const budget = budgetTokens ?? defaultInjectBudget(root);
   const summary = readWorkspaceText(root, "memory_summary.md");
   const verdict = sanitizeForInjection(summary);

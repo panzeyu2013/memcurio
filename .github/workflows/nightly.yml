@@ -1,0 +1,131 @@
+name: Nightly eval
+
+# Deterministic R1 eval harness (B1). Two jobs:
+#  - deterministic-eval: daily + manual dispatch. NEVER needs secrets and never
+#    calls a model. Runs the retrieval/legacy/extraction-replay suites against
+#    the committed versioned baselines and fails on invariant or regression.
+#  - live-extraction: manual dispatch only, and only when the live
+#    provider/judge secrets are configured. Trend-only; never gating.
+#
+# Actions are pinned to full 40-hex commit SHAs with a "# vX.Y.Z" comment and
+# match the pins in ci.yml / release.yml (bun run verify:workflows enforces it;
+# its verifier reads every workflow in this directory).
+on:
+  schedule:
+    # Daily, 03:23 UTC: after dependency/security automation, outside the
+    # release window. The schedule only ever runs the deterministic job.
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Suite id(s) to run (comma-separated; empty = all deterministic suites)'
+        required: false
+        default: ''
+        type: string
+      live:
+        description: 'Run the manual live extraction + judge trend job (requires repository secrets)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# Serialize nightly runs: two overlapping eval runs would race on the report
+# artifact and make trend comparison noisy.
+concurrency:
+  group: nightly-eval
+  cancel-in-progress: false
+
+jobs:
+  deterministic-eval:
+    name: deterministic eval (no model calls)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Mirrors ci.yml: the verifier runs right after the pinned toolchain, and
+      # it reads this file too (a floating or malformed pin fails the job).
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+      - name: Verify workflow action pins & release structure
+        run: bun run verify:workflows
+      - run: bun install --frozen-lockfile
+
+      # The harness self-checks its wall time against --max-seconds (default
+      # 90s); the job timeout is the outer guard. No secrets, no network calls.
+      - name: Deterministic R1 eval (budget < 90s)
+        env:
+          SUITE_INPUT: ${{ inputs.suite }}
+        run: |
+          ARGS=(--out .scratch/eval-retrieval --max-seconds 90)
+          if [ -n "${SUITE_INPUT:-}" ]; then
+            ARGS+=(--suite "${SUITE_INPUT}")
+          fi
+          bun run scripts/eval-retrieval.ts "${ARGS[@]}"
+
+      - name: Publish eval summary to the job summary
+        if: always()
+        run: |
+          if [ -f .scratch/eval-retrieval/report.md ]; then
+            cat .scratch/eval-retrieval/report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "eval-retrieval produced no report.md — inspect the eval step" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Keep the original eval:lexical smoke under the nightly schedule: it is
+      # also a versioned legacy suite inside the harness, but this proves the
+      # production entry point still runs on default-branch code.
+      - name: Legacy eval smoke
+        run: bun run eval:lexical
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: eval-retrieval-report
+          path: .scratch/eval-retrieval/
+          retention-days: 14
+          if-no-files-found: warn
+
+  live-extraction:
+    name: live extraction + judge (manual, trend only)
+    if: github.event_name == 'workflow_dispatch' && inputs.live == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+      - run: bun install --frozen-lockfile
+
+      # Manual dispatch stays green when the secrets are absent: the live job is
+      # a trend tool, not a gate. A configured run without working credentials
+      # fails loudly in the next step (the harness fails closed).
+      - name: Check live judge configuration
+        id: live-config
+        env:
+          MEMCURIO_EVAL_LIVE_PROVIDER: ${{ secrets.MEMCURIO_EVAL_LIVE_PROVIDER }}
+          MEMCURIO_EVAL_LIVE_JUDGES: ${{ secrets.MEMCURIO_EVAL_LIVE_JUDGES }}
+        run: |
+          if [ -z "$MEMCURIO_EVAL_LIVE_PROVIDER" ] || [ -z "$MEMCURIO_EVAL_LIVE_JUDGES" ]; then
+            echo "::warning::live judge secrets are not configured; skipping the live trend run"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Live extraction + dual judge (trend only, never gating)
+        if: steps.live-config.outputs.configured == 'true'
+        env:
+          MEMCURIO_EVAL_LIVE_PROVIDER: ${{ secrets.MEMCURIO_EVAL_LIVE_PROVIDER }}
+          MEMCURIO_EVAL_LIVE_JUDGES: ${{ secrets.MEMCURIO_EVAL_LIVE_JUDGES }}
+        run: bun run scripts/eval-retrieval.ts --suite extraction-v1 --live --out .scratch/eval-live --max-seconds 600
+
+      - name: Publish live trend summary
+        if: always()
+        run: |
+          if [ -f .scratch/eval-live/report.md ]; then
+            cat .scratch/eval-live/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi

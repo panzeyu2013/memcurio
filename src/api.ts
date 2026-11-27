@@ -2,6 +2,7 @@
 
 import { addAdHocNote, type AdHocNote } from "./core/adhoc.js";
 import { Index } from "./core/db.js";
+import { hasPendingRecovery, inspectConflictBundles, isRecoveryPending, readRecoveryPending } from "./core/generation.js";
 import { publishActivitySafely } from "./core/store-meta.js";
 import { appendLifecycleAudit, planStoreGc, readLifecycleAudit, restoreStore } from "./core/store-gc.js";
 import type { StoreGcPolicy } from "./core/store-gc.js";
@@ -11,6 +12,48 @@ import { listMemory, readMemory } from "./core/read.js";
 import { redactSecrets } from "./core/sanitize.js";
 import { registerMemoryUsage, searchMemory } from "./core/search.js";
 
+export {
+  clearRecoveryConflict,
+  GenerationConflictError,
+  hasPendingRecovery,
+  inspectConflictBundles,
+  inspectGenerationManifests,
+  isRecoveryPending,
+  readRecoveryPending,
+  RecoveryPendingError,
+  recoverPendingGenerations,
+  unresolvedConflictBundles,
+} from "./core/generation.js";
+export type {
+  ConflictBundleInfo,
+  GenerationManifestInfo,
+  GenerationRecoveryFailure,
+  GenerationRecoveryOptions,
+  GenerationRecoveryResult,
+  RecoveryPendingState,
+} from "./core/generation.js";
+export { recoverWorkspaceState } from "./core/consolidate.js";
+export type { WorkspaceRecoveryOutcome } from "./core/consolidate.js";
+// A8 restore surface. Restore reuses the generation-recovery helpers above
+// (pending-generation refusal) and withWorkspaceWriteLease; keep those
+// signatures stable.
+export {
+  executeRestore,
+  HISTORY_RING_LIMIT,
+  listRestoreHistory,
+  planRestore,
+  recordHistoryEntry,
+  RESTORE_RELS,
+  RestoreError,
+} from "./core/restore.js";
+export type {
+  RestoreExecuteOptions,
+  RestoreHistoryEntry,
+  RestorePlan,
+  RestoreProvenance,
+  RestoreRel,
+  RestoreResult,
+} from "./core/restore.js";
 export { MemcurioAdapter } from "./engine.js";
 export type { AdapterOptions } from "./engine.js";
 export type { HarnessToolPreset } from "./engine.js";
@@ -127,6 +170,15 @@ export async function integrationStatus(root: string) {
         retryAt: index.metaGet("consolidation_auto_retry_at") ?? null,
         lastErrorKind: index.metaGet("consolidation_auto_kind") ?? null,
         paused: index.metaGet("consolidation_auto_exhausted") === "1",
+      },
+      // Crash-recovery surface: while recovery is pending every read path is
+      // degraded, and each parked conflict bundle blocks further generation
+      // commits until an operator resolves it (review P1-1/P1-3).
+      recovery: {
+        pending: isRecoveryPending(root) ? (readRecoveryPending(root) ?? { stage: "unknown" as const }) : null,
+        degraded: hasPendingRecovery(root),
+        generation: index.consolidationGeneration(),
+        conflicts: inspectConflictBundles(root),
       },
       auditCount: index.auditCount(),
     };

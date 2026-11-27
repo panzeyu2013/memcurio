@@ -11,11 +11,21 @@ import { Index } from "../src/core/db.js";
 import { adHocNotesDir, ensureLayout, indexDb } from "../src/core/paths.js";
 import { hasWorkspaceChanges, loadBaseline, readWorkspaceText, rolloutSlugs, writeAdHocNoteFile, deleteAdHocNoteFile, writeRolloutSummary, writeWorkspaceText } from "../src/core/workspace.js";
 import { applyGeneration, prepareGeneration } from "../src/core/generation.js";
+import type { GenerationScope } from "../src/core/generation.js";
+import type { ConsolidatePlan } from "../src/core/consolidate.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { daysAgo } from "./support/clock.js";
 import { scriptedChannel } from "./support/consolidate-fixtures.js";
+
+const TEST_SCOPE: GenerationScope = { owner: "test-workspace-lease", seq: 1 };
+
+/** syncArtifacts is a generation-protocol writer, so its callers must supply
+ * the lease scope and the committed SQLite marker (recovery S1/S5). */
+function syncArtifactInputs(plan: ConsolidatePlan): void {
+  syncArtifacts(dir, plan, TEST_SCOPE, { seq: 0 });
+}
 
 let dir: string;
 const originalFetch = globalThis.fetch;
@@ -128,7 +138,7 @@ describe("planConsolidation", () => {
       for (const s of plan.selected) {
         expect(text).toContain(`## Rollout \`${s.rolloutKey}\``);
       }
-      syncArtifacts(dir, plan);
+      syncArtifactInputs(plan);
     }
     expect([...seen].sort()).toEqual(["big|1", "big|2", "big|3", "big|4", "big|5", "big|6"]);
   });
@@ -203,7 +213,7 @@ describe("syncArtifacts", () => {
     }
     writeRolloutSummary(dir, "old.md", "stale recap\n");
     const plan = await planConsolidation(dir);
-    syncArtifacts(dir, plan);
+    syncArtifactInputs(plan);
     expect(rolloutSlugs(dir)).toEqual([]);
     expect(readWorkspaceText(dir, "raw_memories.md")).toBe("# Raw Memories\n\nNo raw memories yet.\n");
     // Materializing inputs never advances the baseline: only a consolidation
@@ -862,6 +872,7 @@ describe("runConsolidation", () => {
       { "MEMORY.md": { present: true, content: "after\n" } },
       {},
       {},
+      TEST_SCOPE,
     );
     expect(() => applyGeneration(dir, generation, "after", { failAfter: 1 })).toThrow();
     await runConsolidation(dir, new RuleConsolidateProvider(), { execute: false });

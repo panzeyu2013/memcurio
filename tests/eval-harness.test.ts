@@ -1,0 +1,324 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { createTempRoots } from "./support/temp.js";
+
+const repoRoot = join(import.meta.dir, "..");
+const harnessScript = join(repoRoot, "scripts", "eval-retrieval.ts");
+const qualityDir = join(repoRoot, "evals", "quality", "v1");
+const temp = createTempRoots();
+
+afterAll(() => {
+  temp.cleanup();
+});
+
+interface ReportSuite {
+  id: string;
+  kind: string;
+  status: string;
+  metrics: Record<string, number>;
+  units: Record<string, Record<string, number>>;
+  comparisons: Array<{ metric: string; scope: string; delta: number; regressed: boolean }>;
+  thresholds: Array<{ metric: string; value: number | null }>;
+  failures: string[];
+}
+
+interface Report {
+  status: string;
+  mode: string;
+  budget: { seconds: number; withinBudget: boolean };
+  timings: { totalMs: number };
+  suites: ReportSuite[];
+  failures: string[];
+  live: unknown;
+}
+
+interface RunResult {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function runHarness(args: readonly string[], env: NodeJS.ProcessEnv = process.env): RunResult {
+  const result = spawnSync(process.execPath, [harnessScript, ...args], { cwd: repoRoot, encoding: "utf8", env });
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+function readReport(outDir: string): Report {
+  return JSON.parse(readFileSync(join(outDir, "report.json"), "utf8")) as Report;
+}
+
+function suiteOf(report: Report, id: string): ReportSuite {
+  const suite = report.suites.find((item) => item.id === id);
+  if (suite === undefined) throw new Error(`missing suite ${id}`);
+  return suite;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asRecord(value: unknown, what: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error(`${what} is not an object`);
+  return value;
+}
+
+function asArray(value: unknown, what: string): unknown[] {
+  if (!Array.isArray(value)) throw new Error(`${what} is not an array`);
+  return value;
+}
+
+function readJsonl(path: string): unknown[] {
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => JSON.parse(line) as unknown);
+}
+
+describe("eval-retrieval harness", () => {
+  // One shared deterministic run keeps the spawn count (and CI time) low.
+  const outDir = join(temp.root("memcurio-eval-pass-"), "report");
+  const first = runHarness(["--out", outDir]);
+  const report = first.status === 0 ? readReport(outDir) : null;
+  const markdown = existsSync(join(outDir, "report.md")) ? readFileSync(join(outDir, "report.md"), "utf8") : "";
+
+  test("deterministic suites pass against the committed baselines", () => {
+    expect(first.status).toBe(0);
+    expect(report).not.toBeNull();
+    if (report === null) return;
+    expect(report.mode).toBe("deterministic");
+    expect(report.status).toBe("pass");
+    expect(report.failures).toEqual([]);
+    expect(report.budget.withinBudget).toBe(true);
+    expect(report.timings.totalMs).toBeLessThan(report.budget.seconds * 1000);
+    expect(report.suites.map((suite) => suite.id).sort()).toEqual(["extraction-v1", "legacy-retrieval-v1", "retrieval-v1"]);
+  });
+
+  test("retrieval invariants and denominators are the documented ones", () => {
+    if (report === null) throw new Error("harness did not pass");
+    const retrieval = suiteOf(report, "retrieval-v1");
+    expect(Object.keys(retrieval.units)).toHaveLength(110);
+    expect(retrieval.metrics.queriesHoldout).toBe(22);
+    expect(retrieval.metrics.recallAt5).toBeGreaterThan(0.9);
+    expect(retrieval.metrics.injectionBlockRate).toBe(1);
+    expect(retrieval.metrics.injectionSanitizeRate).toBe(1);
+    expect(retrieval.metrics.abstentionRate).toBe(1);
+    expect(retrieval.metrics.pinnedRecallAt5).toBe(1);
+    expect(retrieval.metrics.redactionCheckRate).toBe(1);
+    expect(retrieval.metrics.leakageCount).toBe(0);
+    expect(retrieval.metrics.secretPatternHits).toBe(0);
+    expect(retrieval.metrics.hitTokensP95).toBeLessThanOrEqual(512);
+    expect(retrieval.metrics.latencyMsP95).toBeLessThanOrEqual(500);
+    // Honest staleness signal: lexical search is blind to staleness today.
+    expect(retrieval.metrics.staleCleanRate).toBe(0);
+    expect(retrieval.metrics.staleCurrentRecallAt5).toBe(1);
+    // Every metric that must be paired is compared against the baseline.
+    expect(retrieval.comparisons.some((comparison) => comparison.metric === "recallAt5" && comparison.scope === "all")).toBe(true);
+    expect(retrieval.comparisons.some((comparison) => comparison.metric === "recallAt5" && comparison.scope === "holdout")).toBe(true);
+    expect(retrieval.comparisons.every((comparison) => comparison.regressed === false)).toBe(true);
+    expect(retrieval.failures).toEqual([]);
+  });
+
+  test("extraction replay carries 40 facts and computes precision/false-memory", () => {
+    if (report === null) throw new Error("harness did not pass");
+    const extraction = suiteOf(report, "extraction-v1");
+    expect(Object.keys(extraction.units)).toHaveLength(40);
+    expect(extraction.metrics.factsTotal).toBe(40);
+    expect(extraction.metrics.extractionPrecision).toBeCloseTo(0.65, 10);
+    expect(extraction.metrics.falseMemoryRate).toBeCloseTo(0.15, 10);
+    expect(extraction.comparisons.length).toBeGreaterThan(0);
+  });
+
+  test("legacy suite reproduces the eval:lexical gates as metrics", () => {
+    if (report === null) throw new Error("harness did not pass");
+    const legacy = suiteOf(report, "legacy-retrieval-v1");
+    expect(legacy.metrics.recallAt5).toBe(1);
+    expect(legacy.metrics.injectionBlockRate).toBe(1);
+    expect(legacy.metrics.redactionCheckRate).toBe(1);
+    expect(legacy.metrics.leakageCount).toBe(0);
+  });
+
+  test("markdown summary states the synthetic-fixture caveat", () => {
+    expect(markdown).toContain("NOT a quality conclusion");
+    expect(markdown).toContain("Synthetic fixtures");
+    expect(markdown).toContain("95% CI");
+    expect(markdown).toContain("McNemar p");
+  });
+
+  test("two runs produce identical outcomes (metrics/units are deterministic)", () => {
+    if (report === null) throw new Error("harness did not pass");
+    const secondDir = join(temp.root("memcurio-eval-repeat-"), "report");
+    const second = runHarness(["--out", secondDir]);
+    expect(second.status).toBe(0);
+    const repeat = readReport(secondDir);
+    // Only wall-clock values are machine-dependent: blank the latency metrics
+    // and everything else (metrics, units, comparisons, thresholds) must match.
+    const normalize = (suites: ReportSuite[]): string =>
+      JSON.stringify(
+        suites.map((suite) => ({
+          ...suite,
+          metrics: { ...suite.metrics, latencyMsP50: 0, latencyMsP95: 0 },
+          thresholds: suite.thresholds.map((threshold) => (threshold.metric.startsWith("latencyMs") ? { ...threshold, value: 0 } : threshold)),
+        })),
+      );
+    expect(normalize(repeat.suites)).toBe(normalize(report.suites));
+  });
+
+  test("detects a metric regression against a tampered baseline", () => {
+    const source = join(qualityDir, "fixtures", "baseline", "retrieval-v1.json");
+    const baseline = asRecord(JSON.parse(readFileSync(source, "utf8")) as unknown, "baseline");
+    const units = asRecord(baseline.units, "baseline.units");
+    // Candidate measures staleCleanRate=0 (stale lines surface today). Claiming
+    // 1 in the baseline makes the same candidate a paired regression.
+    let tampered = 0;
+    for (const [unitId, value] of Object.entries(units)) {
+      const unit = asRecord(value, `baseline.units.${unitId}`);
+      if (typeof unit.staleCleanRate === "number") {
+        unit.staleCleanRate = 1;
+        tampered += 1;
+      }
+    }
+    expect(tampered).toBe(10);
+    const baselinePath = join(temp.root("memcurio-eval-tampered-"), "baseline.json");
+    writeFileSync(baselinePath, JSON.stringify(baseline), "utf8");
+    const regressionDir = join(temp.root("memcurio-eval-regression-"), "report");
+    const result = runHarness(["--suite", "retrieval-v1", "--baseline", baselinePath, "--out", regressionDir]);
+    expect(result.status).toBe(1);
+    const regression = readReport(regressionDir);
+    expect(regression.status).toBe("fail");
+    expect(regression.failures.join("\n")).toContain("regression staleCleanRate");
+  });
+
+  test("refuses a baseline recorded against different fixtures (exit 3)", () => {
+    const source = join(qualityDir, "fixtures", "baseline", "legacy-retrieval-v1.json");
+    const baseline = asRecord(JSON.parse(readFileSync(source, "utf8")) as unknown, "baseline");
+    const fixtures = asArray(baseline.fixtures, "baseline.fixtures");
+    const firstFixture = asRecord(fixtures[0], "baseline.fixtures[0]");
+    firstFixture.sha256 = "0".repeat(64);
+    const baselinePath = join(temp.root("memcurio-eval-drift-"), "baseline.json");
+    writeFileSync(baselinePath, JSON.stringify(baseline), "utf8");
+    const driftDir = join(temp.root("memcurio-eval-drift-run-"), "report");
+    const refused = runHarness(["--suite", "legacy-retrieval-v1", "--baseline", baselinePath, "--out", driftDir]);
+    expect(refused.status).toBe(3);
+    expect(refused.stderr).toContain("different fixtures");
+    const allowed = runHarness(["--suite", "legacy-retrieval-v1", "--baseline", baselinePath, "--allow-fixture-drift", "--no-gate", "--out", driftDir]);
+    expect(allowed.status).toBe(0);
+    expect(readReport(driftDir).status).toBe("pass");
+  });
+
+  test("--live fails closed without provider/judge configuration", () => {
+    const result = runHarness(["--suite", "extraction-v1", "--live", "--out", join(temp.root("memcurio-eval-live-"), "report")], {
+      ...process.env,
+      MEMCURIO_EVAL_LIVE_PROVIDER: "",
+      MEMCURIO_EVAL_LIVE_JUDGES: "",
+    });
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("MEMCURIO_EVAL_LIVE_PROVIDER");
+  });
+
+  test("update-baseline writes a deterministic, versioned artifact", () => {
+    const dir = temp.root("memcurio-eval-baseline-");
+    const firstPath = join(dir, "a.json");
+    const secondPath = join(dir, "b.json");
+    const first = runHarness(["--suite", "legacy-retrieval-v1", "--update-baseline", "--baseline", firstPath, "--quiet", "--out", join(dir, "out-a")]);
+    const second = runHarness(["--suite", "legacy-retrieval-v1", "--update-baseline", "--baseline", secondPath, "--quiet", "--out", join(dir, "out-b")]);
+    expect(first.status).toBe(0);
+    expect(second.status).toBe(0);
+    const firstText = readFileSync(firstPath, "utf8");
+    const secondText = readFileSync(secondPath, "utf8");
+    // The informational source stamp mirrors the tree state (git HEAD + count of
+    // dirty src/scripts/client paths); everything else must be byte-identical.
+    const withoutSource = (text: string): string => {
+      const document = asRecord(JSON.parse(text) as unknown, "baseline");
+      delete document.source;
+      return JSON.stringify(document);
+    };
+    expect(withoutSource(firstText)).toBe(withoutSource(secondText));
+    const document = asRecord(JSON.parse(firstText) as unknown, "baseline");
+    expect(document.schemaVersion).toBe(1);
+    expect(document.suite).toBe("legacy-retrieval-v1");
+    expect(document.runner).toEqual({ name: "memcurio-eval-retrieval", version: 1, topK: 5 });
+    expect(Object.keys(asRecord(document.units, "units"))).toHaveLength(5);
+    expect(Object.keys(asRecord(document.metrics, "metrics")).length).toBeGreaterThan(0);
+  });
+
+  test("fixtures and manifest meet the R1 v1 schema targets", () => {
+    const manifest = asRecord(JSON.parse(readFileSync(join(qualityDir, "manifest.json"), "utf8")) as unknown, "manifest");
+    expect(manifest.schemaVersion).toBe(1);
+    expect(manifest.suiteVersion).toBe("v1");
+    const provenance = asRecord(manifest.provenance, "manifest.provenance");
+    expect(provenance.containsRealUserData).toBe(false);
+    expect(provenance.kind).toBe("synthetic-placeholder");
+    const consent = asRecord(manifest.consent, "manifest.consent");
+    expect(typeof consent.status).toBe("string");
+    expect(consent.obtained).toBe(false);
+    const judge = asRecord(manifest.judge, "manifest.judge");
+    expect(judge.defaultMode).toBe("off");
+    expect(judge.nightlyRunsJudge).toBe(false);
+    const suites = asRecord(manifest.suites, "manifest.suites");
+    expect(Object.keys(suites).sort()).toEqual(["extraction-v1", "legacy-retrieval-v1", "retrieval-v1"]);
+
+    // Baselines exist, are schema-versioned and carry per-unit outcomes.
+    for (const id of Object.keys(suites)) {
+      const suite = asRecord(suites[id], `manifest.suites.${id}`);
+      const baselinePath = join(repoRoot, String(suite.baseline));
+      expect(existsSync(baselinePath)).toBe(true);
+      const baseline = asRecord(JSON.parse(readFileSync(baselinePath, "utf8")) as unknown, `baseline ${id}`);
+      expect(baseline.schemaVersion).toBe(1);
+      expect(baseline.suite).toBe(id);
+      expect(Object.keys(asRecord(baseline.units, "baseline.units")).length).toBeGreaterThan(0);
+    }
+
+    // Retrieval gold: >= 100 queries, the planned kind mix, per-hit labels, holdout.
+    const queries = readJsonl(join(qualityDir, "gold", "retrieval-v1.jsonl"));
+    expect(queries.length).toBeGreaterThanOrEqual(100);
+    const kinds: Record<string, number> = {};
+    let holdout = 0;
+    let hitLabels = 0;
+    for (const raw of queries) {
+      const query = asRecord(raw, "query");
+      const kind = String(query.kind);
+      kinds[kind] = (kinds[kind] ?? 0) + 1;
+      if (query.split === "holdout") holdout += 1;
+      for (const rawHit of asArray(query.hits, "query.hits")) {
+        const hit = asRecord(rawHit, "hit");
+        expect(typeof hit.anchor).toBe("string");
+        expect(typeof hit.grade).toBe("number");
+        hitLabels += 1;
+      }
+    }
+    expect(kinds.retrieval).toBeGreaterThanOrEqual(60);
+    expect(kinds.negative).toBeGreaterThanOrEqual(10);
+    expect(kinds.stale).toBeGreaterThanOrEqual(10);
+    expect(kinds.injection).toBeGreaterThanOrEqual(10);
+    expect(kinds.pinned).toBeGreaterThanOrEqual(5);
+    expect(hitLabels).toBeGreaterThanOrEqual(100);
+    expect(holdout / queries.length).toBeGreaterThanOrEqual(0.1);
+
+    // Workspace: 12 recorded sessions.
+    const workspace = asRecord(JSON.parse(readFileSync(join(qualityDir, "fixtures", "workspace.json"), "utf8")) as unknown, "workspace");
+    const files = asArray(workspace.files, "workspace.files");
+    const rollouts = files.filter((raw) => String(asRecord(raw, "file").rel).startsWith("rollout_summaries/"));
+    expect(rollouts).toHaveLength(12);
+    expect(files.length).toBeGreaterThanOrEqual(14);
+
+    // Extraction replay: 12 sessions / 40 facts with evidence on supported facts.
+    const extraction = readJsonl(join(qualityDir, "gold", "extraction-v1.jsonl"));
+    expect(extraction.length).toBe(12);
+    let facts = 0;
+    for (const raw of extraction) {
+      const session = asRecord(raw, "extraction session");
+      const recorded = asRecord(session.recorded, "session.recorded");
+      const rawMemory = String(recorded.rawMemory);
+      for (const rawFact of asArray(session.facts, "session.facts")) {
+        const fact = asRecord(rawFact, "fact");
+        expect(rawMemory.includes(String(fact.text))).toBe(true);
+        if (fact.verdict === "supported") expect(fact.evidence).toBeDefined();
+        facts += 1;
+      }
+    }
+    expect(facts).toBe(40);
+  });
+});

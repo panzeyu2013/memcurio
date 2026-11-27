@@ -1,10 +1,23 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join, relative, resolve } from "node:path";
 
-import { atomicWrite } from "./transaction.js";
-import { assertWorkspaceRel, deleteWorkspaceText, writeWorkspaceText } from "./workspace.js";
-import { resolveWorkspacePath } from "./paths.js";
+import { atomicWrite, withFileLock } from "./transaction.js";
+import { assertWorkspaceRel, MAX_WORKSPACE_FILE_BYTES } from "./workspace.js";
+import { Index } from "./db.js";
+import { indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
+import { utf8ByteLength } from "./utf8.js";
 
 /** A file snapshot used by the generation protocol. `present` is kept
  * separate from `content` so an empty file and a deleted file cannot be
@@ -23,31 +36,151 @@ interface GenerationTarget {
   after: { present: boolean; hash: string; path?: string };
 }
 
+/** Durable description of one file generation. `seq` and `owner` are the
+ * concurrency fence added by the A1 remediation:
+ *  - `seq` is the monotonic workspace generation sequence the DB commit will
+ *    publish. Recovery only forwards the manifest whose (id, seq) matches the
+ *    committed marker; an older manifest can never roll back a newer commit
+ *    (review S1) and a newer manifest can never be forced forward.
+ *  - `owner` is the workspace lease owner that prepared the generation.
+ *    Recovery only touches a manifest whose owner no longer holds an
+ *    unexpired lease (review S4). */
 export interface GenerationManifest {
-  version: 1;
+  version: 2;
   id: string;
+  seq: number;
+  owner: string;
   phase: "prepared" | "committed";
   createdAt: string;
   targets: GenerationTarget[];
+  /** True for a manifest written by the pre-seq protocol (version 1). Such a
+   *  manifest carries no sequence/owner; recovery only forwards it when the
+   *  SQLite marker names it and otherwise rolls it back behind the content
+   *  guard (never trusts `phase: "committed"` alone — review S5). */
+  legacy?: true;
 }
 
 export type GenerationDirection = "before" | "after";
+
+/** The lease owner and sequence reservation for a new generation. The caller
+ * must hold the workspace write lease under `owner`; `seq` is the sequence
+ * the DB commit transaction will publish. */
+export interface GenerationScope {
+  owner: string;
+  seq: number;
+}
 
 export interface ApplyGenerationOptions {
   /** Test-only fault injection. The manifest is deliberately left pending so
    * recovery can be exercised as if the process had been killed. */
   failAfter?: number;
+  /** Called before every target write with the manifest owner. The caller
+   * validates that the owner still holds the workspace lease; throwing aborts
+   * the apply with no further writes (review S4 "ContentionError 后不写"). */
+  fence?: (owner: string) => void;
+  /** Called once for every conflict bundle parked by this apply/recovery. */
+  onQuarantine?: (info: { id: string; reason: string; path: string }) => void;
+}
+
+/** Thrown when the current on-disk content of a target is neither the
+ * `before` nor the `after` side (a hand edit, a symlink, an oversized
+ * file). The generation is atomically parked under state/conflicts/<id>/ and
+ * must never be retried (review S3). */
+export class GenerationConflictError extends Error {
+  constructor(
+    readonly detail: { id: string; kind: GenerationTargetKind; rel: string; reason: string; bundlePath: string },
+  ) {
+    super(`generation ${detail.id} content conflict on ${detail.kind}/${detail.rel}: ${detail.reason} (parked in ${detail.bundlePath})`);
+    this.name = "GenerationConflictError";
+  }
+}
+
+/** Reported manifest so recovery tooling can surface what still needs
+ * attention. */
+export interface GenerationRecoveryFailure {
+  id: string;
+  error: string;
+}
+
+export interface GenerationRecoveryResult {
+  /** `<id>:<outcome>` lines in processing order. */
+  recovered: string[];
+  /** Manifests that still need recovery attention (kept in place). */
+  failed: GenerationRecoveryFailure[];
+  /** Manifests skipped because their owner's lease is still live. */
+  skipped: string[];
+  /** Conflict bundles parked under state/conflicts during this pass. */
+  conflicts: string[];
+  /** True while any manifest or unresolved conflict bundle remains. */
+  pending: boolean;
+}
+
+/** Thrown when recovery could not make the store safe. The run MUST abort
+ * before planning/committing anything (review S2); the pending marker keeps
+ * the read face degraded until a later recovery succeeds. */
+export class RecoveryPendingError extends Error {
+  constructor(readonly result: GenerationRecoveryResult) {
+    super(
+      `crash recovery is pending: failed=[${result.failed.map((item) => item.id).join(",")}] skipped=[${result.skipped.join(",")}] conflicts=[${result.conflicts.length}]`,
+    );
+    this.name = "RecoveryPendingError";
+  }
+}
+
+export interface GenerationRecoveryOptions {
+  /** Committed generation id from SQLite meta (undefined when never committed). */
+  marker?: string;
+  /** Committed generation sequence from SQLite meta (0 when never committed). */
+  seq: number;
+  /** True when the given manifest owner still holds an unexpired workspace
+   * lease. Recovery never writes a manifest whose writer may still be alive. */
+  isLeaseLive?: (owner: string) => boolean;
+  /** Called once for every conflict bundle parked by this pass. */
+  onQuarantine?: (info: { id: string; reason: string; path: string }) => void;
+}
+
+export interface GenerationManifestInfo {
+  id: string;
+  phase: "prepared" | "committed" | "invalid";
+  createdAt?: string;
+  targetCount?: number;
+  seq?: number;
+  owner?: string;
+  legacy?: boolean;
+}
+
+/** The read-face degradation marker persisted under state/. Recovery clears it
+ * once the store is safe again; while it exists every read path must degrade
+ * instead of serving a half-applied generation (review P1-1). */
+export interface RecoveryPendingState {
+  /** Generation id being recovered (or the conflict bundle id). */
+  id: string;
+  seq: number;
+  owner?: string;
+  at: string;
+  stage: "prepared" | "committed" | "conflict" | "failed";
 }
 
 const GENERATION_DIR = "state/consolidation";
+const CONFLICTS_DIR = "state/conflicts";
+const RECOVERY_MARKER = "state/recovery_pending.json";
 const ORPHAN_STAGING_GRACE_MS = 30_000;
+const MANIFEST_ID_RE = /^[a-z0-9-]{16,80}$/;
 
 function generationRoot(root: string): string {
   return join(root, GENERATION_DIR);
 }
 
+function conflictRoot(root: string): string {
+  return join(root, CONFLICTS_DIR);
+}
+
+function recoveryMarkerPath(root: string): string {
+  return join(root, RECOVERY_MARKER);
+}
+
 function generationPath(root: string, id: string): string {
-  if (!/^[a-z0-9-]{16,80}$/.test(id)) {
+  if (!MANIFEST_ID_RE.test(id)) {
     throw new Error(`invalid consolidation generation id: ${JSON.stringify(id)}`);
   }
   return join(generationRoot(root), id);
@@ -94,9 +227,121 @@ function normalizeSnapshot(snapshot: GenerationFileSnapshot | undefined): Genera
   return snapshot?.present ? { present: true, content: snapshot.content } : emptySnapshot();
 }
 
-/** Prepare a durable manifest and stage both old and new contents. Until the
- * database generation marker is committed, recovery always rolls back to the
- * `before` side. */
+// --------------------------------------------------------- recovery marker
+
+/** Write the read-face degradation marker. It is written BEFORE the manifest
+ * is published so a crash can never expose a half-applied generation without
+ * the marker (and is re-asserted on commit). */
+export function markRecoveryPending(root: string, state: RecoveryPendingState): void {
+  atomicWrite(recoveryMarkerPath(root), `${JSON.stringify(state, null, 2)}\n`);
+}
+
+export function readRecoveryPending(root: string): RecoveryPendingState | undefined {
+  let raw: string;
+  try {
+    raw = readFileSync(recoveryMarkerPath(root), "utf-8");
+  } catch {
+    return undefined;
+  }
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== "object") {
+      return undefined;
+    }
+    const state = value as Partial<RecoveryPendingState>;
+    if (typeof state.id !== "string" || typeof state.at !== "string") {
+      return undefined;
+    }
+    return {
+      id: state.id,
+      seq: typeof state.seq === "number" && Number.isInteger(state.seq) && state.seq >= 0 ? state.seq : 0,
+      ...(typeof state.owner === "string" ? { owner: state.owner } : {}),
+      at: state.at,
+      stage: state.stage === "committed" || state.stage === "conflict" || state.stage === "failed" ? state.stage : "prepared",
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Cheap probe used by the read face (inject/read/search): one stat per call,
+ * no SQLite open. */
+export function isRecoveryPending(root: string): boolean {
+  return existsSync(recoveryMarkerPath(root));
+}
+
+export function clearRecoveryPending(root: string): void {
+  try {
+    unlinkSync(recoveryMarkerPath(root));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+}
+
+/** Per-process one-shot audit for a degraded read face: the injection/read/
+ * search paths can run many times per turn, one audit row per pending
+ * generation is enough and keeps the audit tail readable. */
+const degradedReadFaces = new Set<string>();
+
+/** Audit that one read face degraded because recovery is pending, then return
+ * the marker state. Fire-and-forget: a degraded read must never fail because
+ * diagnostics could not be written. */
+export function auditRecoveryDegrade(root: string, face: string): RecoveryPendingState | undefined {
+  const state = readRecoveryPending(root);
+  const key = `${face}:${state?.id ?? "unknown"}`;
+  if (degradedReadFaces.has(key)) {
+    return state;
+  }
+  degradedReadFaces.add(key);
+  Index.create(indexDb(root))
+    .then((idx) => {
+      try {
+        idx.audit("recovery.degraded", face, state?.id ?? "(recovery marker unreadable)");
+      } finally {
+        idx.close();
+      }
+    })
+    .catch(() => void 0);
+  return state;
+}
+
+// ------------------------------------------------------------ crash hooks
+
+export type GenerationCrashPoint =
+  | "after-prepare"
+  | "mid-apply"
+  | "after-apply"
+  | "in-commit"
+  | "after-commit";
+
+/** Test-only, crash-faithful fault injection: `MEMCURIO_GENERATION_CRASH_AT`
+ * names a protocol step, the child writes its pid to
+ * `MEMCURIO_GENERATION_CRASH_READY` and SIGKILLs itself. A real SIGKILL (not a
+ * thrown error) is what makes the crash tests reproduce the process-death
+ * window; unset in every normal run, so it cannot leak into other tests. */
+export function generationCrashPoint(point: GenerationCrashPoint): void {
+  if (process.env.MEMCURIO_GENERATION_CRASH_AT !== point) {
+    return;
+  }
+  const readyPath = process.env.MEMCURIO_GENERATION_CRASH_READY;
+  if (readyPath) {
+    try {
+      writeFileSync(readyPath, `${process.pid}\n`);
+    } catch {
+      void 0;
+    }
+  }
+  process.kill(process.pid, "SIGKILL");
+}
+
+// -------------------------------------------------------------- preparing
+
+/** Prepare a durable manifest and stage both old and new contents. The
+ * manifest records the generation sequence it claims and the workspace lease
+ * owner that is writing it; until the database publishes the same (id, seq)
+ * pair, recovery rolls the files back. */
 export function prepareGeneration(
   root: string,
   id: string,
@@ -104,7 +349,14 @@ export function prepareGeneration(
   afterWorkspace: Record<string, GenerationFileSnapshot>,
   beforeBaseline: Record<string, GenerationFileSnapshot>,
   afterBaseline: Record<string, GenerationFileSnapshot>,
+  scope: GenerationScope,
 ): GenerationManifest {
+  if (!Number.isInteger(scope.seq) || scope.seq < 1) {
+    throw new Error(`invalid generation sequence: ${JSON.stringify(scope.seq)}`);
+  }
+  if (!scope.owner) {
+    throw new Error("generation scope requires the workspace lease owner");
+  }
   // Validate every relative path before creating the generation directory so
   // a rejected target cannot leave an invalid orphan that recovery ignores.
   for (const rel of sortedKeys(beforeWorkspace, afterWorkspace, beforeBaseline, afterBaseline)) {
@@ -116,6 +368,15 @@ export function prepareGeneration(
   try {
     mkdirSync(directory, { mode: 0o700 });
     created = true;
+    // Degrade every reader from the first staged byte until recovery/commit
+    // clears the marker: readers must never observe a half-applied side.
+    markRecoveryPending(root, {
+      id,
+      seq: scope.seq,
+      owner: scope.owner,
+      at: new Date().toISOString(),
+      stage: "prepared",
+    });
     const targets: GenerationTarget[] = [];
     const addTargets = (
       kind: GenerationTargetKind,
@@ -147,18 +408,22 @@ export function prepareGeneration(
     addTargets("workspace", beforeWorkspace, afterWorkspace);
     addTargets("baseline", beforeBaseline, afterBaseline);
     const manifest: GenerationManifest = {
-      version: 1,
+      version: 2,
       id,
+      seq: scope.seq,
+      owner: scope.owner,
       phase: "prepared",
       createdAt: new Date().toISOString(),
       targets,
     };
     atomicWrite(manifestPath(root, id), `${JSON.stringify(manifest, null, 2)}\n`);
+    generationCrashPoint("after-prepare");
     return manifest;
   } catch (err) {
     if (created) {
       rmSync(directory, { recursive: true, force: true });
     }
+    refreshRecoveryMarker(root);
     throw err;
   }
 }
@@ -184,6 +449,131 @@ function readStagedSnapshot(root: string, manifest: GenerationManifest, target: 
   return snapshot;
 }
 
+// ---------------------------------------------------------- applying
+
+/** Lexical target path (symlinks are NOT followed: the guard rejects them). */
+function targetLexicalPath(root: string, kind: GenerationTargetKind, rel: string): string {
+  const safe = assertWorkspaceRel(rel);
+  return kind === "workspace" ? join(memoryWorkspace(root), safe) : join(memoryWorkspace(root), ".baseline", safe);
+}
+
+/** The lock path must stay identical to src/core/workspace.ts#lockPathFor so a
+ * generation apply serializes with hand edits going through
+ * writeWorkspaceText/writeRolloutSummary (they share one lock per target). */
+function targetLockPath(root: string, kind: GenerationTargetKind, rel: string): string {
+  const safe = assertWorkspaceRel(rel);
+  const lockRel = kind === "workspace" ? safe : `.baseline/${safe}`;
+  return join(root, "state", "locks", `${createHash("sha1").update(resolve(memoryWorkspace(root), lockRel)).digest("hex")}.lock`);
+}
+
+interface CurrentTargetState {
+  snapshot: GenerationFileSnapshot;
+  /** False for a symlink, directory, or an oversized file: never compare or
+   * follow such a target, always park it as a conflict. */
+  regular: boolean;
+  note?: string;
+}
+
+function readCurrentTarget(root: string, kind: GenerationTargetKind, rel: string): CurrentTargetState {
+  const path = targetLexicalPath(root, kind, rel);
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { snapshot: emptySnapshot(), regular: true };
+    }
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    return { snapshot: emptySnapshot(), regular: false, note: "target is a symlink (never followed)" };
+  }
+  if (!stat.isFile()) {
+    return { snapshot: emptySnapshot(), regular: false, note: "target is not a regular file" };
+  }
+  if (stat.size > MAX_WORKSPACE_FILE_BYTES) {
+    return { snapshot: emptySnapshot(), regular: false, note: `target exceeds ${MAX_WORKSPACE_FILE_BYTES} bytes` };
+  }
+  return { snapshot: { present: true, content: readFileSync(path, "utf-8") }, regular: true };
+}
+
+function uniqueConflictBundle(root: string, id: string): string {
+  const base = conflictRoot(root);
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  let candidate = join(base, id);
+  for (let index = 2; index <= 100 && existsSync(candidate); index += 1) {
+    candidate = join(base, `${id}-${String(index)}`);
+  }
+  return candidate;
+}
+
+interface ConflictBundleInput {
+  manifest: GenerationManifest;
+  reason: string;
+  kind?: GenerationTargetKind;
+  rel?: string;
+  current?: CurrentTargetState;
+  /** True when the bundle means the store is unsafe to commit over (a hand
+   * edit / symlink / unauthenticated committed manifest); false for a stale
+   * generation that was parked without writing anything. */
+  blocking?: boolean;
+}
+
+/** Atomically park a generation: the current target content (when the guard
+ * rejected a write), the staged after/before sides and the manifest all move
+ * under state/conflicts/<id>/, so the manifest can never be retried and a
+ * human can inspect exactly what was on disk and what was about to be written
+ * (review S3). */
+function quarantineGeneration(root: string, input: ConflictBundleInput, opts: ApplyGenerationOptions | GenerationRecoveryOptions = {}): string {
+  const { manifest } = input;
+  const bundle = uniqueConflictBundle(root, manifest.id);
+  mkdirSync(bundle, { recursive: true, mode: 0o700 });
+  const current = input.current;
+  if (current?.regular && current.snapshot.present && input.kind !== undefined && input.rel !== undefined) {
+    const safe = assertWorkspaceRel(input.rel);
+    atomicWrite(join(bundle, "current", input.kind, safe), current.snapshot.content);
+  }
+  const blocking = input.blocking ?? true;
+  const details = {
+    version: 1,
+    id: manifest.id,
+    seq: manifest.seq,
+    owner: manifest.owner,
+    phase: manifest.phase,
+    legacy: manifest.legacy === true,
+    blocking,
+    at: new Date().toISOString(),
+    reason: input.reason,
+    ...(input.kind !== undefined ? { target: { kind: input.kind, rel: input.rel ?? "" } } : {}),
+    ...(current !== undefined
+      ? {
+          current: {
+            present: current.snapshot.present,
+            hash: hashSnapshot(current.snapshot),
+            regular: current.regular,
+            ...(current.note !== undefined ? { note: current.note } : {}),
+          },
+        }
+      : {}),
+  };
+  atomicWrite(join(bundle, "conflict.json"), `${JSON.stringify(details, null, 2)}\n`);
+  const generationDirectory = generationPath(root, manifest.id);
+  if (existsSync(generationDirectory)) {
+    renameSync(generationDirectory, join(bundle, "generation"));
+  }
+  if (blocking) {
+    markRecoveryPending(root, {
+      id: manifest.id,
+      seq: manifest.seq,
+      owner: manifest.owner,
+      at: new Date().toISOString(),
+      stage: "conflict",
+    });
+  }
+  (opts as ApplyGenerationOptions).onQuarantine?.({ id: manifest.id, reason: input.reason, path: bundle });
+  return bundle;
+}
+
 function writeBaselineSnapshot(root: string, rel: string, snapshot: GenerationFileSnapshot): void {
   const target = resolveWorkspacePath(root, `.baseline/${assertWorkspaceRel(rel)}`);
   if (!snapshot.present) {
@@ -199,22 +589,59 @@ function writeBaselineSnapshot(root: string, rel: string, snapshot: GenerationFi
   atomicWrite(target, snapshot.content);
 }
 
-function applyTarget(root: string, manifest: GenerationManifest, target: GenerationTarget, direction: GenerationDirection): void {
-  const snapshot = readStagedSnapshot(root, manifest, target, direction);
-  if (target.kind === "workspace") {
-    if (snapshot.present) {
-      writeWorkspaceText(root, target.rel, snapshot.content);
-    } else {
-      deleteWorkspaceText(root, target.rel);
+function deleteLexicalWorkspaceTarget(root: string, kind: GenerationTargetKind, rel: string): void {
+  const path = targetLexicalPath(root, kind, rel);
+  try {
+    unlinkSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
     }
-  } else {
-    writeBaselineSnapshot(root, target.rel, snapshot);
   }
 }
 
+/** Apply one target after proving the current content is one of the two sides
+ * this generation staged (review S3). The read+write happens under the same
+ * per-target file lock every other workspace writer uses, and the target must
+ * be a regular file (a symlink is parked, never followed). */
+function applyTarget(
+  root: string,
+  manifest: GenerationManifest,
+  target: GenerationTarget,
+  direction: GenerationDirection,
+  opts: ApplyGenerationOptions,
+): void {
+  const desired = readStagedSnapshot(root, manifest, target, direction);
+  if (desired.present && utf8ByteLength(desired.content) > MAX_WORKSPACE_FILE_BYTES) {
+    throw new Error(
+      `generation ${manifest.id} refuses to write ${target.kind}/${target.rel}: staged content exceeds ${MAX_WORKSPACE_FILE_BYTES} bytes`,
+    );
+  }
+  withFileLock(targetLockPath(root, target.kind, target.rel), () => {
+    const current = readCurrentTarget(root, target.kind, target.rel);
+    const currentHash = current.regular ? hashSnapshot(current.snapshot) : undefined;
+    const matches = currentHash !== undefined && (currentHash === target.before.hash || currentHash === target.after.hash);
+    if (!matches) {
+      const reason = current.regular ? "current content is neither the before nor the after side" : (current.note ?? "target is not writable");
+      const bundle = quarantineGeneration(root, { manifest, reason, kind: target.kind, rel: target.rel, current }, opts);
+      throw new GenerationConflictError({ id: manifest.id, kind: target.kind, rel: target.rel, reason, bundlePath: bundle });
+    }
+    if (desired.present) {
+      if (target.kind === "workspace") {
+        atomicWrite(resolveWorkspacePath(root, target.rel), desired.content);
+      } else {
+        writeBaselineSnapshot(root, target.rel, desired);
+      }
+    } else {
+      deleteLexicalWorkspaceTarget(root, target.kind, target.rel);
+    }
+  });
+}
+
 /** Apply one side of a generation. On an injected or real I/O failure the
- * manifest remains in place; the next startup can deterministically choose
- * either the old or new side using the SQLite generation marker. */
+ * manifest remains in place; recovery deterministically chooses either the old
+ * or new side from the SQLite marker. On a hand edit (content conflict) the
+ * manifest is parked under state/conflicts and removed from the recovery set. */
 export function applyGeneration(
   root: string,
   manifest: GenerationManifest,
@@ -224,61 +651,112 @@ export function applyGeneration(
   let applied = 0;
   const targets = [...manifest.targets].sort((a, b) => `${a.kind}/${a.rel}`.localeCompare(`${b.kind}/${b.rel}`));
   for (const target of targets) {
-    applyTarget(root, manifest, target, direction);
+    opts.fence?.(manifest.owner);
+    applyTarget(root, manifest, target, direction, opts);
     applied += 1;
     if (opts.failAfter !== undefined && applied >= opts.failAfter) {
       throw new Error(`injected generation failure after ${applied} target(s)`);
     }
+    if (applied === 1) {
+      generationCrashPoint("mid-apply");
+    }
   }
+  generationCrashPoint("after-apply");
 }
 
 export function markGenerationCommitted(root: string, manifest: GenerationManifest): GenerationManifest {
   const committed: GenerationManifest = { ...manifest, phase: "committed" };
   atomicWrite(manifestPath(root, manifest.id), `${JSON.stringify(committed, null, 2)}\n`);
+  markRecoveryPending(root, {
+    id: committed.id,
+    seq: committed.seq,
+    owner: committed.owner,
+    at: new Date().toISOString(),
+    stage: "committed",
+  });
   return committed;
 }
 
 export function discardGeneration(root: string, id: string): void {
   rmSync(generationPath(root, id), { recursive: true, force: true });
+  refreshRecoveryMarker(root);
 }
 
+// -------------------------------------------------------------- inspecting
+
 function parseManifest(root: string, id: string): GenerationManifest | undefined {
+  let value: unknown;
   try {
-    const value: unknown = JSON.parse(readFileSync(manifestPath(root, id), "utf-8"));
-    if (!value || typeof value !== "object") {
-      return undefined;
-    }
-    const manifest = value as GenerationManifest;
-    if (
-      manifest.version !== 1 ||
-      manifest.id !== id ||
-      (manifest.phase !== "prepared" && manifest.phase !== "committed") ||
-      !Array.isArray(manifest.targets)
-    ) {
-      return undefined;
-    }
-    // Structural validation of every target: a manifest that parses as JSON
-    // but has malformed targets would crash applyGeneration deep inside
-    // recovery and wedge every subsequent start (recovery has no per-item
-    // guard). Treat such manifests as invalid instead — recovery tooling can
-    // then report them instead of wedging.
-    for (const target of manifest.targets) {
-      const t = target as Partial<GenerationTarget>;
-      if (
-        (t.kind !== "workspace" && t.kind !== "baseline") ||
-        typeof t.rel !== "string" ||
-        typeof t.before?.present !== "boolean" ||
-        typeof t.before?.hash !== "string" ||
-        typeof t.after?.present !== "boolean" ||
-        typeof t.after?.hash !== "string"
-      ) {
-        return undefined;
-      }
-    }
-    return manifest;
+    value = JSON.parse(readFileSync(manifestPath(root, id), "utf-8"));
   } catch {
     return undefined;
   }
+  if (!value || typeof value !== "object") {
+    return undefined;
+  }
+  const manifest = value as {
+    version?: unknown;
+    id?: unknown;
+    seq?: unknown;
+    owner?: unknown;
+    phase?: unknown;
+    createdAt?: unknown;
+    targets?: unknown;
+  };
+  const isLegacy = manifest.version === 1;
+  const isCurrent =
+    manifest.version === 2 && typeof manifest.seq === "number" && Number.isInteger(manifest.seq) && manifest.seq >= 0 && typeof manifest.owner === "string";
+  const phase = manifest.phase;
+  if (
+    (!isCurrent && !isLegacy) ||
+    manifest.id !== id ||
+    (phase !== "prepared" && phase !== "committed") ||
+    !Array.isArray(manifest.targets)
+  ) {
+    return undefined;
+  }
+  const rawTargets: unknown[] = manifest.targets;
+  // Structural validation of every target: a manifest that parses as JSON
+  // but has malformed targets would crash applyGeneration deep inside
+  // recovery and wedge every subsequent start (recovery has no per-item
+  // guard). Treat such manifests as invalid instead — recovery tooling can
+  // then report them instead of wedging.
+  for (const target of rawTargets) {
+    const t = target as Partial<GenerationTarget>;
+    if (
+      (t.kind !== "workspace" && t.kind !== "baseline") ||
+      typeof t.rel !== "string" ||
+      typeof t.before?.present !== "boolean" ||
+      typeof t.before?.hash !== "string" ||
+      typeof t.after?.present !== "boolean" ||
+      typeof t.after?.hash !== "string"
+    ) {
+      return undefined;
+    }
+  }
+  const targets = rawTargets as GenerationTarget[];
+  const createdAt = typeof manifest.createdAt === "string" ? manifest.createdAt : new Date(0).toISOString();
+  if (isLegacy) {
+    return {
+      version: 2,
+      id,
+      seq: 0,
+      owner: "",
+      phase,
+      createdAt,
+      targets,
+      legacy: true,
+    };
+  }
+  return {
+    version: 2,
+    id,
+    seq: manifest.seq as number,
+    owner: manifest.owner as string,
+    phase,
+    createdAt,
+    targets,
+  };
 }
 
 function pendingManifests(root: string): GenerationManifest[] {
@@ -290,17 +768,10 @@ function pendingManifests(root: string): GenerationManifest[] {
     return [];
   }
   return names
-    .filter((name) => /^[a-z0-9-]{16,80}$/.test(name))
+    .filter((name) => MANIFEST_ID_RE.test(name))
     .map((id) => parseManifest(root, id))
     .filter((manifest): manifest is GenerationManifest => Boolean(manifest))
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-}
-
-export interface GenerationManifestInfo {
-  id: string;
-  phase: "prepared" | "committed" | "invalid";
-  createdAt?: string;
-  targetCount?: number;
+    .sort((a, b) => a.seq - b.seq || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 }
 
 /** Read-only inspection for recovery and audit. Unlike recovery, this also
@@ -315,32 +786,185 @@ export function inspectGenerationManifests(root: string): GenerationManifestInfo
     return [];
   }
   return names
-    .filter((name) => /^[a-z0-9-]{16,80}$/.test(name))
+    .filter((name) => MANIFEST_ID_RE.test(name))
     .map((id) => {
       const manifest = parseManifest(root, id);
       return manifest
-        ? { id, phase: manifest.phase, createdAt: manifest.createdAt, targetCount: manifest.targets.length }
+        ? {
+            id,
+            phase: manifest.phase,
+            createdAt: manifest.createdAt,
+            targetCount: manifest.targets.length,
+            seq: manifest.seq,
+            owner: manifest.owner,
+            legacy: manifest.legacy === true,
+          }
         : { id, phase: "invalid" as const };
     })
     .sort((a, b) => a.id.localeCompare(b.id));
 }
 
-/** Recover every leftover generation. `committedGeneration` must come from
- * SQLite in the same workspace: a matching marker means the DB commit won
- * and files are completed forward; any other generation is rolled back. */
-export function recoverPendingGenerations(root: string, committedGeneration?: string): string[] {
+export interface ConflictBundleInfo {
+  id: string;
+  path: string;
+  blocking: boolean;
+  reason?: string;
+  at?: string;
+}
+
+/** Everything parked under state/conflicts for inspection/status. */
+export function inspectConflictBundles(root: string): ConflictBundleInfo[] {
+  let names: string[];
+  try {
+    names = readdirSync(conflictRoot(root));
+  } catch {
+    return [];
+  }
+  const bundles: ConflictBundleInfo[] = [];
+  for (const name of names.filter((item) => MANIFEST_ID_RE.test(item.replace(/-\d+$/, ""))).sort()) {
+    const path = join(conflictRoot(root), name);
+    let meta: { blocking?: unknown; reason?: unknown; at?: unknown } | undefined;
+    try {
+      meta = JSON.parse(readFileSync(join(path, "conflict.json"), "utf-8")) as typeof meta;
+    } catch {
+      continue;
+    }
+    if (meta === undefined) {
+      continue;
+    }
+    bundles.push({
+      id: name,
+      path,
+      blocking: meta.blocking !== false,
+      ...(typeof meta.reason === "string" ? { reason: meta.reason } : {}),
+      ...(typeof meta.at === "string" ? { at: meta.at } : {}),
+    });
+  }
+  return bundles;
+}
+
+/** Blocking conflict bundles: each one keeps further generation commits and
+ * the read face degraded until an operator resolves it (review P1-3). */
+export function unresolvedConflictBundles(root: string): string[] {
+  return inspectConflictBundles(root)
+    .filter((bundle) => bundle.blocking)
+    .map((bundle) => bundle.path);
+}
+
+/** Generation directories that carry a manifest file this version cannot
+ * parse: they may hide a half-applied side, so recovery must ask for a human
+ * instead of ignoring them. */
+function invalidManifestIds(root: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(generationRoot(root));
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => MANIFEST_ID_RE.test(name))
+    .filter((name) => existsSync(manifestPath(root, name)) && parseManifest(root, name) === undefined)
+    .sort();
+}
+
+/** True while any manifest, invalid manifest or blocking conflict bundle
+ * remains (the exact condition the read face degrades on). */
+export function hasPendingRecovery(root: string): boolean {
+  return (
+    pendingManifests(root).length > 0 || invalidManifestIds(root).length > 0 || unresolvedConflictBundles(root).length > 0
+  );
+}
+
+/** Remove one resolved conflict bundle and re-evaluate the degradation marker.
+ * Operator action (docs/operations); returns false when it did not exist.
+ * TODO(A8, owner=restore/ops): there is no operator CLI for the conflict
+ * bundle yet — restore.ts only refuses while one is pending. The CLI/API
+ * surface for inspecting + resolving state/conflicts belongs to A8/A7 docs. */
+export function clearRecoveryConflict(root: string, id: string): boolean {
+  const bundle = join(conflictRoot(root), id);
+  if (!existsSync(bundle)) {
+    return false;
+  }
+  rmSync(bundle, { recursive: true, force: true });
+  refreshRecoveryMarker(root);
+  return true;
+}
+
+/** Recompute the read-face marker from what is actually on disk: a pending
+ * manifest, an unresolved conflict bundle, or nothing (clear). */
+export function refreshRecoveryMarker(root: string): void {
+  const manifests = pendingManifests(root);
+  const latest = manifests[manifests.length - 1];
+  if (latest !== undefined) {
+    markRecoveryPending(root, {
+      id: latest.id,
+      seq: latest.seq,
+      owner: latest.owner,
+      at: new Date().toISOString(),
+      stage: latest.phase === "committed" ? "committed" : "prepared",
+    });
+    return;
+  }
+  const invalid = invalidManifestIds(root);
+  if (invalid.length > 0) {
+    markRecoveryPending(root, {
+      id: invalid[0] ?? "invalid-manifest",
+      seq: 0,
+      at: new Date().toISOString(),
+      stage: "failed",
+    });
+    return;
+  }
+  const conflicts = unresolvedConflictBundles(root);
+  if (conflicts.length > 0) {
+    markRecoveryPending(root, {
+      id: relative(conflictRoot(root), conflicts[0] ?? "").split("/")[0] ?? "conflict",
+      seq: 0,
+      at: new Date().toISOString(),
+      stage: "conflict",
+    });
+    return;
+  }
+  clearRecoveryPending(root);
+}
+
+// ---------------------------------------------------------------- recovery
+
+/** Recover every leftover generation. `marker`/`seq` come from SQLite in the
+ * same workspace and are authoritative:
+ *  - (id, seq) equals the committed marker: finish the after side (forward);
+ *  - manifest sequence greater than the committed one: the DB never committed,
+ *    restore the before side (rollback);
+ *  - older/other manifest: a newer commit already happened — park it under
+ *    state/conflicts without writing anything.
+ * Manifests whose owner still holds a live workspace lease are skipped.
+ * Throws {@link RecoveryPendingError} at the end when the store is not safe. */
+export function recoverPendingGenerations(root: string, options: GenerationRecoveryOptions): GenerationRecoveryResult {
+  if (!Number.isInteger(options.seq) || options.seq < 0) {
+    throw new Error(`invalid committed generation sequence: ${JSON.stringify(options.seq)}`);
+  }
+  const marker = options.marker;
   const recovered: string[] = [];
+  const failed: GenerationRecoveryFailure[] = [];
+  const skipped: string[] = [];
+  const conflicts: string[] = [];
+  const isLeaseLive = options.isLeaseLive ?? (() => false);
+  const quarantine = (manifest: GenerationManifest, reason: string, blocking: boolean): void => {
+    const bundle = quarantineGeneration(root, { manifest, reason, blocking }, options);
+    conflicts.push(bundle);
+    recovered.push(`${manifest.id}:isolate`);
+  };
   // A kill during staging can leave a directory before manifest.json is
   // atomically published. No workspace/baseline target can have been applied
   // at that point, so this specific orphan class is safe to discard. A present
-  // but a malformed manifest remains untouched for manual inspection.
+  // but malformed manifest remains untouched for manual inspection.
   let names: string[] = [];
   try {
     names = readdirSync(generationRoot(root));
   } catch {
     names = [];
   }
-  for (const id of names.filter((name) => /^[a-z0-9-]{16,80}$/.test(name))) {
+  for (const id of names.filter((name) => MANIFEST_ID_RE.test(name))) {
     let oldEnough = false;
     try {
       oldEnough = Date.now() - statSync(generationPath(root, id)).mtimeMs > ORPHAN_STAGING_GRACE_MS;
@@ -352,23 +976,103 @@ export function recoverPendingGenerations(root: string, committedGeneration?: st
       recovered.push(`${id}:discard-orphan`);
     }
   }
+  const rollbacks: GenerationManifest[] = [];
+  const forwards: GenerationManifest[] = [];
+  const isolates: Array<{ manifest: GenerationManifest; reason: string; blocking: boolean }> = [];
   for (const manifest of pendingManifests(root)) {
-    const forward = committedGeneration === manifest.id || manifest.phase === "committed";
+    if (manifest.owner && isLeaseLive(manifest.owner)) {
+      // Another writer's lease is still valid: never touch its generation.
+      skipped.push(`${manifest.id}:skip-lease`);
+      recovered.push(`${manifest.id}:skip-lease`);
+      continue;
+    }
+    if (manifest.legacy) {
+      if (marker !== undefined && marker === manifest.id) {
+        forwards.push(manifest);
+      } else if (manifest.phase === "committed") {
+        isolates.push({ manifest, reason: "legacy-committed-without-marker", blocking: true });
+      } else {
+        rollbacks.push(manifest);
+      }
+      continue;
+    }
+    if (marker !== undefined && marker === manifest.id && manifest.seq === options.seq) {
+      forwards.push(manifest);
+      continue;
+    }
+    if (marker !== undefined && marker === manifest.id) {
+      // The DB marker names this generation but the sequence metadata is
+      // inconsistent (restored/edited DB): the files could be one side or the
+      // other. Never write — park it and keep the store degraded until a human
+      // decides (review S1/S5).
+      isolates.push({ manifest, reason: "marker-id-with-seq-mismatch", blocking: true });
+      continue;
+    }
+    if (manifest.phase === "committed") {
+      // A committed manifest without the matching marker cannot prove its own
+      // commit: never trust the phase alone (review S5).
+      isolates.push({ manifest, reason: "committed-without-authenticated-marker", blocking: true });
+      continue;
+    }
+    if (marker === undefined || manifest.seq > options.seq) {
+      rollbacks.push(manifest);
+      continue;
+    }
+    // A stale prepare (or a same-sequence loser) was never authenticated by
+    // the database; park it without writing. No mixed generation can come
+    // from this branch, so it does not block future commits.
+    isolates.push({
+      manifest,
+      reason: manifest.seq === options.seq ? "same-seq-other-generation" : "stale-generation",
+      blocking: false,
+    });
+  }
+  // Unwind newest-first so an interrupted chain of preparations restores the
+  // oldest before side last.
+  rollbacks.sort((a, b) => b.seq - a.seq || b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+  for (const manifest of rollbacks) {
     try {
-      applyGeneration(root, manifest, forward ? "after" : "before");
+      applyGeneration(root, manifest, "before", { onQuarantine: options.onQuarantine });
       discardGeneration(root, manifest.id);
-      recovered.push(`${manifest.id}:${forward ? "forward" : "rollback"}`);
+      recovered.push(`${manifest.id}:rollback`);
     } catch (err) {
-      // One broken manifest must not wedge the remaining generations (nor
-      // every future startup); skip it and let recovery tooling surface it.
+      if (err instanceof GenerationConflictError) {
+        conflicts.push(err.detail.bundlePath);
+        recovered.push(`${manifest.id}:conflict`);
+        continue;
+      }
+      failed.push({ id: manifest.id, error: String(err) });
       recovered.push(`${manifest.id}:skip-failed:${String(err)}`);
     }
   }
-  return recovered;
-}
-
-/** Read the committed marker without making the generation module depend on
- *  the SQLite implementation. */
-export function generationMarkerFromMeta(value: string | undefined): string | undefined {
-  return value && /^[a-z0-9-]{16,80}$/.test(value) ? value : undefined;
+  for (const manifest of forwards) {
+    try {
+      applyGeneration(root, manifest, "after", { onQuarantine: options.onQuarantine });
+      discardGeneration(root, manifest.id);
+      recovered.push(`${manifest.id}:forward`);
+    } catch (err) {
+      if (err instanceof GenerationConflictError) {
+        conflicts.push(err.detail.bundlePath);
+        recovered.push(`${manifest.id}:conflict`);
+        continue;
+      }
+      failed.push({ id: manifest.id, error: String(err) });
+      recovered.push(`${manifest.id}:skip-failed:${String(err)}`);
+    }
+  }
+  for (const item of isolates) {
+    try {
+      quarantine(item.manifest, item.reason, item.blocking);
+    } catch (err) {
+      failed.push({ id: item.manifest.id, error: String(err) });
+      recovered.push(`${item.manifest.id}:skip-failed:${String(err)}`);
+    }
+  }
+  refreshRecoveryMarker(root);
+  const pending = hasPendingRecovery(root);
+  const result: GenerationRecoveryResult = { recovered, failed, skipped, conflicts, pending };
+  if (pending) {
+    throw new RecoveryPendingError(result);
+  }
+  return result;
 }
