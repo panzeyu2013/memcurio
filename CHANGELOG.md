@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The development host line is DSH `0.2.3-alpha.2`, and the plugin adapts to it without moving the install floor.** All 25 `@deepseek-ai/dsh-*` devDependencies move to that release and the Cordis ecosystem moves with them (`cordis ~4.2.0-alpha.1`, `cordis-plugin-loader ~1.2.0-alpha.1`, `cosmokit 1.10.0-alpha.1`); the runtime `schemastery` dependency stays on the published `3.19.0`. The lockfile is regenerated from scratch, because an incremental `bun install` keeps the stale peer closure. The 6 `dsh-*` peers stay `^0.2.2-rc.3` — that range accepts `0.2.2-rc.5` and `0.2.3-alpha.2` alike under the host's `includePrerelease` gate — and only the `cordis` peer widens to `^4.1.0 || ~4.2.0-alpha.1`.
+- **The compatibility matrix samples two host lines.** `SUPPORTED_HOSTS` and the CI matrix now boot `0.2.2-rc.5` (current stable) and `0.2.3-alpha.2` (development host); `0.2.2-rc.3`/`rc.4` remain installable but are no longer sampled.
+- **The guide row follows incremental system messages.** Since 0.2.3 a `system/message` may carry only the changed system-prompt sections (`source.sections` + `contentIndex`, with `reset`/`complete`/`retired`) instead of the whole prompt. The browser row now accumulates its own section: a delta that names it replaces the text, a delta for other sources keeps the predecessor's text and marks the state unchanged, and retirement or a reset that omits it withdraws the row. Legacy whole-prompt payloads keep the old scan, so the row behaves the same on 0.2.2 hosts.
+- **Prompt assembly reads the session field first.** `sessionIdOfAssembly` now tries `context.session` (the 0.2.3 assembly field) before falling back to the agent- and scope-shaped contexts older hosts pass; the registered section name is exported as `MEMCURIO_READ_PATH_SECTION` and pinned against the browser half's `GUIDE_SECTION_NAME` by a test.
+
+
 ## [0.0.14] - 2026-11-14
 
 ### Changed

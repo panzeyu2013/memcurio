@@ -59,10 +59,11 @@ describe("DSH plugin contract", () => {
       peerDependencies?: Record<string, string>;
     };
     expect(manifest.dsh?.bundle?.patch).toBe("./cordis.patch.yml");
-    // Peer contracts must track the DSH release this package is validated
-    // against (bumped together with the root devDependencies). The target host
-    // line is the 0.2.2 release candidate, whose Cordis peer is ~4.1.0.
-    expect(manifest.peerDependencies?.["@deepseek-ai/cordis"]).toBe("~4.1.0");
+    // Peer contracts must track the DSH releases this package is validated
+    // against (bumped together with the root devDependencies). The 0.2.3 alpha
+    // host ships Cordis 4.2.0-alpha.1, and the 0.2.2 stable line ships 4.1.0;
+    // both must satisfy the peer.
+    expect(manifest.peerDependencies?.["@deepseek-ai/cordis"]).toBe("^4.1.0 || ~4.2.0-alpha.1");
     for (const pkg of ["dsh-agent", "dsh-compaction", "dsh-llm", "dsh-session", "dsh-tools", "dsh-settings"]) {
       expect(manifest.peerDependencies?.[`@deepseek-ai/${pkg}`]).toBe("^0.2.2-rc.3");
     }
@@ -75,13 +76,13 @@ describe("DSH plugin contract", () => {
     // running dsh version (prereleases included); `dsh plugin add` rejects a
     // mismatch and the boot preflight disables the bundle. The gate is what
     // makes "peer range" an installability contract, not just a type hint.
-    for (const runtime of ["0.2.2-rc.3", "0.2.2", "0.2.3-rc.1", "0.2.3"]) {
+    for (const runtime of ["0.2.2-rc.3", "0.2.2-rc.5", "0.2.2", "0.2.3-alpha.1", "0.2.3-alpha.2", "0.2.3-rc.1", "0.2.3"]) {
       expect(evaluatePluginCompatibility(artifact, {}, runtime)).toBeUndefined();
     }
-    // The floor is deliberate and one-way: this package targets the latest
-    // 0.2.2 release-candidate line, so older 0.2.x hosts are rejected and the
-    // runtime upgrade and the plugin swap have to happen as one pair. The caret
-    // upper bound also rejects the next 0.3 line; cordis is not judged.
+    // The floor is deliberate and one-way: this package targets the 0.2.2 line
+    // and everything after it, so older 0.2.x hosts are rejected and the runtime
+    // upgrade and the plugin swap have to happen as one pair. The caret upper
+    // bound also rejects the next 0.3 line; cordis is not judged.
     for (const runtime of ["0.2.2-rc.2", "0.2.2-rc.1", "0.2.1", "0.3.0-rc.1", "0.3.0", "0.4.0-rc.1"]) {
       expect(evaluatePluginCompatibility(artifact, {}, runtime)).toBeDefined();
     }
@@ -101,6 +102,11 @@ describe("DSH plugin contract", () => {
       "@deepseek-ai/dsh-tools": "^0.2.2-rc.3",
     });
   });
+  test("the client row addresses the system-prompt section the host registers", async () => {
+    const { GUIDE_SECTION_NAME } = await import("../client/ui/guide-row.js");
+    expect(GUIDE_SECTION_NAME).toBe(plugin.MEMCURIO_READ_PATH_SECTION);
+  });
+
   test("telemetry preset matches DSH's built-in read and shell tool names", () => {
     // DSH registers `read` (arg `file_path`), `grep`/`glob` (arg `path`) and
     // `bash`/`pwsh` (arg `command`). A stale name here silently disables

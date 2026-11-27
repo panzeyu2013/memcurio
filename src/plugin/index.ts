@@ -363,6 +363,11 @@ const DSH_RETIRE_RETRY_MS = 5_000;
  *  so the memory rules read next to the tool schemas they talk about. */
 export const MEMCURIO_READ_PATH_ORDER = 2_950;
 
+/** Registration name of the read-path section. Hosts from 0.2.3 address a
+ *  system-prompt update by this name instead of shipping the whole prompt, so
+ *  the browser half's GUIDE_SECTION_NAME must carry the same string. */
+export const MEMCURIO_READ_PATH_SECTION = "memcurio-read-path";
+
 /** The slice of the DSH system-prompt service the plugin uses (structural, so
  *  the plugin stays loadable in test compositions without the service). */
 interface SystemPromptLike {
@@ -410,9 +415,13 @@ function textFromMessage(message: Message): string {
  *  which keeps the memory section empty rather than leaking it to a foreign
  *  scope. */
 function sessionIdOfAssembly(context: unknown): string | undefined {
-  const record = context as { agent?: unknown; scope?: unknown } | undefined;
-  for (const candidate of [record?.agent, record?.scope]) {
-    const id = (candidate as { session?: { id?: unknown } } | undefined)?.session?.id;
+  const record = context as { agent?: unknown; scope?: unknown; session?: unknown } | undefined;
+  // 0.2.3 alpha passes the receiving session as its own field; older hosts pass
+  // the agent (whose session is the same object) or an agent-shaped scope.
+  for (const candidate of [record?.session, record?.agent, record?.scope]) {
+    if (candidate === undefined || candidate === null) continue;
+    const holder = candidate as { readonly session?: { readonly id?: unknown } | undefined; readonly id?: unknown };
+    const id = holder.session?.id ?? holder.id;
     if (typeof id === "string" && id !== "") return id;
   }
   return undefined;
@@ -2350,7 +2359,7 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
       return undefined;
     }
     const dispose = systemPrompt.section({
-      name: "memcurio-read-path",
+      name: MEMCURIO_READ_PATH_SECTION,
       order: MEMCURIO_READ_PATH_ORDER,
       // Two gates, both Codex parity: the guide is tool-call instructions, so
       // it stays empty when native tools are not registered in this process;

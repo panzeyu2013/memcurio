@@ -47,6 +47,10 @@ export declare const DSH_TOOL_PRESET: {
  *  sections (TOOL_* end at 2900) and before the PTC SDK text (TOOLS_SDK 5000),
  *  so the memory rules read next to the tool schemas they talk about. */
 export declare const MEMCURIO_READ_PATH_ORDER = 2950;
+/** Registration name of the read-path section. Hosts from 0.2.3 address a
+ *  system-prompt update by this name instead of shipping the whole prompt, so
+ *  the browser half's GUIDE_SECTION_NAME must carry the same string. */
+export declare const MEMCURIO_READ_PATH_SECTION = "memcurio-read-path";
 /** Map one native-loop transcript entry onto DSH's message vocabulary:
  *  plugin-sourced user text, model assistant messages carrying real
  *  tool-call blocks, and tool-result messages correlated by call id. */

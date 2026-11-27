@@ -10,7 +10,9 @@ import { describe, expect, test } from "bun:test";
 import { renderReadPathInstructions } from "../src/core/inject.js";
 import {
   GUIDE_NODE_KIND,
+  GUIDE_SECTION_NAME,
   GUIDE_TOOL_NAMES,
+  sectionUpdatesOf,
   createGuideNodeDefinition,
   extractGuideSection,
   guideDetailOf,
@@ -40,6 +42,33 @@ const PROMPT = [
 
 function systemEvent(seq: number, text: string): { type: string; seq: number; data: unknown } {
   return { type: "system/message", seq, data: { message: { role: "system", content: [{ type: "text", text }] } } };
+}
+
+/** One incremental `system/message`: sections carry instruction offsets, not
+ *  the whole prompt (0.2.3 and later). */
+function deltaEvent(
+  seq: number,
+  sections: readonly { name: string; state?: "active" | "retired"; text?: string }[],
+  options: { reset?: boolean } = {},
+): { type: string; seq: number; data: unknown } {
+  const content: unknown[] = [];
+  const entries = sections.map((section) => {
+    if (section.state === "retired") return { name: section.name, state: "retired" };
+    const contentIndex = content.length;
+    content.push({ type: "text", text: section.text ?? "" });
+    return { name: section.name, state: "active", order: 100, contentIndex };
+  });
+  return {
+    type: "system/message",
+    seq,
+    data: {
+      message: {
+        role: "system",
+        content,
+        source: { kind: "system-prompt", sections: entries, ...(options.reset === true ? { reset: true } : {}) },
+      },
+    },
+  };
 }
 
 function readerWith(state: GuideState | undefined): GuideContextReaderLike {
@@ -80,6 +109,65 @@ describe("guide section extraction", () => {
     // The registered memory tool set: seven tools (not a scan of the text).
     expect(detail.tools).toBe(7);
     expect(GUIDE_TOOL_NAMES).toHaveLength(7);
+  });
+});
+
+describe("incremental system messages", () => {
+  const definition = createGuideNodeDefinition();
+
+  test("sectionUpdatesOf resolves each section's own text, retirement and reset", () => {
+    const updates = sectionUpdatesOf(
+      deltaEvent(3, [
+        { name: "other", text: "## other\n\nbody" },
+        { name: GUIDE_SECTION_NAME, text: GUIDE },
+        { name: "gone", state: "retired" },
+      ]).data,
+    );
+    expect(updates?.map((entry) => [entry.name, entry.state, entry.text.length])).toEqual([
+      ["other", "active", "## other\n\nbody".length],
+      [GUIDE_SECTION_NAME, "active", GUIDE.length],
+      ["gone", "retired", 0],
+    ]);
+    expect(updates?.[0]?.reset).toBe(false);
+    expect(sectionUpdatesOf(deltaEvent(4, [{ name: "x", text: "y" }], { reset: true }).data)?.[0]?.reset).toBe(true);
+    // A legacy whole-prompt payload carries no sections at all.
+    expect(sectionUpdatesOf(systemEvent(5, PROMPT).data)).toBeUndefined();
+    expect(sectionUpdatesOf(undefined)).toBeUndefined();
+  });
+
+  test("a delta that carries the guide updates the row", () => {
+    const state = definition.start(undefined, { event: deltaEvent(4, [{ name: GUIDE_SECTION_NAME, text: GUIDE }]) });
+    expect(state.text).toBe(GUIDE);
+    expect(state.signature).toBe(guideSignature(GUIDE));
+    expect(state.unchanged).toBe(false);
+  });
+
+  test("a delta for other sources keeps the predecessor's guide", () => {
+    const first = definition.start(undefined, { event: systemEvent(9, PROMPT) });
+    const state = definition.start(
+      undefined,
+      { event: deltaEvent(10, [{ name: "other", text: "## other\n\nbody" }]) },
+      readerWith(first),
+    );
+    expect(state.text).toBe(GUIDE);
+    expect(state.unchanged).toBe(true);
+  });
+
+  test("retirement and a reset without the guide withdraw the row", () => {
+    const first = definition.start(undefined, { event: systemEvent(9, PROMPT) });
+    const retired = definition.start(
+      undefined,
+      { event: deltaEvent(11, [{ name: GUIDE_SECTION_NAME, state: "retired" }]) },
+      readerWith(first),
+    );
+    expect(retired.text).toBe("");
+    expect(retired.signature).toBe("");
+    const reset = definition.start(
+      undefined,
+      { event: deltaEvent(12, [{ name: "other", text: "## other\n\nbody" }], { reset: true }) },
+      readerWith(first),
+    );
+    expect(reset.text).toBe("");
   });
 });
 

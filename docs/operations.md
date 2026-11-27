@@ -81,7 +81,7 @@ Workspaces 面板会写同一份配置；手改时 key 必须是 canonical 路�
 | 升级 | 拉取新代码 → `bun install --frozen-lockfile && bun run build && bun pm pack` → 用 `dsh` 的插件管理命令以新 tarball 替换旧版本。**运行时兼容门**：`dsh-app-boot` 的 `evaluatePluginCompatibility` 把包内每个 `@deepseek-ai/dsh*` peer 按**运行时版本**（prerelease 参与）判定；不满足时 `dsh plugin add` 直接 `installation rejected` 退出 1，boot 前置检查把该 bundle 标 disabled/skipped（stderr 警告，插件不加载）。因此 **DSH 运行时与插件必须成对升级**：0.0.3（peer `^0.1.7-rc.2`）装不进 0.2.x 运行时，本次对齐后的 peer `^0.2.2-rc.3` 也装不进 0.2.2-rc.2 及更早运行时（实测可安装集合是 `>=0.2.2-rc.3 <0.3.0-0`：0.2.2-rc.2、任何 0.3.0 预发布、1.0.0 同样被拒） |
 | 回滚 | 重新打包旧提交（`git checkout <旧tag/commit>`）后同路径替换 |
 | 卸载 | 用 `dsh` 的插件管理命令移除插件；记忆数据（`＜DSH home＞/memcurio/…`）不会被插件卸载删除，如需清理手动删除对应 store |
-| 契约注意 | DSH 自身是开发者预览：**每次 DSH 升级都要重核 peer 契约**（devDeps 当前对齐 `0.2.2-rc.3`，peer 范围 `^0.2.2-rc.3` 是下限，只支持 0.2.2-rc.3 及此后到 `<0.3.0-0` 的宿主）。不匹配时 `dsh plugin add` 拒绝安装、boot 时该 bundle 被 disabled/skipped（见“升级”行），此时必须成对升级或回滚。另注意 **bun 的增量 lock 更新不会重解析陈旧的 peer 闭包**（0.2.0-rc.1 升级时实测：只改直接依赖后，`dsh-sandbox` 等 7 个经 peer 引入的包仍停在旧版，`--frozen-lockfile` 会把它固化进 CI）；当前 25 个 `@deepseek-ai/dsh-*` devDependencies 全部显式钉在同一版本（含 `dsh-tool-executor-native`，不再有只经 peer 引入的包），升级后仍须核对 lock/node_modules 零旧版残留。**Cordis 生态必须成组移动**（cordis / cordis-plugin-loader / cosmokit / schemastery）：`0.2.2-alpha.3` 升级时实测，loader 停在被钉住的 `1.0.7-alpha.1` 而宿主要求 `1.0.7-alpha.2` 时，测试宿主抛的是 `this.entry` 空引用（旧监听的 `this` 语义），看起来像插件 bug 而不是依赖失配——所以升级后必须逐个核对这 4 个包的解析版本 |
+| 契约注意 | DSH 自身是开发者预览：**每次 DSH 升级都要重核 peer 契约**（devDeps 当前对齐 `0.2.3-alpha.2`，peer 范围 `^0.2.2-rc.3` 是下限，只支持 0.2.2-rc.3 及此后到 `<0.3.0-0` 的宿主；`cordis` peer 写 `^4.1.0 || ~4.2.0-alpha.1` 以同时覆盖 0.2.2 稳定线（4.1.0）与 0.2.3 alpha 线（4.2.0-alpha.1））。不匹配时 `dsh plugin add` 拒绝安装、boot 时该 bundle 被 disabled/skipped（见“升级”行），此时必须成对升级或回滚。另注意 **bun 的增量 lock 更新不会重解析陈旧的 peer 闭包**（0.2.0-rc.1 升级时实测：只改直接依赖后，`dsh-sandbox` 等 7 个经 peer 引入的包仍停在旧版，`--frozen-lockfile` 会把它固化进 CI）；当前 25 个 `@deepseek-ai/dsh-*` devDependencies 全部显式钉在同一版本（含 `dsh-tool-executor-native`，不再有只经 peer 引入的包），升级后仍须核对 lock/node_modules 零旧版残留。**Cordis 生态必须成组移动**（cordis / cordis-plugin-loader / cosmokit / schemastery）：`0.2.2-alpha.3` 升级时实测，loader 停在被钉住的 `1.0.7-alpha.1` 而宿主要求 `1.0.7-alpha.2` 时，测试宿主抛的是 `this.entry` 空引用（旧监听的 `this` 语义），看起来像插件 bug 而不是依赖失配——所以升级后必须逐个核对这 4 个包的解析版本 |
 | peer 为何全标 optional | 7 个 `@deepseek-ai/*` peer 一律标 optional：运行期 value import 的 `dsh-tools`/`dsh-llm` 在真实 profile 里由 `dsh-base` 保证存在，标 optional 只为让开发组合（以及 `bun install`）不因缺 peer 失败或装出重复副本。这不代表缺服务可用：`tools`/`llm`/`sessions` 缺失时插件按既有契约等待注入（见 [contract.md](contract.md)） |
 
 ### 0.0.8 → 0.0.9 升级注意
@@ -94,6 +94,14 @@ Workspaces 面板会写同一份配置；手改时 key 必须是 canonical 路�
 
 - **Settings → 记忆 页恢复可用。** 0.0.9–0.0.12 的工作区开关把 hook source 放进了注入面的普通嵌套字段，而 DSH renderer 只把注册项顶层 `hooks` 仓绑定成 `use<Name>` props；section 渲染时调用裸 source 抛错，被 slot 错误边界替换为空节点（整页空白）。0.0.13 把该 seat 移入顶层 `hooks`，并同时修好 0.2.2 设置导航行的图标行结构。升级后无需迁移配置，既有的 `workspaceOverrides` 保持原样。
 - **兼容矩阵新增 `0.2.2-rc.1` 样本**（CI 与 release gate 都跑），peer 范围不变。
+
+### 0.0.14 → 0.0.15 升级注意（未发布）
+
+- **开发与验证宿主对齐 DSH `0.2.3-alpha.2`。** 25 个 `@deepseek-ai/dsh-*` devDependencies 全部改为 `0.2.3-alpha.2`，Cordis 生态随之移动（`cordis ~4.2.0-alpha.1`、`cordis-plugin-loader ~1.2.0-alpha.1`、`cosmokit 1.10.0-alpha.1`）。运行时依赖 `schemastery` 仍是 `~3.19.0`：alpha 宿主自带 3.20 线，两份并存，宿主用 `schema.toJSON()` 重建表单、不依赖 `instanceof`。lock 必须整体重建，增量安装会把旧 peer 闭包固化。
+- **安装面不变：6 个 dsh-* peer 仍是 `^0.2.2-rc.3`。** 该范围在 `dsh-app-boot` 的 `includePrerelease` 判定下同时接受 `0.2.2-rc.5` 与 `0.2.3-alpha.2`，因此 0.2.2 稳定线的部署与 alpha 宿主都能装。`cordis` peer 放宽为 `^4.1.0 || ~4.2.0-alpha.1`（该 peer 标 optional，宿主兼容门也不判定它）。
+- **兼容矩阵改为两条线**：`SUPPORTED_HOSTS = ["0.2.2-rc.5", "0.2.3-alpha.2"]`，CI 与 release gate 都 boot；`0.2.2-rc.3`/`rc.4` 仍可安装但不再取样。
+- **行为适配（对旧宿主不变）**：0.2.3 的 `system/message` 可能只携带章节增量，指南行改为按 `source.sections` 累计；组装上下文优先读 `context.session`（新字段），旧宿主的 `agent`/`scope` 形态保留。
+- **测试宿主**：0.2.3 的 `system-prompt` 注入 `sessionProjections`、`tools` 注入 `systemPrompt`，`tests/support/host.ts` 相应挂载 `dsh-session-projection` 并调整挂载顺序；`tests/client-settings-renderer.test.ts` 为 0.2.3 renderer 的 `modules` 注入补桩。
 
 ### 0.0.13 → 0.0.14 升级注意
 

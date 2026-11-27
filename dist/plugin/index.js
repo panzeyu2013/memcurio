@@ -211,6 +211,10 @@ const DSH_RETIRE_RETRY_MS = 5_000;
  *  sections (TOOL_* end at 2900) and before the PTC SDK text (TOOLS_SDK 5000),
  *  so the memory rules read next to the tool schemas they talk about. */
 export const MEMCURIO_READ_PATH_ORDER = 2_950;
+/** Registration name of the read-path section. Hosts from 0.2.3 address a
+ *  system-prompt update by this name instead of shipping the whole prompt, so
+ *  the browser half's GUIDE_SECTION_NAME must carry the same string. */
+export const MEMCURIO_READ_PATH_SECTION = "memcurio-read-path";
 function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -248,8 +252,13 @@ function textFromMessage(message) {
  *  scope. */
 function sessionIdOfAssembly(context) {
     const record = context;
-    for (const candidate of [record?.agent, record?.scope]) {
-        const id = candidate?.session?.id;
+    // 0.2.3 alpha passes the receiving session as its own field; older hosts pass
+    // the agent (whose session is the same object) or an agent-shaped scope.
+    for (const candidate of [record?.session, record?.agent, record?.scope]) {
+        if (candidate === undefined || candidate === null)
+            continue;
+        const holder = candidate;
+        const id = holder.session?.id ?? holder.id;
         if (typeof id === "string" && id !== "")
             return id;
     }
@@ -2163,7 +2172,7 @@ export function apply(ctx, config = {}) {
             return undefined;
         }
         const dispose = systemPrompt.section({
-            name: "memcurio-read-path",
+            name: MEMCURIO_READ_PATH_SECTION,
             order: MEMCURIO_READ_PATH_ORDER,
             // Two gates, both Codex parity: the guide is tool-call instructions, so
             // it stays empty when native tools are not registered in this process;

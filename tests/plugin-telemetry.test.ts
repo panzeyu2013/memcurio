@@ -899,15 +899,19 @@ describe("telemetry and session routes", () => {
       { header: { config: { provider: 7, model: null } } },
       { header: { config: { provider: "", model: "" } } },
     ];
-    for (const [i, data] of headerGarbage.entries()) {
+    // The fabricated events reuse the last committed seq: the session log is the
+    // only source for projection advancement, so an out-of-log seq would trip the
+    // host's own invariant before this plugin's listener sees the payload.
+    const fabricatedSeq = SessionSeq(Math.max(0, session.seq - 1));
+    for (const data of headerGarbage) {
       expect(() =>
-        ctx.emit("session/event", session, { type: "request/header", seq: SessionSeq(i), time: Date.now(), data } as never),
+        ctx.emit("session/event", session, { type: "request/header", seq: fabricatedSeq, time: Date.now(), data } as never),
       ).not.toThrow();
     }
     const selectionGarbage: readonly unknown[] = ["nope", 42, {}, { provider: 1 }, { provider: "" }, { provider: "x" }];
-    for (const [i, data] of selectionGarbage.entries()) {
+    for (const data of selectionGarbage) {
       expect(() =>
-        ctx.emit("session/event", session, { type: "model/selection", seq: SessionSeq(20 + i), time: Date.now(), data } as never),
+        ctx.emit("session/event", session, { type: "model/selection", seq: fabricatedSeq, time: Date.now(), data } as never),
       ).not.toThrow();
     }
     // A well-formed header after the garbage is still read (the listener kept
@@ -915,7 +919,7 @@ describe("telemetry and session routes", () => {
     expect(() =>
       ctx.emit("session/event", session, {
         type: "request/header",
-        seq: SessionSeq(99),
+        seq: fabricatedSeq,
         time: Date.now(),
         data: { header: { config: { provider: "ok-provider", model: "ok-model" } } },
       } as never),

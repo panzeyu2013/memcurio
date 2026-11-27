@@ -76,6 +76,30 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
     await disposeFibers(fibers);
   });
 
+  test("resolves the guide from the assembly session field (0.2.3 host shape)", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("guide-session-field"), { meta: { cwd: join(root, "workspace") } });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(session);
+    writeWorkspaceText(root, "memory_summary.md", "v1\n\n## User preferences\n\n- 项目用 bun\n");
+    // Hosts from 0.2.3 pass the receiving Session as its own assembly field.
+    const assembly = await ctx.systemPrompt.assemble({ session } as never);
+    const section = assembly.sections.find((entry) => entry.name === plugin.MEMCURIO_READ_PATH_SECTION);
+    expect(section?.text).toContain("## memory");
+    detach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
+
   test("omits the guide while the store has no summary (Codex parity)", async () => {
     const root = temporaryRoot();
     const { ctx, fibers } = await runtime();
@@ -395,12 +419,7 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
     expect(await step(settlement)).toHaveLength(1);
 
     // A compaction opens a new context window: the next step injects once more.
-    ctx.emit("session/event", session, {
-      type: "compaction/end",
-      seq: SessionSeq(9),
-      time: Date.now(),
-      data: { compactionId: CompactionId("window-2"), turn: null },
-    } as never);
+    session.append([["compaction/end", { compactionId: CompactionId("window-2"), turn: null }]]);
     await ctx.sessions.flush(session);
     const third = await step(createUserMessage({ content: [{ type: "text", text: "window 2" }], source: { kind: "user" } }));
     expect(third).toHaveLength(2);
@@ -464,12 +483,7 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
     expect(await step("third")).toHaveLength(1);
 
     // A compaction opens a new window: the summary is injected once more.
-    ctx.emit("session/event", session, {
-      type: "compaction/end",
-      seq: SessionSeq(5),
-      time: Date.now(),
-      data: { compactionId: CompactionId("next-window"), turn: null },
-    } as never);
+    session.append([["compaction/end", { compactionId: CompactionId("next-window"), turn: null }]]);
     await ctx.sessions.flush(session);
     const next = await step("window 2");
     expect(next).toHaveLength(2);

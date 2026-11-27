@@ -40,16 +40,21 @@ test("every dsh package in the lockfile is the manifest's supported host version
 
 test("the cordis ecosystem in the lockfile matches the supported host", () => {
   const expected: Record<string, string> = {
-    cordis: "4.1.0",
-    "cordis-plugin-loader": "1.1.0",
+    cordis: "4.2.0-alpha.1",
+    "cordis-plugin-loader": "1.2.0-alpha.1",
     "cordis-plugin-group": "1.1.0",
     "cordis-plugin-include": "1.1.0",
-    schemastery: "3.19.0",
-    cosmokit: "1.9.0",
   };
   for (const [pkg, version] of Object.entries(expected)) {
     expect([pkg, [...new Set(versionsOf(pkg))]]).toEqual([pkg, [version]]);
   }
+  // Two ecosystem packages legitimately resolve twice once the development host
+  // is the 0.2.3 alpha line: schemastery is this package's runtime dependency
+  // (which stays on the published 3.19.0 for the tarball) while the host tree
+  // brings its own 3.20 line, and cosmokit 1.9.0 stays nested under the 1.1.0
+  // plugin-group/include pair.
+  expect([...new Set(versionsOf("schemastery"))].sort()).toEqual(["3.19.0", "3.20.0-alpha.1"]);
+  expect([...new Set(versionsOf("cosmokit"))].sort()).toEqual(["1.10.0-alpha.1", "1.9.0"]);
 });
 
 test("the lockfile carries no version from an older host line", () => {
