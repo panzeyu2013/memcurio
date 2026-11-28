@@ -20,6 +20,9 @@
  *   --live               opt-in live extraction + judge trend run. Requires
  *                        MEMCURIO_EVAL_LIVE_PROVIDER and
  *                        MEMCURIO_EVAL_LIVE_JUDGES; never gating.
+ *   --backend fts5       A/B only: answer the retrieval/legacy suites from the
+ *                        derived index backend. The default stays lexical and an
+ *                        fts5 run may not rewrite a baseline.
  *
  * Exit codes: 0 pass / 1 gate failure / 2 usage or fixture config error /
  *             3 baseline-fixture drift (refused unless --allow-fixture-drift).
@@ -35,10 +38,13 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { Index } from "../src/core/db.js";
 import { renderHitBlock, renderStaticContext } from "../src/core/inject.js";
-import { ensureLayout } from "../src/core/paths.js";
+import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { sanitizeForInjection } from "../src/core/sanitize.js";
 import { searchMemory } from "../src/core/search.js";
+import { DEFAULT_SEARCH_BACKEND, type SearchBackendKind } from "../src/core/search-backend.js";
+import { refreshSearchIndex } from "../src/core/search-index.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
 
 // ---------------------------------------------------------------------------
@@ -64,6 +70,10 @@ type QueryKind = (typeof QUERY_KINDS)[number];
 // documents per-query semantics can opt out in manifest.gold.lineStatusPolicy.
 const GOLD_LINE_STATUS_POLICIES = ["line-exclusive", "per-query"] as const;
 type GoldLineStatusPolicy = (typeof GOLD_LINE_STATUS_POLICIES)[number];
+/** Retrieval backends exposed on the CLI for A/B runs (B5). `lexical` is the
+ *  default and the reference behavior; `fts5` is the index-accelerated
+ *  candidate superset, still opt-in until the preview evaluation says otherwise. */
+const SEARCH_BACKENDS: readonly SearchBackendKind[] = ["lexical", "fts5"];
 /** Canonical v12 MEMORY.md block header flags (src/core/capacity.ts). Only
  *  these exact lines may repeat across Task Groups; any other line — including
  *  a non-canonical `pinned:`/`stale:` shape — is evidence and must be unique. */
@@ -98,6 +108,8 @@ interface CliOptions {
   jsonOnly: boolean;
   quiet: boolean;
   maxSeconds: number;
+  /** Retrieval backend for every searchMemory() call (A/B runs). */
+  backend: SearchBackendKind;
   help: boolean;
 }
 
@@ -117,6 +129,7 @@ const USAGE = [
   "  --json                     Print report JSON instead of the markdown summary",
   "  --quiet                    Do not print a summary to stdout",
   "  --max-seconds <n>          CI budget in seconds (default: 90)",
+  "  --backend <lexical|fts5>   Retrieval backend (default: lexical; fts5 is A/B only)",
   "  --help                     Show this help",
 ].join("\n");
 
@@ -134,6 +147,7 @@ function parseArgs(argv: readonly string[]): CliOptions {
     jsonOnly: false,
     quiet: false,
     maxSeconds: DEFAULT_CI_BUDGET_SECONDS,
+    backend: DEFAULT_SEARCH_BACKEND,
     help: false,
   };
   let suiteList: string[] | null = null;
@@ -188,6 +202,9 @@ function parseArgs(argv: readonly string[]): CliOptions {
         options.maxSeconds = value;
         break;
       }
+      case "--backend":
+        options.backend = oneOf(next(), SEARCH_BACKENDS, "--backend");
+        break;
       default:
         throw new HarnessError(2, `unknown option: ${arg}`);
     }
@@ -195,6 +212,14 @@ function parseArgs(argv: readonly string[]): CliOptions {
   if (suiteList !== null) options.suites = suiteList;
   if (options.baselineOverride !== null && (options.suites === null || options.suites.length !== 1)) {
     throw new HarnessError(2, "--baseline requires exactly one --suite");
+  }
+  // The committed baseline is the lexical reference: rewriting it from an fts5
+  // run would silently bless a different recall profile for the CI gate.
+  if (options.updateBaseline && options.backend === "fts5") {
+    throw new HarnessError(
+      2,
+      "--update-baseline cannot be combined with --backend fts5 (the committed baseline is the lexical reference; run the fts5 A/B with a separate --out and no --update-baseline)",
+    );
   }
   return options;
 }
@@ -336,8 +361,9 @@ interface LoadedManifest {
   provenance: Record<string, unknown> | null;
   consent: Record<string, unknown> | null;
   judge: Record<string, unknown> | null;
-  /** Gold authoring policy; `line-exclusive` is the default when absent. */
-  gold: { lineStatusPolicy: GoldLineStatusPolicy };
+  /** Gold authoring policy; `line-exclusive` is the default when absent. The
+   *  note is the required rationale a `per-query` fixture must document. */
+  gold: { lineStatusPolicy: GoldLineStatusPolicy; lineStatusNote: string | null };
 }
 
 const DEFAULT_COMPARE_METRICS: Record<SuiteKind, readonly string[]> = {
@@ -415,6 +441,21 @@ function loadManifest(repoRoot: string, qualityDir: string): LoadedManifest {
   if (Object.keys(suites).length === 0) throw new HarnessError(2, "manifest.suites is empty");
   const limitsRaw = isRecord(record.limits) ? record.limits : {};
   const goldRaw = isRecord(record.gold) ? record.gold : {};
+  const lineStatusPolicy =
+    goldRaw.lineStatusPolicy === undefined
+      ? "line-exclusive"
+      : oneOf(goldRaw.lineStatusPolicy, GOLD_LINE_STATUS_POLICIES, "manifest.gold.lineStatusPolicy");
+  const lineStatusNote =
+    goldRaw.lineStatusNote === undefined ? null : str(goldRaw.lineStatusNote, "manifest.gold.lineStatusNote").trim();
+  // The escape hatch has to be visible in the artifact it changes: a fixture
+  // that mixes current/stale labels per query must say WHY, otherwise the
+  // relaxation is indistinguishable from an accidental conflict.
+  if (lineStatusPolicy === "per-query" && (lineStatusNote === null || lineStatusNote === "")) {
+    throw new HarnessError(
+      2,
+      'manifest.gold.lineStatusPolicy is "per-query" but manifest.gold.lineStatusNote is missing or empty: document why one fixture line is labelled both current and stale (or use "line-exclusive")',
+    );
+  }
   return {
     path,
     suiteVersion: str(record.suiteVersion, "manifest.suiteVersion"),
@@ -427,12 +468,7 @@ function loadManifest(repoRoot: string, qualityDir: string): LoadedManifest {
     provenance: isRecord(record.provenance) ? record.provenance : null,
     consent: isRecord(record.consent) ? record.consent : null,
     judge: isRecord(record.judge) ? record.judge : null,
-    gold: {
-      lineStatusPolicy:
-        goldRaw.lineStatusPolicy === undefined
-          ? "line-exclusive"
-          : oneOf(goldRaw.lineStatusPolicy, GOLD_LINE_STATUS_POLICIES, "manifest.gold.lineStatusPolicy"),
-    },
+    gold: { lineStatusPolicy, lineStatusNote },
   };
 }
 
@@ -869,7 +905,24 @@ const RETRIEVAL_MEAN_METRICS = [
   "hitTokens",
 ] as const;
 
-async function runRetrievalSuite(repoRoot: string, suite: SuiteConfig, goldPolicy: GoldLineStatusPolicy): Promise<SuiteRun> {
+/** Number of `search.backend_fallback` audit rows in the isolated eval store.
+ *  A fallback means the fts5 attempt threw and the lexical backend answered:
+ *  without this count an fts5 A/B could report lexical results as fts5 ones. */
+async function countBackendFallbacks(root: string): Promise<number> {
+  const index = await Index.create(indexDb(root));
+  try {
+    return index.auditRecent(10_000).filter((row) => row.action === "search.backend_fallback").length;
+  } finally {
+    index.close();
+  }
+}
+
+async function runRetrievalSuite(
+  repoRoot: string,
+  suite: SuiteConfig,
+  goldPolicy: GoldLineStatusPolicy,
+  backend: SearchBackendKind,
+): Promise<SuiteRun> {
   if (suite.workspace === null || suite.gold === null) throw new HarnessError(2, `suite ${suite.id} needs workspace + gold paths`);
   const workspace = loadWorkspaceFixture(suite.workspace, "workspace fixture");
   const queries = readJsonlFile(suite.gold, "retrieval gold").map((row, index) => parseGoldQuery(row, index));
@@ -886,6 +939,15 @@ async function runRetrievalSuite(repoRoot: string, suite: SuiteConfig, goldPolic
   try {
     ensureLayout(root);
     for (const file of workspace.files) writeWorkspaceText(root, file.rel, file.content);
+    // fts5 builds its derived index lazily on the first search. Build it up
+    // front so the build is measured exactly once and stays out of the shared
+    // latency percentiles: an A/B must compare retrieval, not one cold call.
+    let indexBuildMs = 0;
+    if (backend === "fts5") {
+      const buildStarted = performance.now();
+      await refreshSearchIndex(root);
+      indexBuildMs = Math.round(performance.now() - buildStarted);
+    }
     const summaryTokens = estimateTokens(renderStaticContext(root));
     let sanitizedMarkerCount = 0;
     for (const line of validated.injectionLines) if (!sanitizeForInjection(line).safe) sanitizedMarkerCount += 1;
@@ -894,7 +956,7 @@ async function runRetrievalSuite(repoRoot: string, suite: SuiteConfig, goldPolic
       const labels = new Map<string, GoldHit>();
       for (const hit of query.hits) labels.set(labelKey(hit.rel, hit.line), hit);
       const started = performance.now();
-      const result = await searchMemory(root, query.query, suite.topK, { trackUsage: false });
+      const result = await searchMemory(root, query.query, suite.topK, { trackUsage: false, backend });
       latencies.push(performance.now() - started);
       const unit: Record<string, number> = { __split: query.split === "holdout" ? 1 : 0 };
       const leaks: string[] = [];
@@ -947,6 +1009,14 @@ async function runRetrievalSuite(repoRoot: string, suite: SuiteConfig, goldPolic
       });
     }
 
+    // B5 A/B only: the fallback count keeps an fts5 report honest (a fallback
+    // answers from lexical), and the measured build stays out of the shared
+    // latency percentiles. The default lexical run adds neither key, so its
+    // report and baseline comparison remain byte-for-byte the reference one.
+    const backendMetrics: Record<string, number> =
+      backend === "fts5"
+        ? { searchIndexBuildMs: indexBuildMs, searchBackendFallbacks: await countBackendFallbacks(root) }
+        : {};
     const metrics: Record<string, number> = {
       recallAt5: meanOf(units, "recallAt5", null) ?? 0,
       mrrAt5: meanOf(units, "mrrAt5", null) ?? 0,
@@ -969,6 +1039,7 @@ async function runRetrievalSuite(repoRoot: string, suite: SuiteConfig, goldPolic
       queriesTotal: queries.length,
       queriesHoldout: queries.filter((query) => query.split === "holdout").length,
       searchCalls: queries.length,
+      ...backendMetrics,
     };
     const bySplit: Record<Split, Record<string, number>> = { train: {}, holdout: {} };
     for (const split of SPLITS) {
@@ -991,7 +1062,7 @@ async function runRetrievalSuite(repoRoot: string, suite: SuiteConfig, goldPolic
       details,
       metrics,
       bySplit,
-      extra: { queryKinds, synthetic: workspace.provenance },
+      extra: { queryKinds, synthetic: workspace.provenance, ...(backend === "fts5" ? { backend } : {}) },
       provenance: workspace.provenance,
     };
   } finally {
@@ -1011,7 +1082,7 @@ interface LegacyCase {
   expectRedacted: string[];
 }
 
-async function runLegacySuite(repoRoot: string, suite: SuiteConfig): Promise<SuiteRun> {
+async function runLegacySuite(repoRoot: string, suite: SuiteConfig, backend: SearchBackendKind): Promise<SuiteRun> {
   if (suite.legacyFixture === null) throw new HarnessError(2, `suite ${suite.id} needs a fixture path`);
   const display = "legacy retrieval fixture";
   const record = obj(readJsonFile(suite.legacyFixture, display), display);
@@ -1047,7 +1118,7 @@ async function runLegacySuite(repoRoot: string, suite: SuiteConfig): Promise<Sui
     let redactionCases = 0;
     let redactionPassed = 0;
     for (const testCase of cases) {
-      const result = await searchMemory(root, testCase.query, suite.topK, { trackUsage: false });
+      const result = await searchMemory(root, testCase.query, suite.topK, { trackUsage: false, backend });
       const matched = result.hits.some((hit) => hit.rel === testCase.expectedRel);
       const blockedOk = testCase.expectBlocked ? result.blocked > 0 && !result.hits.some((hit) => hit.content.includes(testCase.unsafeMarker)) : true;
       const redactionTargets = testCase.expectRedacted;
@@ -1220,9 +1291,14 @@ function runExtractionSuite(repoRoot: string, suite: SuiteConfig): SuiteRun {
   };
 }
 
-async function runSuite(repoRoot: string, suite: SuiteConfig, goldPolicy: GoldLineStatusPolicy): Promise<SuiteRun> {
-  if (suite.kind === "retrieval") return runRetrievalSuite(repoRoot, suite, goldPolicy);
-  if (suite.kind === "legacy-retrieval") return runLegacySuite(repoRoot, suite);
+async function runSuite(
+  repoRoot: string,
+  suite: SuiteConfig,
+  goldPolicy: GoldLineStatusPolicy,
+  backend: SearchBackendKind,
+): Promise<SuiteRun> {
+  if (suite.kind === "retrieval") return runRetrievalSuite(repoRoot, suite, goldPolicy, backend);
+  if (suite.kind === "legacy-retrieval") return runLegacySuite(repoRoot, suite, backend);
   return runExtractionSuite(repoRoot, suite);
 }
 
@@ -1663,7 +1739,7 @@ async function runSelectedSuites(repoRoot: string, manifest: LoadedManifest, opt
   for (const id of requested) {
     const suiteConfig = manifest.suites[id];
     if (suiteConfig === undefined) throw new HarnessError(2, `unknown suite: ${id} (available: ${Object.keys(manifest.suites).join(", ")})`);
-    const run = await runSuite(repoRoot, suiteConfig, manifest.gold.lineStatusPolicy);
+    const run = await runSuite(repoRoot, suiteConfig, manifest.gold.lineStatusPolicy, options.backend);
     const baseline = resolveBaseline(repoRoot, suiteConfig, options, requested.length);
     const thresholds = buildThresholdResults(run, suiteConfig.thresholds);
     if (options.updateBaseline) {

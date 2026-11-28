@@ -1095,6 +1095,9 @@ function scanPrivacy(text: string): string[] {
     { label: "home-path", pattern: /\/root(?=[/\s"'\u0060)\]},;:]|$)/ },
     { label: "home-path", pattern: /\/home\/[A-Za-z0-9._-]+/ },
     { label: "home-path", pattern: /\/Users\/[A-Za-z0-9._-]+/ },
+    // Windows profile paths (`C:\Users\alice`). JSON scan targets escape the
+    // separator (`C:\\Users\\alice`), so one or two backslashes are accepted.
+    { label: "windows-home-path", pattern: /[A-Za-z]:\\{1,2}Users\\{1,2}[\p{L}\p{N}._-]+/u },
     { label: "email", pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/ },
     { label: "session-id", pattern: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i },
     { label: "prompt-user", pattern: /(?<![\w.<])[A-Za-z][A-Za-z0-9._-]{1,31}@[A-Za-z][A-Za-z0-9-]{1,63}\b/ },
@@ -1109,6 +1112,22 @@ function scanPrivacy(text: string): string[] {
   }
   if (redactSecrets(masked).redacted) flags.push("secret-like");
   return [...new Set(flags)];
+}
+
+/** JSON metadata surface of fixtures/workspace.json: the whole workspace object
+ *  with every doc's `content` blanked. Scanning the full object instead of a
+ *  hand-picked field list means a path/secret pasted into a field the schema
+ *  does not know yet — a future top-level key, a new provenance entry, an
+ *  unknown per-doc attribute or a doc `rel` — fails closed. Blanking
+ *  `content` keeps the evidence text out of this target (it is scanned
+ *  separately as the concatenated docs), so nothing is scanned twice and the
+ *  metadata target stays tiny (about 1.4 KB on the committed fixture). */
+function workspaceMetadataText(workspace: Record<string, unknown>): string {
+  if (!Array.isArray(workspace.files)) return JSON.stringify(workspace);
+  return JSON.stringify({
+    ...workspace,
+    files: workspace.files.map((file) => (isRecord(file) ? { ...file, content: "" } : file)),
+  });
 }
 
 function candidatesReport(sessionRoot: string, context: RedactionContext): void {
@@ -1270,18 +1289,14 @@ function verify(qualityDir: string): number {
   // Every surface that carries evidence text is scanned: the workspace only
   // mirrors the lines that ranking kept, while sessions/*.json still holds the
   // (de-identified) lines dropped from the workspace by de-duplication/caps.
-  // The workspace JSON metadata (schema/suite/provenance + doc rel names) is a
-  // separate surface from the concatenated file contents and is scanned too,
-  // so a path/secret pasted into e.g. provenance.workspaceLabel fails closed.
-  const workspaceMetadata = JSON.stringify({
-    schemaVersion: workspace.schemaVersion,
-    suite: workspace.suite,
-    provenance: workspace.provenance,
-    files: rels,
-  });
+  // The workspace JSON metadata is a separate surface from the concatenated
+  // file contents. The whole object is scanned with every doc `content`
+  // blanked (workspaceMetadataText), not a hand-picked field list, so a
+  // path/secret pasted into any current or future field fails closed. The
+  // stable `#metadata` label keeps the verify report/tests readable.
   const scanTargets: Array<[string, string]> = [
     ["fixtures/workspace.json", workspaceText],
-    ["fixtures/workspace.json#metadata", workspaceMetadata],
+    ["fixtures/workspace.json#metadata", workspaceMetadataText(workspace)],
   ];
   const sessionsDir = join(qualityDir, "sessions");
   for (const name of readdirSync(sessionsDir).sort()) {

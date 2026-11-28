@@ -39,7 +39,11 @@
  *   Under the append lock such a tail (no trailing "\n") is truncated back to
  *   the last newline before the next event is chained, and the repair itself is
  *   recorded as `security.repaired`. A complete but invalid line is never
- *   rewritten: it may be tampering and stays visible to verification.
+ *   rewritten: it may be tampering and stays visible to verification. The
+ *   explicit head repair runs the same torn-tail repair under the same lock
+ *   before it rebuilds the head, so an operator can heal that crash artifact
+ *   instead of seeing it reported as a broken chain; it still refuses (and
+ *   writes nothing) when the COMPLETE lines do not verify.
  * - A known limitation: an attacker who can rewrite the whole ledger can also
  *   rewrite a valid chain. The chain is evidence integrity against accidental /
  *   partial tampering and pruning, not an HMAC anchored outside the store.
@@ -233,6 +237,11 @@ export interface SecurityLedgerHeadRepairResult {
   ok: boolean;
   /** True when a `security.repaired` event was appended and the head rebuilt. */
   repaired: boolean;
+  /** True when a torn (not newline-terminated) tail was truncated and anchored
+   *  as `security.repaired` by this call before the head was rebuilt. Only the
+   *  crash artifact is truncated: a complete but invalid line is never treated
+   *  as a torn tail and is never truncated. */
+  tornTailRepaired: boolean;
   /** The checkpoint reason that was repaired (null when nothing needed it). */
   reason: SecurityLedgerCheckpointReason | null;
   /** `verifySecurityLedger().checkpoint` BEFORE the repair. */
@@ -446,17 +455,22 @@ function parseEventLine(line: string): SecurityEvent | null {
   };
 }
 
-function readFileEvents(path: string): { events: SecurityEvent[]; errors: string[]; unreadable: boolean } {
-  let text: string;
+/** Read one ledger file as text; a failure is reduced to its class because the
+ *  message can reach the model-facing status JSON (see {@link fsFailureCategory}). */
+function readLedgerText(path: string): { text: string; error?: string } {
   try {
-    text = readFileSync(path, "utf8");
+    return { text: readFileSync(path, "utf8") };
   } catch (err) {
-    return { events: [], errors: [`cannot read security ledger file: ${fsFailureCategory(err)}`], unreadable: true };
+    return { text: "", error: `cannot read security ledger file: ${fsFailureCategory(err)}` };
   }
+}
+
+/** Parse the COMPLETE lines of one ledger file: unparseable lines are reported
+ *  (tamper evidence readers skip) and skipped; line numbers are 1-based. */
+function parseEventText(text: string): { events: SecurityEvent[]; errors: string[] } {
   const events: SecurityEvent[] = [];
   const errors: string[] = [];
-  const lines = text.split("\n");
-  for (const [index, line] of lines.entries()) {
+  for (const [index, line] of text.split("\n").entries()) {
     if (!line.trim()) {
       continue;
     }
@@ -467,7 +481,15 @@ function readFileEvents(path: string): { events: SecurityEvent[]; errors: string
     }
     events.push(event);
   }
-  return { events, errors, unreadable: false };
+  return { events, errors };
+}
+
+function readFileEvents(path: string): { events: SecurityEvent[]; errors: string[]; unreadable: boolean } {
+  const read = readLedgerText(path);
+  if (read.error !== undefined) {
+    return { events: [], errors: [read.error], unreadable: true };
+  }
+  return { ...parseEventText(read.text), unreadable: false };
 }
 
 /** Read every event of the store's ledger, oldest first. `unreadable` marks
@@ -677,6 +699,23 @@ function headRepairDetail(comparison: SecurityLedgerCheckpoint, actor: string): 
     .slice(0, SECURITY_LEDGER_MAX_DETAIL_CHARS);
 }
 
+/** True when the file's last byte is not "\n": a crash landed between the
+ *  write() of a line and its trailing newline. Read-only — an intact file is
+ *  never opened for writing, so a read-only older ledger file does not block
+ *  appends to a newer one. */
+function isTornTail(file: LedgerFile): boolean {
+  if (file.size === 0) {
+    return false;
+  }
+  const fd = openSync(file.path, "r");
+  try {
+    const last = Buffer.allocUnsafe(1);
+    return readSync(fd, last, 0, 1, file.size - 1) === 1 && last[0] !== 0x0a;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Truncate a torn last line (one that does not end in "\n") and return how many
  * bytes were dropped; `null` means the file already ends with a newline.
@@ -685,20 +724,7 @@ function headRepairDetail(comparison: SecurityLedgerCheckpoint, actor: string): 
  * under the append lock, before the chain head is read for the new event.
  */
 function repairTornTail(file: LedgerFile): number | null {
-  if (file.size === 0) {
-    return null;
-  }
-  // Check the tail read-only first: an intact file is never opened for writing,
-  // so a read-only older ledger file does not block appends to a newer one.
-  let torn = false;
-  const readFd = openSync(file.path, "r");
-  try {
-    const last = Buffer.allocUnsafe(1);
-    torn = readSync(readFd, last, 0, 1, file.size - 1) === 1 && last[0] !== 0x0a;
-  } finally {
-    closeSync(readFd);
-  }
-  if (!torn) {
+  if (!isTornTail(file)) {
     return null;
   }
   const fd = openSync(file.path, "r+");
@@ -992,6 +1018,76 @@ export function recordSecurityEvent(root: string, input: RecordSecurityEventInpu
   }
 }
 
+/** Read-only view of the ledger for the explicit head repair: the COMPLETE
+ *  lines are chain-checked and compared with the head checkpoint while a torn
+ *  (not newline-terminated) tail is only collected for truncation — nothing is
+ *  written here. That keeps the documented refusal honest: a complete but
+ *  invalid line (bad hash/prevHash/seq, or unparseable) refuses the repair with
+ *  the ledger and the head byte-identical, whereas the crash artifact on the
+ *  tail is repairable. The returned checkpoint is exactly what verification
+ *  reports once the torn tails are truncated. */
+function scanLedgerForRepair(root: string): {
+  /** Torn tails found, in file order (oldest month first). */
+  torn: LedgerFile[];
+  /** Parse/chain/read problems in the COMPLETE lines; empty means they verify. */
+  errors: string[];
+  /** Complete events that survive the truncation. */
+  count: number;
+  last: SecurityEvent | null;
+  /** Head checkpoint compared with the surviving chain. */
+  checkpoint: SecurityLedgerCheckpoint;
+} {
+  const listed = ledgerFiles(root);
+  const headCheckpoint = readHeadCheckpoint(root);
+  if (listed.error !== undefined) {
+    return {
+      torn: [],
+      errors: [listed.error],
+      count: 0,
+      last: null,
+      checkpoint: compareHeadCheckpoint(
+        headCheckpoint,
+        { seq: 0, hash: SECURITY_LEDGER_GENESIS, count: 0 },
+        null,
+        listed.error,
+      ),
+    };
+  }
+  const checkpointSeq = headCheckpoint.head?.seq ?? -1;
+  const walk = newChainWalk();
+  const torn: LedgerFile[] = [];
+  const errors: string[] = [];
+  for (const file of listed.files) {
+    const read = readLedgerText(file.path);
+    if (read.error !== undefined) {
+      errors.push(`${file.name}: ${read.error}`);
+      continue;
+    }
+    let { text } = read;
+    // Only a missing trailing newline is the crash artifact this path may
+    // truncate; every complete line — whatever it contains — stays on disk.
+    if (text.length > 0 && !text.endsWith("\n")) {
+      torn.push(file);
+      text = text.slice(0, text.lastIndexOf("\n") + 1);
+    }
+    const parsed = parseEventText(text);
+    errors.push(...parsed.errors.map((error) => `${file.name}: ${error}`));
+    errors.push(...walkChain(file.name, parsed.events, walk, checkpointSeq));
+  }
+  const actual: SecurityLedgerHeadClaim = {
+    seq: walk.last?.seq ?? 0,
+    hash: walk.last?.hash ?? SECURITY_LEDGER_GENESIS,
+    count: walk.count,
+  };
+  return {
+    torn,
+    errors,
+    count: walk.count,
+    last: walk.last,
+    checkpoint: compareHeadCheckpoint(headCheckpoint, actual, walk.hashAtCheckpointSeq),
+  };
+}
+
 /**
  * Explicitly rebuild `state/security-head.json` from the ledger files — the
  * operator recovery path for the head states `security verify` reports but never
@@ -999,21 +1095,31 @@ export function recordSecurityEvent(root: string, input: RecordSecurityEventInpu
  * an explicit repair also re-baselines a recoverable `head-behind` window).
  *
  * Runs under the SAME append lock as `recordSecurityEvent`, so a rebuild cannot
- * interleave with (or be clobbered by) a concurrent append. The chain is
- * verified first and a BROKEN chain is refused without writing anything: the
- * evidence may be tampered, and rebuilding the head of a broken ledger would
+ * interleave with (or be clobbered by) a concurrent append. The COMPLETE lines
+ * are chain-checked first: a ledger whose complete lines are broken (edited,
+ * deleted, duplicated or unparseable events — potential tampering) is refused
+ * WITHOUT writing anything, because rebuilding the head of a broken ledger would
  * launder that damage into a healthy checkpoint.
  *
- * On success the rebuild is anchored in the chain itself: a `security.repaired`
- * event (`ns=state/security-head.json`, detail = reason + previous/expected/
- * actual seq+count+hash) is appended and the new head points at that event, so
- * `verifySecurityLedger` is fully healthy again AND the mismatch stays visible.
- * An empty ledger is re-baselined from the zero head (seq 0 / genesis), exactly
- * like the state before the first append.
+ * A torn tail (a last line without its trailing "\n") is the one crash artifact
+ * this path may truncate: like the append path, it is truncated back to the last
+ * newline under the same lock and anchored as `security.repaired` (file name and
+ * dropped bytes), and only then is the head read/rebuilt. A complete but invalid
+ * line is never a torn tail, so it is never truncated or rewritten.
  *
- * Idempotent: a consistent head is a no-op (`ok:true`, `repaired:false`), so
- * running the CLI twice is safe. Failures are returned, never thrown (the
- * operator sees `ok:false` + `error` and the CLI exits 1).
+ * On success the rebuild is anchored in the chain itself: the repair events are
+ * appended and the new head points at the last one, so `verifySecurityLedger` is
+ * fully healthy again AND what disagreed stays visible. A real head mismatch
+ * (`head-missing`/`head-invalid`/`count|hash|seq-mismatch`/`head-behind`) is
+ * recorded first as a `security.repaired` event (`ns=state/security-head.json`,
+ * detail = reason + previous/expected/actual seq+count+hash + actor); a
+ * consistent head is simply advanced to the torn-tail evidence. An empty ledger
+ * is re-baselined from the zero head (seq 0 / genesis), exactly like the state
+ * before the first append.
+ *
+ * Idempotent: a consistent head with no torn tail is a no-op (`ok:true`,
+ * `repaired:false`), so running the CLI twice is safe. Failures are returned,
+ * never thrown (the operator sees `ok:false` + `error` and the CLI exits 1).
  */
 export function repairSecurityLedgerHead(
   root: string,
@@ -1023,6 +1129,7 @@ export function repairSecurityLedgerHead(
   const refused = (before: SecurityLedgerCheckpoint, error: string): SecurityLedgerHeadRepairResult => ({
     ok: false,
     repaired: false,
+    tornTailRepaired: false,
     reason: null,
     before,
     after: null,
@@ -1045,58 +1152,128 @@ export function repairSecurityLedgerHead(
     );
   }
   try {
-    const verification = verifySecurityLedger(root);
-    if (!verification.ok) {
+    // Read the COMPLETE lines before touching a byte: the surviving chain must
+    // verify first, so a completed-but-invalid line still refuses the repair
+    // untouched (the documented "a broken chain writes nothing" rule) while a
+    // torn tail — the only crash artifact this path may truncate — is collected.
+    const scan = scanLedgerForRepair(root);
+    if (scan.errors.length > 0) {
       return refused(
-        verification.checkpoint,
-        `security ledger chain is broken, refusing to rebuild the head: ${verification.errors.slice(0, 2).join("; ")}`,
+        scan.checkpoint,
+        `security ledger chain is broken, refusing to rebuild the head: ${scan.errors.slice(0, 2).join("; ")}`,
       );
     }
-    if (verification.checkpoint.ok) {
-      return { ok: true, repaired: false, reason: null, before: verification.checkpoint, after: null, event: null, actor };
-    }
-    const actual = verification.checkpoint.actual;
-    const reason = verification.checkpoint.reason ?? "head-missing";
-    if (actual === null) {
-      return refused(verification.checkpoint, "security ledger chain head could not be computed");
-    }
+    // The reason that must stay visible as evidence: a consistent checkpoint is
+    // simply advanced to the torn-tail evidence (nothing disagreed), a real
+    // mismatch keeps its reason and is anchored before the rebuild.
+    const reason = scan.checkpoint.ok ? null : (scan.checkpoint.reason ?? "head-missing");
     const nowAt = new Date().toISOString();
-    const event: SecurityEvent = {
-      v: SECURITY_LEDGER_VERSION,
-      seq: actual.seq + 1,
-      at: nowAt,
-      action: "security.repaired",
-      ns: SECURITY_HEAD_REL,
-      detail: headRepairDetail(verification.checkpoint, actor),
-      prevHash: actual.hash,
-      hash: "",
-    };
-    event.hash = chainHash(event.prevHash, event);
     // Never target a month older than the newest ledger file on disk: the same
     // file-order-equals-chain-order rule the append path enforces.
     const newestStamp = latestLedgerStamp(ledgerFiles(root).files);
     const stamp = newestStamp === "" ? fileStamp(nowAt) : maxStamp(newestStamp, fileStamp(nowAt));
-    let appended = false;
+    const appends: Array<{ event: SecurityEvent; stamp: string }> = [];
+    let seq = scan.last?.seq ?? 0;
+    let prevHash = scan.last?.hash ?? SECURITY_LEDGER_GENESIS;
+    const next = (ns: string, detail: string): SecurityEvent => {
+      seq += 1;
+      const event: SecurityEvent = {
+        v: SECURITY_LEDGER_VERSION,
+        seq,
+        at: nowAt,
+        action: "security.repaired",
+        ns,
+        detail,
+        prevHash,
+        hash: "",
+      };
+      event.hash = chainHash(event.prevHash, event);
+      prevHash = event.hash;
+      appends.push({ event, stamp });
+      return event;
+    };
+    // 1) A torn tail is truncated under the SAME append lock as the append path
+    //    and anchored in the chain, so verification is clean afterwards and the
+    //    dropped bytes stay visible as evidence. A complete line is never a torn
+    //    tail and is never truncated (the preflight above refuses that store).
+    let tornTailRepaired = false;
+    let lastEvent: SecurityEvent | null = null;
     try {
-      appendEventLine(root, event, stamp);
-      appended = true;
+      for (const file of scan.torn) {
+        const droppedBytes = repairTornTail(file);
+        if (droppedBytes === null) {
+          // Gone (or already complete) between the scan and the truncation.
+          continue;
+        }
+        tornTailRepaired = true;
+        lastEvent = next(
+          file.name,
+          `dropped=${String(droppedBytes)}B; torn tail without a trailing newline truncated to the last newline by the explicit head repair`,
+        );
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        repaired: false,
+        tornTailRepaired,
+        reason,
+        before: scan.checkpoint,
+        after: null,
+        event: null,
+        actor,
+        error: `cannot truncate the torn security ledger tail: ${String(err)}`,
+      };
+    }
+    // 2) A real head disagreement is anchored before the rebuild so the repair
+    //    cannot launder it; a head that merely follows the torn-tail evidence is
+    //    rebuilt without a second event (nothing disagreed).
+    if (reason !== null) {
+      lastEvent = next(SECURITY_HEAD_REL, headRepairDetail(scan.checkpoint, actor));
+    }
+    if (lastEvent === null) {
+      // A consistent head with no torn tail: idempotent no-op, nothing written.
+      return { ok: true, repaired: false, tornTailRepaired: false, reason: null, before: scan.checkpoint, after: null, event: null, actor };
+    }
+    let written = 0;
+    try {
+      for (const append of appends) {
+        appendEventLine(root, append.event, append.stamp);
+        written += 1;
+      }
+    } catch (err) {
+      // Only whole event lines are appended (one write per event) and an
+      // already-anchored line stays on disk, so "nothing written" would be a lie.
+      return {
+        ok: false,
+        repaired: false,
+        tornTailRepaired,
+        reason,
+        before: scan.checkpoint,
+        after: null,
+        event: written === 0 ? null : (appends[written - 1]?.event ?? null),
+        actor,
+        error: `cannot append the security ledger repair evidence: ${String(err)}`,
+      };
+    }
+    try {
       writeHeadCheckpoint(root, {
         version: SECURITY_HEAD_VERSION,
-        seq: event.seq,
-        hash: event.hash,
+        seq: lastEvent.seq,
+        hash: lastEvent.hash,
         // Rebuilt from the ledger files, never from the disagreed checkpoint:
-        // the number of events actually on disk after this append.
-        count: actual.count + 1,
+        // the number of events actually on disk after this repair.
+        count: scan.count + appends.length,
         updatedAt: nowAt,
       });
     } catch (err) {
       return {
         ok: false,
         repaired: false,
+        tornTailRepaired,
         reason,
-        before: verification.checkpoint,
+        before: scan.checkpoint,
         after: null,
-        event: appended ? event : null,
+        event: lastEvent,
         actor,
         error: `cannot write the rebuilt security head: ${String(err)}`,
       };
@@ -1110,10 +1287,11 @@ export function repairSecurityLedgerHead(
     return {
       ok: afterOk,
       repaired: afterOk,
+      tornTailRepaired,
       reason,
-      before: verification.checkpoint,
+      before: scan.checkpoint,
       after,
-      event,
+      event: lastEvent,
       actor,
       ...(afterOk ? {} : { error: `head rebuilt but the ledger no longer verifies: ${afterVerification.errors[0] ?? after.reason ?? "unknown"}` }),
     };
@@ -1153,6 +1331,48 @@ export function securityLedgerReadError(root: string): string | null {
   return read.errors[0] ?? "security ledger is unreadable";
 }
 
+/** Mutable cursor for one pass over the ledger's events in file order: the
+ *  expected next `seq`, the hash the next `prevHash` must link, the running
+ *  count/tail, and the first hash seen at the head checkpoint's seq (the
+ *  head-behind prefix proof). */
+interface ChainWalk {
+  expectedSeq: number;
+  prevHash: string;
+  count: number;
+  last: SecurityEvent | null;
+  hashAtCheckpointSeq: string | null;
+}
+
+function newChainWalk(): ChainWalk {
+  return { expectedSeq: 1, prevHash: SECURITY_LEDGER_GENESIS, count: 0, last: null, hashAtCheckpointSeq: null };
+}
+
+/** Check hash, prevHash link and contiguous `seq` for the events of ONE file in
+ *  file order, advancing the cursor so the chain state carries across monthly
+ *  files. Returns every problem instead of stopping at the first. */
+function walkChain(fileName: string, events: SecurityEvent[], walk: ChainWalk, checkpointSeq: number): string[] {
+  const errors: string[] = [];
+  for (const event of events) {
+    walk.count += 1;
+    if (event.seq !== walk.expectedSeq) {
+      errors.push(`${fileName}: seq ${String(event.seq)} does not continue ${String(walk.expectedSeq)}`);
+    }
+    if (event.prevHash !== walk.prevHash) {
+      errors.push(`${fileName}: prevHash of seq ${String(event.seq)} does not link the previous event`);
+    }
+    if (event.hash !== chainHash(event.prevHash, event)) {
+      errors.push(`${fileName}: hash mismatch at seq ${String(event.seq)} (event was modified)`);
+    }
+    if (event.seq === checkpointSeq && walk.hashAtCheckpointSeq === null) {
+      walk.hashAtCheckpointSeq = event.hash;
+    }
+    walk.expectedSeq = event.seq + 1;
+    walk.prevHash = event.hash;
+    walk.last = event;
+  }
+  return errors;
+}
+
 /** Recompute the whole chain: per-event hash, prevHash link and contiguous
  *  sequence numbers. Returns every problem instead of stopping at the first, so
  *  an operator sees the full damage.
@@ -1183,47 +1403,26 @@ export function verifySecurityLedger(root: string): SecurityLedgerVerification {
     };
   }
   const checkpointSeq = headCheckpoint.head?.seq ?? -1;
-  let hashAtCheckpointSeq: string | null = null;
-  let expectedSeq = 1;
-  let prevHash = SECURITY_LEDGER_GENESIS;
-  let count = 0;
-  let last: SecurityEvent | null = null;
+  const walk = newChainWalk();
   for (const file of listed.files) {
     const read = readFileEvents(file.path);
     for (const error of read.errors) {
       errors.push(`${file.name}: ${error}`);
     }
-    for (const event of read.events) {
-      count += 1;
-      if (event.seq !== expectedSeq) {
-        errors.push(`${file.name}: seq ${String(event.seq)} does not continue ${String(expectedSeq)}`);
-      }
-      if (event.prevHash !== prevHash) {
-        errors.push(`${file.name}: prevHash of seq ${String(event.seq)} does not link the previous event`);
-      }
-      if (event.hash !== chainHash(event.prevHash, event)) {
-        errors.push(`${file.name}: hash mismatch at seq ${String(event.seq)} (event was modified)`);
-      }
-      if (event.seq === checkpointSeq && hashAtCheckpointSeq === null) {
-        hashAtCheckpointSeq = event.hash;
-      }
-      expectedSeq = event.seq + 1;
-      prevHash = event.hash;
-      last = event;
-    }
+    errors.push(...walkChain(file.name, read.events, walk, checkpointSeq));
   }
   const actual: SecurityLedgerHeadClaim = {
-    seq: last?.seq ?? 0,
-    hash: last?.hash ?? SECURITY_LEDGER_GENESIS,
-    count,
+    seq: walk.last?.seq ?? 0,
+    hash: walk.last?.hash ?? SECURITY_LEDGER_GENESIS,
+    count: walk.count,
   };
   return {
     ok: errors.length === 0,
-    count,
+    count: walk.count,
     files,
-    last,
+    last: walk.last,
     errors,
-    checkpoint: compareHeadCheckpoint(headCheckpoint, actual, hashAtCheckpointSeq),
+    checkpoint: compareHeadCheckpoint(headCheckpoint, actual, walk.hashAtCheckpointSeq),
   };
 }
 

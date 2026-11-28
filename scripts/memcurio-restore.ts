@@ -705,7 +705,12 @@ function printSecurityRepair(result: SecurityLedgerHeadRepairResult): void {
     console.log("security ledger head repair: nothing to do (chain verified, checkpoint consistent)");
     return;
   }
-  console.log(`security ledger head repair applied (reason=${result.reason ?? "unknown"})`);
+  console.log(
+    `security ledger head repair applied (reason=${result.reason ?? (result.tornTailRepaired ? "torn-tail repair only" : "unknown")})`,
+  );
+  if (result.tornTailRepaired) {
+    console.log("  torn tail   repaired before the rebuild (see the security.repaired evidence)");
+  }
   console.log(`  before      ${claim(result.before.expected)} (recorded); actual was ${claim(result.before.actual)}`);
   if (result.after !== null) {
     console.log(`  after       ${claim(result.after.expected)} (checkpoint ${result.after.ok ? "ok" : "STILL BAD"})`);

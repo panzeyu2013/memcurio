@@ -43,10 +43,11 @@
 
 ## 记忆引擎 / 数据面残余
 
-- **安全账本的行级修复仍然没有**：head 的显式重建（`security verify --repair-head --confirm`）只让 head 与现存账本一致，不碰账本行；崩溃留下的无尾换行残尾仍只在下次 append 时被 `repairTornTail` 截断，完整但 hash 错的行只被 `verifySecurityLedger` 报告、绝不重写。判定篡改语义时仍只能看 verify 输出。
+- **安全账本的完整非法行仍无修复**：残尾已由下一次 append 或显式 `--repair-head` 截断并记 `security.repaired`，但完整但 hash/prevHash 错的行只被 `verifySecurityLedger` 报告、绝不重写。判定篡改语义时仍只能看 verify 输出。
 - **安全账本 head 的信任边界**：head 与账本同受 store 写权限约束（非 HMAC）——能写 store 者可重写链与 head；显式修复不改变这一点（它只能对齐现存账本，找不回被删事件），把 `state/security/` 与 `state/security-head.json` 一起删掉后 verify 仍把 store 当作「从未写过账本」的健康空账本（`present:false`/`ok:true`），本地不可检测。要抗整体删除只能把账本外送/外部锚定（当前无产品内入口）。
 - **`memory_cite` 的查询期结构错误仍会抛**：`api.integrationRead`/`integrationContext` 的查询期降级（EISDIR 等）不覆盖 cite；插件 handler 在 `integrationCite` 之前先跑 `resolveCitationUsage`/`collectUsageRefs`，这步不在降级路径里（例如 `MEMORY.md` 被换成目录时仍可能抛给模型）。另外 `memory_cite` 的工具输出固定为 `{counted, degraded}`、不带 api 的 `reason`（recovery 分支刻意保持精确形状）。
 - **FTS 后端的预览路径**：`searchBackend` 只作用于模型 `memory_search`；工作台 `services/memory.search`、注入模拟器 `services/inject.simulate` 与 `Adapter.buildDynamicContext` 调 `searchMemory` 时不传 backend，切到 fts5 后这些面仍预览 lexical 结果。要么把 live 设置透传到预览，要么在 UI 标明预览为 lexical。
+- **FTS5 转正（默认后端切换）未执行**：A/B 与判定见 [fts-preview-eval.md](fts-preview-eval.md)。v2 上检索质量与安全/弃答/固定项指标与 lexical 持平、无 fallback、索引构建轻量（十几毫秒；小语料上延迟差异不构成证据），质量门槛已达标；但单操作者小语料不足以证明大语料收益与 ASCII 子串召回不回归，切默认会让 `eval:retrieval:v2` 因 `hitTokens` 均值偏移立即红（baseline 需按 fts5 重 bless），且预览面仍走 lexical。转正需独立变更：大语料 A/B、按 fts5 重 bless baseline、预览透传。
 - **v12 自愈路径与迁移锁**：只有 v11→v12 首次迁移取 `state/migration.lock`；已 v12 store 缺对象（降级/手工 DROP）时 lost 集合在事务外计算、重建分支不加锁，并发窗口未覆盖 [推演]。
 - **安全账本无大小上限/动作覆盖**：`state/security/ledger-<yyyy-mm>.jsonl` 只增不删、无轮转（轮转/外送只能复制，见 operations）；`SECURITY_EVENT_ACTIONS` 未覆盖 `warn.promptware`/`recovery.conflict*`/`store_gc` 等诊断动作。
 - **notes 配额回收**：notes 目录硬配额按实际文件计，applied/revoked 墓碑文件仍占额（终身单向）；配额打满后只有手工删除，没有产品内回收入口。

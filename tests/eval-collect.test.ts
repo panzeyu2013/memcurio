@@ -88,6 +88,32 @@ function copyQualityDirForHarness(prefix: string): { dir: string; outDir: string
   return { dir, outDir: join(root, "out") };
 }
 
+interface PatchedVerify {
+  status: number | null;
+  failures: string;
+  scanned: string[];
+}
+
+/** Copy the committed fixture, let `patch` mutate the copied
+ *  fixtures/workspace.json object (unknown fields included), then run `verify`
+ *  over the copy and return the exit status plus the aggregated failures. */
+function verifyPatchedWorkspace(prefix: string, patch: (workspace: Record<string, unknown>) => void): PatchedVerify {
+  const copyDir = join(temp.root(prefix), "v2");
+  cpSync(qualityDir, copyDir, { recursive: true });
+  const workspacePath = join(copyDir, "fixtures", "workspace.json");
+  const workspace = asRecord(readJson(workspacePath), "workspace");
+  patch(workspace);
+  writeFileSync(workspacePath, JSON.stringify(workspace, null, 2) + "\n");
+  const result = runScript(collectorScript, ["verify", "--out", copyDir]);
+  if (result.stdout.trim() === "") throw new Error("verify emitted no report (exit " + String(result.status) + "): " + result.stderr);
+  const report = asRecord(JSON.parse(result.stdout) as unknown, "verify report");
+  return {
+    status: result.status,
+    failures: asArray(report.failures, "failures").join("\n"),
+    scanned: asArray(asRecord(report.privacy, "privacy").scanned, "privacy.scanned").map((rel) => asString(rel, "scanned")),
+  };
+}
+
 /** Re-introduce the historical gold conflict (q021 labelling the superseded
  *  retention line as a current answer) in a copied fixture. */
 function reintroduceRetentionLineConflict(copyDir: string): void {
@@ -534,6 +560,57 @@ describe("committed eval/quality/v2 fixture", () => {
     expect(failures).toContain("api-key");
   });
 
+  test("verify scans every workspace.json field, including fields the schema does not know (exit 1)", () => {
+    // Sanity: an unpatched copy verifies green, so every failure below is
+    // caused by the injected field alone.
+    const clean = verifyPatchedWorkspace("memcurio-eval-field-scan-clean-", () => {});
+    expect(clean.status).toBe(0);
+    expect(clean.failures).toBe("");
+    expect(clean.scanned).toContain("fixtures/workspace.json#metadata");
+
+    // Unknown TOP-LEVEL field: the old hand-picked metadata target
+    // (schemaVersion/suite/provenance/doc rels) dropped it silently.
+    const topLevel = verifyPatchedWorkspace("memcurio-eval-field-scan-top-", (workspace) => {
+      workspace.captureSourcePath = "/root/private/notes.txt";
+    });
+    expect(topLevel.status).toBe(1);
+    expect(topLevel.failures).toContain("privacy scan failed for fixtures/workspace.json#metadata");
+    expect(topLevel.failures).toContain("home-path");
+
+    // Unknown field on a docs entry (files[]): also dropped by the old scan,
+    // which kept only the rel. Covers a Windows profile path plus the secret
+    // shapes the scan promises to catch in any future field.
+    const docField = verifyPatchedWorkspace("memcurio-eval-field-scan-doc-", (workspace) => {
+      const doc = asRecord(asArray(workspace.files, "files")[0], "file");
+      doc.captureDocsSource = "C:\\Users\\operator\\AppData\\notes.txt -----BEGIN RSA PRIVATE KEY----- Bearer eyJhbGciOiJIUzI1NiJ9payloadsignature12345";
+    });
+    expect(docField.status).toBe(1);
+    expect(docField.failures).toContain("privacy scan failed for fixtures/workspace.json#metadata");
+    for (const flag of ["windows-home-path", "private-key", "bearer-token"]) expect(docField.failures).toContain(flag);
+
+    // A leak in a docs rel itself: the full-object scan keeps that guarantee
+    // without a hand-built field list that future edits can drift from.
+    const relLeak = verifyPatchedWorkspace("memcurio-eval-field-scan-rel-", (workspace) => {
+      const files = asArray(workspace.files, "files").map((rawFile) => asRecord(rawFile, "file"));
+      const rollout = files.find((file) => file.rel === "rollout_summaries/s01-upstream-rc5-audit.md");
+      if (rollout === undefined) throw new Error("copied workspace is missing the s01 rollout");
+      rollout.rel = "rollout_summaries/leaked-/root/notes.md";
+    });
+    expect(relLeak.status).toBe(1);
+    expect(relLeak.failures).toContain("privacy scan failed for fixtures/workspace.json#metadata");
+    expect(relLeak.failures).toContain("home-path");
+
+    // The metadata target never re-scans doc contents: a leak that lives only
+    // inside `content` fails the contents target, not #metadata.
+    const contentLeak = verifyPatchedWorkspace("memcurio-eval-field-scan-content-", (workspace) => {
+      const doc = asRecord(asArray(workspace.files, "files")[0], "file");
+      doc.content = asString(doc.content, "content") + " leaked /root/private/notes.txt\n";
+    });
+    expect(contentLeak.status).toBe(1);
+    expect(contentLeak.failures).toContain("privacy scan failed for fixtures/workspace.json: home-path");
+    expect(contentLeak.failures).not.toContain("privacy scan failed for fixtures/workspace.json#metadata");
+  });
+
   test("build still rejects a duplicate non-canonical flag-shaped line (exit 2)", () => {
     const copyDir = join(temp.root("memcurio-eval-dup-flag-"), "v2");
     cpSync(qualityDir, copyDir, { recursive: true });
@@ -801,6 +878,7 @@ describe("v2 deterministic harness", () => {
     const manifestPath = join(copy.dir, "manifest.json");
     const manifest = asRecord(readJson(manifestPath), "manifest");
     asRecord(manifest.gold, "manifest.gold").lineStatusPolicy = "per-query";
+    asRecord(manifest.gold, "manifest.gold").lineStatusNote = "fixture documents why one line is labelled current and stale";
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
     // The mixed-status gold no longer matches the committed baseline hash, so
     // drift is allowed; the point is that validation no longer rejects it.

@@ -8,6 +8,7 @@ import { createTempRoots } from "./support/temp.js";
 const repoRoot = join(import.meta.dir, "..");
 const harnessScript = join(repoRoot, "scripts", "eval-retrieval.ts");
 const qualityDir = join(repoRoot, "evals", "quality", "v1");
+const qualityDirV2 = join(repoRoot, "evals", "quality", "v2");
 const temp = createTempRoots();
 
 afterAll(() => {
@@ -31,6 +32,7 @@ interface ReportSuite {
   kind: string;
   status: string;
   metrics: Record<string, number>;
+  extra: Record<string, unknown>;
   units: Record<string, Record<string, number>>;
   comparisons: Array<{ metric: string; scope: string; delta: number; regressed: boolean }>;
   thresholds: Array<{ metric: string; value: number | null }>;
@@ -332,5 +334,95 @@ describe("eval-retrieval harness", () => {
       }
     }
     expect(facts).toBe(40);
+  });
+});
+
+/** Isolated quality dir holding only a mutated copy of the committed v2
+ *  manifest. The harness resolves suite paths against the repo root, so the
+ *  copied manifest points at the committed fixture files and only the gold
+ *  policy under test differs. */
+function v2ManifestDir(prefix: string, patch: (gold: Record<string, unknown>) => void): string {
+  const dir = temp.root(prefix);
+  const manifest = asRecord(JSON.parse(readFileSync(join(qualityDirV2, "manifest.json"), "utf8")) as unknown, "manifest");
+  for (const rawSuite of Object.values(asRecord(manifest.suites, "manifest.suites"))) {
+    const suite = asRecord(rawSuite, "suite");
+    for (const field of ["workspace", "gold", "baseline"] as const) {
+      const value = suite[field];
+      if (typeof value === "string") suite[field] = join(repoRoot, value);
+    }
+  }
+  patch(asRecord(manifest.gold, "manifest.gold"));
+  writeFileSync(join(dir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  return dir;
+}
+
+describe("gold line-status policy", () => {
+  test("rejects an unknown lineStatusPolicy (exit 2)", () => {
+    const dir = v2ManifestDir("memcurio-eval-line-policy-invalid-", (gold) => {
+      gold.lineStatusPolicy = "mixed";
+    });
+    const result = runHarness(["--quality-dir", dir, "--suite", "retrieval-v2", "--out", join(dir, "out")]);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("manifest.gold.lineStatusPolicy must be one of line-exclusive|per-query");
+  });
+
+  test("per-query without a non-empty lineStatusNote is refused (exit 2)", () => {
+    const missing = v2ManifestDir("memcurio-eval-line-policy-missing-", (gold) => {
+      gold.lineStatusPolicy = "per-query";
+    });
+    const missingRun = runHarness(["--quality-dir", missing, "--suite", "retrieval-v2", "--out", join(missing, "out")]);
+    expect(missingRun.status).toBe(2);
+    expect(missingRun.stderr).toContain("lineStatusNote");
+    const blank = v2ManifestDir("memcurio-eval-line-policy-blank-", (gold) => {
+      gold.lineStatusPolicy = "per-query";
+      gold.lineStatusNote = "   ";
+    });
+    const blankRun = runHarness(["--quality-dir", blank, "--suite", "retrieval-v2", "--out", join(blank, "out")]);
+    expect(blankRun.status).toBe(2);
+    expect(blankRun.stderr).toContain("lineStatusNote");
+  });
+
+  test("per-query with a documented lineStatusNote runs (the escape hatch stays usable)", () => {
+    const dir = v2ManifestDir("memcurio-eval-line-policy-ok-", (gold) => {
+      gold.lineStatusPolicy = "per-query";
+      gold.lineStatusNote = "fixture documents why one line carries both a current and a stale label";
+    });
+    const result = runHarness(["--quality-dir", dir, "--suite", "retrieval-v2", "--out", join(dir, "out")]);
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(readReport(join(dir, "out")).status).toBe("pass");
+  });
+});
+
+describe("--backend A/B switch", () => {
+  test("--update-baseline refuses the fts5 backend (exit 2)", () => {
+    const dir = temp.root("memcurio-eval-backend-baseline-");
+    const result = runHarness([
+      "--suite",
+      "legacy-retrieval-v1",
+      "--backend",
+      "fts5",
+      "--update-baseline",
+      "--baseline",
+      join(dir, "baseline.json"),
+      "--out",
+      join(dir, "out"),
+    ]);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("--backend fts5");
+    expect(existsSync(join(dir, "baseline.json"))).toBe(false);
+  });
+
+  test("--backend fts5 answers the committed suites through the index backend", () => {
+    const outDir = join(temp.root("memcurio-eval-fts5-"), "report");
+    const result = runHarness(["--suite", "retrieval-v1", "--backend", "fts5", "--no-gate", "--quiet", "--out", outDir]);
+    expect(result.status).toBe(0);
+    const retrieval = suiteOf(readReport(outDir), "retrieval-v1");
+    expect(retrieval.extra.backend).toBe("fts5");
+    expect(retrieval.metrics.recallAt5).toBe(1);
+    // Zero fallbacks: the run really answered from the fts5 index, not from a
+    // silent lexical fallback that would make the A/B meaningless.
+    expect(retrieval.metrics.searchBackendFallbacks).toBe(0);
+    expect(retrieval.metrics.searchIndexBuildMs).toBeGreaterThanOrEqual(0);
   });
 });

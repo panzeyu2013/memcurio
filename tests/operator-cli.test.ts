@@ -521,6 +521,7 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
   interface RepairJson {
     ok: boolean;
     repaired: boolean;
+    tornTailRepaired: boolean;
     reason: string | null;
     actor: string;
     error?: string;
@@ -721,6 +722,62 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     expect(readFileSync(file, "utf8")).toBe(ledgerBefore);
     expect(readFileSync(join(root, "state", "security-head.json"), "utf8")).toBe(headBefore);
     expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+  });
+
+  test("security verify --repair-head --confirm repairs a torn crash tail and exposes tornTailRepaired", async () => {
+    appendEvents(2);
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    const torn = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+    writeFileSync(file, readFileSync(file, "utf8") + torn);
+
+    // The human face exits 0 and reports an APPLIED repair, never "nothing to
+    // do": the crash artifact was truncated, anchored and the head followed it.
+    const human = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm"]);
+    expect(human.code).toBe(0);
+    expect(human.stderr).toBe("");
+    expect(human.stdout).toContain("security ledger head repair applied");
+    expect(human.stdout).not.toContain("nothing to do");
+    expect(human.stdout).toContain("security.repaired");
+    const verify = await runCli(["security", "verify", "--root", root]);
+    expect(verify.code).toBe(0);
+    expect(verify.stdout).toContain("chain       ok");
+    expect(verify.stdout).toContain("checkpoint  ok");
+
+    // A second crash artifact of the same shape: the JSON face exposes the new
+    // result field (the human hint needs a scripts/ change, see report).
+    writeFileSync(file, readFileSync(file, "utf8") + torn);
+    const jsonRun = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm", "--json"]);
+    expect(jsonRun.code).toBe(0);
+    const result = JSON.parse(jsonRun.stdout) as RepairJson;
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: null });
+    expect(result.event?.action).toBe("security.repaired");
+    expect(result.event?.detail).toContain("dropped=");
+    expect(result.after).toMatchObject({ ok: true });
+    expect((await runCli(["security", "verify", "--root", root])).code).toBe(0);
+  });
+
+  test("security verify --repair-head --confirm refuses a torn tail next to complete tamper evidence (exit 1, nothing written)", async () => {
+    appendEvents(2);
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    const headBefore = readFileSync(join(root, "state", "security-head.json"), "utf8");
+    const torn = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+    writeFileSync(file, readFileSync(file, "utf8").replace("event-0", "rewritten") + torn);
+    const ledgerBefore = readFileSync(file, "utf8");
+
+    const jsonRun = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm", "--json"]);
+    expect(jsonRun.code).toBe(1);
+    const result = JSON.parse(jsonRun.stdout) as RepairJson;
+    expect(result).toMatchObject({ ok: false, repaired: false, tornTailRepaired: false, event: null, after: null });
+    expect(result.error).toContain("chain is broken");
+    // A refused repair writes nothing: neither the complete tampered line nor
+    // the repairable torn tail is touched.
+    expect(readFileSync(file, "utf8")).toBe(ledgerBefore);
+    expect(readFileSync(join(root, "state", "security-head.json"), "utf8")).toBe(headBefore);
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+    // Exit codes are unchanged: a refusal is 1 (the usage errors stay 2).
+    const human = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm"]);
+    expect(human.code).toBe(1);
+    expect(human.stderr).toContain("refused");
   });
 
   test("a head write failure reports the anchored evidence event instead of claiming nothing was written", async () => {

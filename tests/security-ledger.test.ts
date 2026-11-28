@@ -821,7 +821,7 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
     expect(verifySecurityLedger(root).checkpoint).toMatchObject({ present: false, ok: false, reason: "head-missing" });
 
     const result = repairSecurityLedgerHead(root, { actor: "ops-repair" });
-    expect(result).toMatchObject({ ok: true, repaired: true, reason: "head-missing", actor: "ops-repair" });
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: false, reason: "head-missing", actor: "ops-repair" });
     expect(result.before.expected).toBeNull();
     expect(result.before.actual).toMatchObject({ seq: 3, count: 3 });
     expect(result.event).toMatchObject({ seq: 4, action: "security.repaired", ns: SECURITY_HEAD_REL });
@@ -840,7 +840,7 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
 
     // Idempotent: a second repair is a no-op, not a second evidence event.
     const again = repairSecurityLedgerHead(root);
-    expect(again).toMatchObject({ ok: true, repaired: false, reason: null, after: null, event: null });
+    expect(again).toMatchObject({ ok: true, repaired: false, tornTailRepaired: false, reason: null, after: null, event: null });
     expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(1);
   });
 
@@ -937,7 +937,7 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
     const headBefore = readFileSync(headPath(), "utf8");
 
     const result = repairSecurityLedgerHead(root, { actor: "ops" });
-    expect(result).toMatchObject({ ok: false, repaired: false, event: null, after: null });
+    expect(result).toMatchObject({ ok: false, repaired: false, tornTailRepaired: false, event: null, after: null });
     expect(result.error).toContain("chain is broken");
     expect(result.error).toContain("hash mismatch");
     // Evidence and head are untouched: a broken chain is never re-baselined.
@@ -998,6 +998,126 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
     expect(result.event?.detail).toContain("reason=head-behind");
     expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 4, checkpoint: { ok: true } });
     expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+  });
+
+  test("a torn crash tail is truncated and anchored by the explicit repair (one evidence event)", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const file = ledgerFile();
+    const headBefore = readFileSync(headPath(), "utf8");
+    const torn = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+    writeFileSync(file, readFileSync(file, "utf8") + torn);
+    // A crash artifact is not permanent chain damage: before this fix the
+    // explicit repair refused the very tail the append path truncates.
+    expect(verifySecurityLedger(root).ok).toBe(false);
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: null, after: { ok: true } });
+    expect(result.event).toMatchObject({ seq: 3, action: "security.repaired", ns: ledgerFiles()[0] ?? "" });
+    expect(result.event?.detail).toContain("dropped=");
+    expect(result.event?.detail).toContain("torn tail");
+    // Exactly ONE repair event: the torn tail is anchored and the consistent
+    // head is advanced to it (no invented head-behind evidence).
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(1);
+    const stored = readFileSync(file, "utf8");
+    expect(stored).not.toContain(torn);
+    expect(stored.endsWith("\n")).toBe(true);
+    expect(readFileSync(headPath(), "utf8")).not.toBe(headBefore);
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 3, checkpoint: { ok: true } });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
+    // A later append continues the chain instead of merging into the repaired tail.
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after repair" })?.seq).toBe(4);
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 4, checkpoint: { ok: true } });
+    // Idempotent: the tail is gone, so a second repair writes no evidence.
+    const again = repairSecurityLedgerHead(root);
+    expect(again).toMatchObject({ ok: true, repaired: false, tornTailRepaired: false, event: null, after: null });
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(1);
+  });
+
+  test("a torn tail with a missing head repairs both: tail evidence, then head rebuild evidence", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    unlinkSync(headPath());
+    const file = ledgerFile();
+    const torn = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+    writeFileSync(file, readFileSync(file, "utf8") + torn);
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: "head-missing" });
+    expect(result.event).toMatchObject({ seq: 4, action: "security.repaired", ns: SECURITY_HEAD_REL });
+    expect(result.event?.detail).toContain("reason=head-missing");
+    expect(result.event?.detail).toContain("actual=seq=2 count=2");
+    expect(result.after).toMatchObject({ ok: true, expected: { seq: 4, count: 4 } });
+    // Anchored order: tail evidence seq 3, then the head rebuild evidence seq 4.
+    expect(listSecurityEvents(root).map((event) => [event.seq, event.ns])).toEqual([
+      [4, SECURITY_HEAD_REL],
+      [3, ledgerFiles()[0] ?? ""],
+      [2, "-"],
+      [1, "MEMORY.md"],
+    ]);
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 4, checkpoint: { ok: true } });
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after repair" })?.seq).toBe(5);
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 5, count: 5 } });
+  });
+
+  test("a torn tail next to a complete-but-invalid line is refused with nothing truncated or rewritten", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const file = ledgerFile();
+    const headBefore = readFileSync(headPath(), "utf8");
+    const torn = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+    // One COMPLETE line is rewritten without re-hashing (tamper evidence) while
+    // a crash artifact sits on the tail: the refusal must write NOTHING, so the
+    // torn tail is not truncated either.
+    writeFileSync(file, readFileSync(file, "utf8").replace("one", "rewritten") + torn);
+    const ledgerBefore = readFileSync(file, "utf8");
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: false, repaired: false, tornTailRepaired: false, event: null, after: null });
+    expect(result.error).toContain("chain is broken");
+    expect(result.error).toContain("hash mismatch");
+    expect(readFileSync(file, "utf8")).toBe(ledgerBefore);
+    expect(readFileSync(file, "utf8")).toContain(torn);
+    expect(readFileSync(file, "utf8")).toContain("rewritten");
+    expect(readFileSync(headPath(), "utf8")).toBe(headBefore);
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+    expect(verifySecurityLedger(root).ok).toBe(false);
+  });
+
+  test("a file that is only a torn line is re-baselined from the zero head by the explicit repair", () => {
+    const name = `ledger-${new Date().toISOString().slice(0, 7)}.jsonl`;
+    mkdirSync(ledgerDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(ledgerDir(), name), '{"v":1,"seq":1,"at":"2026-01-01T00:00:00.000Z","act');
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: false, count: 0 });
+
+    const result = repairSecurityLedgerHead(root);
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: null });
+    expect(result.event).toMatchObject({ seq: 1, action: "security.repaired", ns: name, prevHash: SECURITY_LEDGER_GENESIS });
+    expect(result.event?.detail).toContain("dropped=");
+    expect(result.after).toMatchObject({ ok: true, expected: { seq: 1, count: 1 } });
+    expect(listSecurityEvents(root).map((event) => event.seq)).toEqual([1]);
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 1, count: 1 });
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 1, checkpoint: { ok: true } });
+  });
+
+  test("a torn tail in an older month is truncated and anchored in the newest file", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "current" });
+    const future = new Date(Date.now() + 62 * 24 * 60 * 60 * 1000).toISOString();
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "future month", at: future });
+    const older = ledgerFiles()[0] ?? "";
+    const torn = '{"v":1,"seq":9,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+    writeFileSync(join(ledgerDir(), older), readFileSync(join(ledgerDir(), older), "utf8") + torn);
+
+    const result = repairSecurityLedgerHead(root);
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: null });
+    expect(result.event).toMatchObject({ seq: 3, action: "security.repaired", ns: older });
+    expect(readFileSync(join(ledgerDir(), older), "utf8")).not.toContain(torn);
+    // The evidence line is chained into the NEWEST file so lexicographic file
+    // order stays chain order, even though the damage was in an older month.
+    expect(readFileSync(join(ledgerDir(), ledgerFiles()[1] ?? ""), "utf8")).toContain('"seq":3');
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 3, checkpoint: { ok: true } });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
   });
 
   test("a head path that cannot be written refuses after anchoring the event (fail-soft evidence)", () => {

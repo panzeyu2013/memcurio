@@ -136,6 +136,11 @@ export interface SecurityLedgerHeadRepairResult {
     ok: boolean;
     /** True when a `security.repaired` event was appended and the head rebuilt. */
     repaired: boolean;
+    /** True when a torn (not newline-terminated) tail was truncated and anchored
+     *  as `security.repaired` by this call before the head was rebuilt. Only the
+     *  crash artifact is truncated: a complete but invalid line is never treated
+     *  as a torn tail and is never truncated. */
+    tornTailRepaired: boolean;
     /** The checkpoint reason that was repaired (null when nothing needed it). */
     reason: SecurityLedgerCheckpointReason | null;
     /** `verifySecurityLedger().checkpoint` BEFORE the repair. */
@@ -190,21 +195,31 @@ export declare function recordSecurityEvent(root: string, input: RecordSecurityE
  * an explicit repair also re-baselines a recoverable `head-behind` window).
  *
  * Runs under the SAME append lock as `recordSecurityEvent`, so a rebuild cannot
- * interleave with (or be clobbered by) a concurrent append. The chain is
- * verified first and a BROKEN chain is refused without writing anything: the
- * evidence may be tampered, and rebuilding the head of a broken ledger would
+ * interleave with (or be clobbered by) a concurrent append. The COMPLETE lines
+ * are chain-checked first: a ledger whose complete lines are broken (edited,
+ * deleted, duplicated or unparseable events — potential tampering) is refused
+ * WITHOUT writing anything, because rebuilding the head of a broken ledger would
  * launder that damage into a healthy checkpoint.
  *
- * On success the rebuild is anchored in the chain itself: a `security.repaired`
- * event (`ns=state/security-head.json`, detail = reason + previous/expected/
- * actual seq+count+hash) is appended and the new head points at that event, so
- * `verifySecurityLedger` is fully healthy again AND the mismatch stays visible.
- * An empty ledger is re-baselined from the zero head (seq 0 / genesis), exactly
- * like the state before the first append.
+ * A torn tail (a last line without its trailing "\n") is the one crash artifact
+ * this path may truncate: like the append path, it is truncated back to the last
+ * newline under the same lock and anchored as `security.repaired` (file name and
+ * dropped bytes), and only then is the head read/rebuilt. A complete but invalid
+ * line is never a torn tail, so it is never truncated or rewritten.
  *
- * Idempotent: a consistent head is a no-op (`ok:true`, `repaired:false`), so
- * running the CLI twice is safe. Failures are returned, never thrown (the
- * operator sees `ok:false` + `error` and the CLI exits 1).
+ * On success the rebuild is anchored in the chain itself: the repair events are
+ * appended and the new head points at the last one, so `verifySecurityLedger` is
+ * fully healthy again AND what disagreed stays visible. A real head mismatch
+ * (`head-missing`/`head-invalid`/`count|hash|seq-mismatch`/`head-behind`) is
+ * recorded first as a `security.repaired` event (`ns=state/security-head.json`,
+ * detail = reason + previous/expected/actual seq+count+hash + actor); a
+ * consistent head is simply advanced to the torn-tail evidence. An empty ledger
+ * is re-baselined from the zero head (seq 0 / genesis), exactly like the state
+ * before the first append.
+ *
+ * Idempotent: a consistent head with no torn tail is a no-op (`ok:true`,
+ * `repaired:false`), so running the CLI twice is safe. Failures are returned,
+ * never thrown (the operator sees `ok:false` + `error` and the CLI exits 1).
  */
 export declare function repairSecurityLedgerHead(root: string, options?: RepairSecurityLedgerHeadOptions): SecurityLedgerHeadRepairResult;
 /** Ledger events, NEWEST first. Malformed lines are skipped (they are reported

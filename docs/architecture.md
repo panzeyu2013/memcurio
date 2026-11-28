@@ -243,7 +243,7 @@ prune（引擎内自动执行，无 CLI；两阶段、可恢复）：
 安全账本（G4，state/security/ledger-<yyyy-mm>.jsonl + state/security-head.json）
   13 个必须长期留存的动作（security.repaired / security.head_mismatch / restore.* / recovery.conflict_resolved /
   purge.hard / write.approval / history.failed / notes.revoked / notes.revoke_rejected）以 sha256 链 + 连续 seq 追加；
-  O_APPEND+fsync、跨进程 .append.lock、残尾截断记 security.repaired；事件 fsync 之后原子写 head（seq/hash/count，0600），
+  O_APPEND+fsync、跨进程 .append.lock、残尾截断记 security.repaired（append 或显式 repair）；事件 fsync 之后原子写 head（seq/hash/count，0600），
   「链仍自洽但尾被裁/最新月被删」由 head 检查点发现（verify.checkpoint 7 种 reason；summary.checkpointOk/bytes）；
   operator 入口 scripts/memcurio-restore.ts security verify|list（exit 0 clean / 1 finding / 2 usage）；
   head 显式修复 security verify --repair-head --confirm：同一 append 锁内先验链（链坏拒绝、不写），
