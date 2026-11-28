@@ -43,19 +43,13 @@
 
 ## 记忆引擎 / 数据面残余
 
-- **安全账本的显式修复入口**：完整 JSON 但无尾换行、或 hash 错的行会被 `verifySecurityLedger` 报出来，无尾换行的残尾只在下次 append 时被 `repairTornTail` 截断。head（`state/security-head.json`）缺失/不一致同样没有 `security verify --repair-head` 之类的显式重建动作：verify 只报告，head 只能靠下一次安全事件重算（不一致时先记 `security.head_mismatch`）或人工处理。
-- **安全账本 head 的信任边界**：head 与账本同受 store 写权限约束（非 HMAC）——能写 store 者可重写链与 head；把 `state/security/` 与 `state/security-head.json` 一起删掉后 verify 会把 store 当作「从未写过账本」的健康空账本（`present:false`/`ok:true`），本地不可检测。要抗整体删除只能把账本外送/外部锚定（当前无产品内入口）。
-- **`api.ts` 读面的 fail-soft 作用域**：只覆盖「store 打不开」（layout/database 失败）；打开成功后的查询/结构性文件错误仍会抛（如 `memory_summary.md` 是目录时 `integrationContext`、`MEMORY.md` 是目录时 `integrationRead`）。写面按设计 fail-closed。
-- **`api.integrationContext` 的 recovery 降级标志**：recovery pending 时返回空 summary/instructions 但**不带** `degraded`（search/read/list/cite 均带），模型与宿主可能把「恢复中」当「空记忆」；需要与 index 打不开路径统一。
-- **degraded 公开类型缺 `reason`**：`integrationSearch` 运行时 degraded 分支返回 `reason`，但 `dist/api.d.ts` 的返回类型没有该字段（tsc 消费者报 TS2339；现有测试靠 `"reason" in result` 强转）。需要显式返回 interface 并重生成类型。
-- **eval v2 gold 的 stale/current 同 line 口径**：`MEMORY.md:79` 在 q021 是 `current/grade3`、在 q101/q102 是 `stale/grade1`；`stale: true` 块按 topic 机械映射，README/manifest 未写「同一行可对 A 查询 current、对 B 查询 stale」。B4 按块过滤 stale 前需定口径（改钉 query 或明写 per-query 语义），`validateGoldQueries` 也没有「同一 line 跨 query status 冲突」断言。
-- **eval v2 隐私扫描的 workspace 原文**：已覆盖 manifest/README/baseline/sessions/gold，但 `fixtures/workspace.json` 只扫 content 拼接串，JSON 元数据（`provenance.*` 等）不扫；当前由被扫的 `selection.json` 兜底、不可利用，但与 v2 README「re-scans every committed text surface」不完全一致。
-- **eval 重复行豁免形状过宽**：collector 与 harness 用 `/^(pinned|stale):/i` 整行豁免重复行检查，`stale: <任意文本>` 重复行也会被放过（规范 flag 只有 `pinned: user` / `stale: true`）；需收窄豁免并补「非规范前缀重复行应 exit 2」用例。
+- **安全账本的行级修复仍然没有**：head 的显式重建（`security verify --repair-head --confirm`）只让 head 与现存账本一致，不碰账本行；崩溃留下的无尾换行残尾仍只在下次 append 时被 `repairTornTail` 截断，完整但 hash 错的行只被 `verifySecurityLedger` 报告、绝不重写。判定篡改语义时仍只能看 verify 输出。
+- **安全账本 head 的信任边界**：head 与账本同受 store 写权限约束（非 HMAC）——能写 store 者可重写链与 head；显式修复不改变这一点（它只能对齐现存账本，找不回被删事件），把 `state/security/` 与 `state/security-head.json` 一起删掉后 verify 仍把 store 当作「从未写过账本」的健康空账本（`present:false`/`ok:true`），本地不可检测。要抗整体删除只能把账本外送/外部锚定（当前无产品内入口）。
+- **`memory_cite` 的查询期结构错误仍会抛**：`api.integrationRead`/`integrationContext` 的查询期降级（EISDIR 等）不覆盖 cite；插件 handler 在 `integrationCite` 之前先跑 `resolveCitationUsage`/`collectUsageRefs`，这步不在降级路径里（例如 `MEMORY.md` 被换成目录时仍可能抛给模型）。另外 `memory_cite` 的工具输出固定为 `{counted, degraded}`、不带 api 的 `reason`（recovery 分支刻意保持精确形状）。
+- **FTS 后端的预览路径**：`searchBackend` 只作用于模型 `memory_search`；工作台 `services/memory.search`、注入模拟器 `services/inject.simulate` 与 `Adapter.buildDynamicContext` 调 `searchMemory` 时不传 backend，切到 fts5 后这些面仍预览 lexical 结果。要么把 live 设置透传到预览，要么在 UI 标明预览为 lexical。
 - **v12 自愈路径与迁移锁**：只有 v11→v12 首次迁移取 `state/migration.lock`；已 v12 store 缺对象（降级/手工 DROP）时 lost 集合在事务外计算、重建分支不加锁，并发窗口未覆盖 [推演]。
 - **安全账本无大小上限/动作覆盖**：`state/security/ledger-<yyyy-mm>.jsonl` 只增不删、无轮转（轮转/外送只能复制，见 operations）；`SECURITY_EVENT_ACTIONS` 未覆盖 `warn.promptware`/`recovery.conflict*`/`store_gc` 等诊断动作。
 - **notes 配额回收**：notes 目录硬配额按实际文件计，applied/revoked 墓碑文件仍占额（终身单向）；配额打满后只有手工删除，没有产品内回收入口。
-- **CI 是否纳入 eval v2**：nightly 已跑 `eval-collect verify` + retrieval-v2/extraction-v2；`ci.yml` 仍只跑 `eval:lexical`，是否把 harness 纳入 PR 门禁待决定。
-- **`docs/ui.md` 的 notesQuota 描述**：`docs/ui.md` 仍写 notesQuota「仅 api.integrationStatus 产出」，与 services/snapshot 已投影不一致，待同步。
 
 ## 开放决策（需人工/正式审核，不由实现者单方面决定）
 

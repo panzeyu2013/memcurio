@@ -15,7 +15,6 @@ import { withWorkspaceWriteLease } from "./core/consolidate.js";
 import { Index } from "./core/db.js";
 import {
   auditRecoveryDegrade,
-  hasPendingRecovery,
   inspectConflictBundles,
   isRecoveryPending,
   readRecoveryPending,
@@ -39,7 +38,7 @@ import type {
 import { publishActivitySafely } from "./core/store-meta.js";
 import { appendLifecycleAudit, planStoreGc, readLifecycleAudit, restoreStore } from "./core/store-gc.js";
 import type { StoreGcPolicy } from "./core/store-gc.js";
-import { renderMemoryContext, renderReadPathInstructions } from "./core/inject.js";
+import { isReadFaceRecoveryPending, renderMemoryContext, renderReadPathInstructions } from "./core/inject.js";
 import { ensureLayout, indexDb } from "./core/paths.js";
 import { listMemory, readMemory } from "./core/read.js";
 import type { MemoryListResult, MemoryReadResult } from "./core/read.js";
@@ -175,10 +174,21 @@ const STRUCTURAL_READ_CODES: ReadonlySet<string> = new Set([
   "EISDIR", "ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG", "EIO", "EMFILE", "ENFILE",
 ]);
 
+/** The memory documents the store itself owns. A directory where one of these
+ *  is expected is a STORE fault (the store's own file was replaced); every other
+ *  path was supplied by the caller, so a directory there keeps its descriptive
+ *  error (C7 P2-5). */
+const MANAGED_MEMORY_DOCS: ReadonlySet<string> = new Set(["MEMORY.md", "memory_summary.md"]);
+
 /** Classify a query-time read failure as a structural store fault, or
  *  undefined when the caller must still see it as an error. The returned
- *  value is a sanitized category only: no path, no raw fs/driver message. */
-function structuralFailureCategory(error: unknown): string | undefined {
+ *  value is a sanitized category only: no path, no raw fs/driver message.
+ *  `callerPath` is the workspace-relative path the caller passed (undefined
+ *  when the face reads a managed document internally): the not-a-file
+ *  normalization is bounded to managed documents, so a caller pointing at a
+ *  real directory keeps the "memory path is not a file" caller error instead of
+ *  being relabeled "store memory file is unavailable" (C7 P2-5). */
+function structuralFailureCategory(error: unknown, callerPath?: string): string | undefined {
   const candidate = error as { code?: unknown; message?: unknown } | null;
   const code = typeof candidate?.code === "string" ? candidate.code : "";
   if (STRUCTURAL_READ_CODES.has(code)) {
@@ -187,7 +197,11 @@ function structuralFailureCategory(error: unknown): string | undefined {
   // core/read.ts + core/lenient.ts refuse a non-file path with a plain Error
   // (lstat already succeeded, so there is no errno to forward). Normalize it to
   // the class the OS reports for a directory read so one fault has one reason.
-  if (typeof candidate?.message === "string" && candidate.message.includes("memory path is not a file")) {
+  if (
+    (callerPath === undefined || MANAGED_MEMORY_DOCS.has(callerPath))
+    && typeof candidate?.message === "string"
+    && candidate.message.includes("memory path is not a file")
+  ) {
     return "EISDIR";
   }
   return undefined;
@@ -246,11 +260,16 @@ async function withReadIndex<T>(root: string, run: (index: Index) => Promise<T> 
  *  error (R5 P2-4). Only {@link structuralFailureCategory} faults are
  *  swallowed; every caller error and the pause parameter are rethrown so
  *  their semantics do not change. */
-async function withReadFace<T>(root: string, run: (index: Index) => Promise<T> | T, degrade: (reason: string) => T): Promise<T> {
+async function withReadFace<T>(
+  root: string,
+  run: (index: Index) => Promise<T> | T,
+  degrade: (reason: string) => T,
+  options: { callerPath?: string } = {},
+): Promise<T> {
   try {
     return await withReadIndex(root, run, degrade);
   } catch (error) {
-    const category = structuralFailureCategory(error);
+    const category = structuralFailureCategory(error, options.callerPath);
     if (category === undefined) {
       throw error;
     }
@@ -407,8 +426,11 @@ export async function integrationRead(
     // R5 + P2-4: an unopenable store OR a structurally broken memory file
     // (e.g. MEMORY.md replaced by a directory) is a DEGRADED answer with one
     // sanitized reason class and the healthy read shape, so callers never
-    // branch on a missing field.
+    // branch on a missing field. The caller path bounds that normalization to
+    // the store's managed documents: a directory the caller named keeps its
+    // caller error (C7 P2-5).
     (reason) => degradedReadAnswer(options.path, options.lineOffset, reason),
+    { callerPath: options.path },
   );
 }
 
@@ -559,7 +581,7 @@ function emptyIntegrationStatus(
     // for that reason too, never "not degraded because the DB failed".
     recovery: {
       pending: isRecoveryPending(root) ? (readRecoveryPending(root) ?? { stage: "unknown" as const }) : null,
-      degraded: isRecoveryPending(root) || hasPendingRecovery(root),
+      degraded: isReadFaceRecoveryPending(root),
       generation: { seq: 0 },
       conflicts: inspectConflictBundles(root),
     },
@@ -661,13 +683,12 @@ export async function integrationStatus(root: string): Promise<IntegrationStatus
         // commits until an operator resolves it (review P1-1/P1-3).
         recovery: {
           pending: isRecoveryPending(root) ? (readRecoveryPending(root) ?? { stage: "unknown" as const }) : null,
-          // R4C-3: the read faces degrade on the MARKER (fast path, no SQLite
-          // open), but a crash can leave a manifest/invalid manifest/blocking
-          // conflict bundle with no marker (or the marker can be cleared while a
-          // bundle remains). The status must OR both predicates, otherwise it
-          // reports "not degraded" for a store whose reads already returned
-          // degraded:true empty answers — three different answers for one store.
-          degraded: isRecoveryPending(root) || hasPendingRecovery(root),
+          // R4C-3 + C7 P2-3: status and EVERY read face (inject/read/list/
+          // search/cite/context) share one predicate (marker OR durable
+          // manifest/conflict scan), so one store can never report "degraded"
+          // to one face and "healthy" to another. `pending` still names the
+          // checkpoint marker only: a manifest-only window has no marker id.
+          degraded: isReadFaceRecoveryPending(root),
           generation: index.consolidationGeneration(),
           conflicts: inspectConflictBundles(root),
         },
@@ -742,15 +763,16 @@ export async function integrationContext(
   root: string,
   budgetTokens?: number,
 ): Promise<IntegrationContextResult> {
-  // R5 P2-2 + R4C-3: while a generation is crash-interrupted the renderer
-  // withholds the summary (core/inject.ts), so this face used to answer
-  // {summary:"", instructions:""} — indistinguishable from a store with no
-  // memory yet. Decide on the SAME two predicates status.recovery.degraded
-  // ORs: the marker is the fast path, a leftover manifest/blocking conflict
-  // bundle has no marker (or the marker was cleared while a bundle remains).
+  // R5 P2-2 + R4C-3 + C7 P2-3: while a generation is crash-interrupted the
+  // renderer withholds the summary (core/inject.ts), so this face used to
+  // answer {summary:"", instructions:""} — indistinguishable from a store with
+  // no memory yet. Decide on the SAME predicate status.recovery.degraded and
+  // every core read face now share: the marker is the fast path, a leftover
+  // manifest/blocking conflict bundle has no marker (or the marker was cleared
+  // while a bundle remains).
   // Checked BEFORE the store is opened: the recovery verdict is a filesystem
   // fact, so a store that is ALSO unopenable still reports the recovery.
-  if (isRecoveryPending(root) || hasPendingRecovery(root)) {
+  if (isReadFaceRecoveryPending(root)) {
     // Keep the evidence trail the renderer would have written: it audits the
     // inject face (per-process one-shot) before returning its empty answer.
     auditRecoveryDegrade(root, "inject");
@@ -787,13 +809,19 @@ export async function integrationCite(
   options: { isPaused?: () => boolean } = {},
 ): Promise<IntegrationCiteResult> {
   if (options.isPaused?.()) throw new Error("memcurio: memory is disabled for this workspace");
-  return withReadIndex(
+  // P2-4: cite was the last read face on withReadIndex, so a store that OPENED
+  // but whose handbook is structurally unreadable (MEMORY.md replaced by a
+  // directory) still threw "memory path is not a file" out of the model tool.
+  // It now answers the same degraded shape as search/read/list/context.
+  return withReadFace(
     root,
     async (index): Promise<IntegrationCiteResult> => {
       // R2-P3: a citation resolved against a half-applied handbook would count
       // provenance that the recovery is about to roll back. Refuse to count and
-      // report the degradation instead of silently inflating usage.
-      if (isRecoveryPending(root)) {
+      // report the degradation instead of silently inflating usage. C7 P2-3:
+      // the shared predicate, so a manifest-only crash window counts nothing
+      // exactly like the other four faces.
+      if (isReadFaceRecoveryPending(root)) {
         auditReadFace(index, "integration.cite", "-", `${refs.length} ref(s) skipped (recovery pending)`);
         // The recovery answer keeps its pre-R5 exact shape (counted+degraded):
         // existing host assertions deep-equal it, and the recovery predicate
@@ -807,8 +835,9 @@ export async function integrationCite(
       auditReadFace(index, "integration.cite", "-", `${refs.length} ref(s) -> ${counted.length} counted`);
       return { counted };
     },
-    // R5: a citation against a store that cannot be opened counts nothing and
-    // says so; the caller must not report provenance it could not verify.
+    // R5: a citation against a store that cannot be opened (or whose managed
+    // handbook is structurally unreadable) counts nothing and says so; the
+    // caller must not report provenance it could not verify.
     (reason): IntegrationCiteResult => ({ counted: [], degraded: true, reason }),
   );
 }

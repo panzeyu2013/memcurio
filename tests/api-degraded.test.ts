@@ -12,6 +12,8 @@ import {
   integrationStatus,
 } from "../src/api.js";
 import { Index } from "../src/core/db.js";
+import { clearRecoveryPending, hasPendingRecovery, isRecoveryPending, prepareGeneration } from "../src/core/generation.js";
+import { isReadFaceRecoveryPending, renderMemoryContext } from "../src/core/inject.js";
 import { ensureLayout, indexDb, memoryWorkspace } from "../src/core/paths.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
 
@@ -77,6 +79,24 @@ async function expectDegradedReadFaces(root: string): Promise<void> {
   expect(context).toMatchObject({ summary: "", instructions: "", degraded: true });
   expect(reasonOf(context)).toMatch(STORE_UNAVAILABLE_REASON);
   expect(reasonOf(context)).not.toContain(root);
+}
+
+/** Park one generation and then CLEAR the marker: the crash window where the
+ *  durable manifest survives but the checkpoint marker does not (C7 P2-3). */
+function parkManifestWithoutMarker(root: string): void {
+  prepareGeneration(
+    root,
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    { "MEMORY.md": { present: true, content: "pre-crash handbook\n" } },
+    { "MEMORY.md": { present: true, content: "half-applied handbook\n" } },
+    {},
+    {},
+    { owner: "c7-rec-owner", seq: 1 },
+  );
+  clearRecoveryPending(root);
+  expect(isRecoveryPending(root)).toBe(false);
+  expect(hasPendingRecovery(root)).toBe(true);
+  expect(isReadFaceRecoveryPending(root)).toBe(true);
 }
 
 describe("bad store: model read tools degrade instead of throwing (R5)", () => {
@@ -213,6 +233,59 @@ describe("audit write failure never fails a successful read", () => {
   });
 });
 
+describe("one recovery verdict across the read faces and injection (C7 P2-3)", () => {
+  test("a manifest-only crash window degrades the five faces and withholds injection", async () => {
+    const root = join(dir, "manifest-only");
+    ensureLayout(root);
+    writeWorkspaceText(root, "MEMORY.md", "pre-crash handbook\n");
+    writeWorkspaceText(root, "memory_summary.md", "v1\n\n## User Profile\n\n- summary from before the crash\n");
+    parkManifestWithoutMarker(root);
+
+    // INJECTION: the pre-crash summary used to reach the model because the
+    // renderer only stat()ed the marker, while context/status already reported
+    // the same store degraded.
+    expect(renderMemoryContext(root)).toBe("");
+
+    // The FIVE read faces agree on one verdict.
+    const search = await integrationSearch(root, "pre-crash");
+    expect(search).toMatchObject({ hits: [], blocked: 0, degraded: true });
+    const read = await integrationRead(root, { path: "MEMORY.md" });
+    expect(read).toMatchObject({
+      degraded: true,
+      content: "(memcurio memory is temporarily unavailable: crash recovery is pending)",
+    });
+    const list = await integrationList(root);
+    expect(list.degraded).toBe(true);
+    // Names are metadata: the listing still answers while degraded.
+    expect(list.entries.map((entry) => entry.path)).toContain("MEMORY.md");
+    expect(await integrationCite(root, ["MEMORY.md:1-1"])).toEqual({ counted: [], degraded: true });
+    expect(await integrationContext(root)).toEqual({
+      summary: "",
+      instructions: "",
+      degraded: true,
+      reason: "recovery is pending",
+    });
+
+    const status = await integrationStatus(root);
+    expect(status.recovery.degraded).toBe(true);
+    // `pending` still reports the marker only: a manifest-only window has no
+    // marker id to show, but it is not a healthy store either.
+    expect(status.recovery.pending).toBeNull();
+  });
+
+  test("the OR predicate does not widen a healthy store into degraded", async () => {
+    const root = join(dir, "no-pending");
+    ensureLayout(root);
+    writeWorkspaceText(root, "MEMORY.md", "# Task Group: proj\n\n- fact one\n");
+    writeWorkspaceText(root, "memory_summary.md", "v1\n\n- keeps summaries short\n");
+    expect(isReadFaceRecoveryPending(root)).toBe(false);
+    const search = await integrationSearch(root, "fact");
+    expect(search.degraded).toBeUndefined();
+    expect(search.hits.length).toBeGreaterThan(0);
+    expect(renderMemoryContext(root)).toContain("keeps summaries short");
+  });
+});
+
 describe("query-time structural faults fail soft (R5 P2-4)", () => {
   test("MEMORY.md is a directory: memory_read degrades with an EISDIR class", async () => {
     const root = join(dir, "memory-is-a-dir");
@@ -236,6 +309,19 @@ describe("query-time structural faults fail soft (R5 P2-4)", () => {
     expect(reasonOf(read)).not.toContain(root);
     expect(reasonOf(read)).not.toContain(tmpdir());
     expect(reasonOf(read)).not.toContain("MEMORY.md");
+
+    // C7 P2-4: cite used to be the one face that still threw
+    // "memory path is not a file" here (it resolved provenance through
+    // withReadIndex, before the query-time guard). It now answers the same
+    // degraded shape as read/context.
+    const cite = await integrationCite(root, ["MEMORY.md:1-1"]);
+    expect(cite).toMatchObject({ counted: [], degraded: true });
+    expect(reasonOf(cite)).toBe("store memory file is unavailable: EISDIR");
+    expect(reasonOf(cite)).not.toContain(root);
+    expect(reasonOf(cite)).not.toContain(tmpdir());
+    // A citation that never reads MEMORY.md is not degraded: the guard is
+    // bounded to the file the resolution actually touches.
+    expect(await integrationCite(root, ["rollout_summaries/unknown.md:1-1"])).toEqual({ counted: [] });
 
     // The store itself is healthy: the other faces keep their real answers
     // (the directory is visible in a listing, no degraded marker).
@@ -269,6 +355,30 @@ describe("query-time structural faults fail soft (R5 P2-4)", () => {
   });
 });
 
+describe("the structural guard never relabels a caller path as a store fault (C7 P2-5)", () => {
+  test("reading a real directory keeps the descriptive caller error", async () => {
+    const root = join(dir, "caller-dir");
+    ensureLayout(root);
+    writeWorkspaceText(root, "MEMORY.md", "# Task Group: proj\n\n- fact one\n");
+    mkdirSync(join(memoryWorkspace(root), "skills", "proj"), { recursive: true });
+
+    // These paths exist and are DIRECTORIES the caller named. The store is
+    // healthy, so the fault is the caller's argument, not "store memory file is
+    // unavailable" — the read face must still throw the descriptive error.
+    await expect(integrationRead(root, { path: "rollout_summaries" })).rejects.toThrow("memory path is not a file");
+    await expect(integrationRead(root, { path: "skills/proj" })).rejects.toThrow("memory path is not a file");
+
+    // The managed documents keep the fail-soft contract: a directory where the
+    // store's own file belongs is a store fault (covered above), and the healthy
+    // read is unchanged.
+    const read = await integrationRead(root, { path: "MEMORY.md" });
+    expect(read.degraded).toBeUndefined();
+    expect(read.content).toContain("fact one");
+    const context = await integrationContext(root); // summary is absent: empty, healthy
+    expect(context.degraded).toBeUndefined();
+  });
+});
+
 describe("the structural guard never widens caller-error or gate semantics", () => {
   test("invalid paths/parameters and the pause gate still throw on a healthy store", async () => {
     const root = join(dir, "guard-scope");
@@ -288,5 +398,25 @@ describe("the structural guard never widens caller-error or gate semantics", () 
     await expect(integrationSearch(root, "fact", 10, { isPaused: () => true })).rejects.toThrow("memory is disabled");
     await expect(integrationList(root, { isPaused: () => true })).rejects.toThrow("memory is disabled");
     await expect(integrationCite(root, ["MEMORY.md:1-1"], { isPaused: () => true })).rejects.toThrow("memory is disabled");
+  });
+});
+describe("model-facing status never leaks the store path (C7 P2-7)", () => {
+  test("a broken security ledger directory reports a sanitized category only", async () => {
+    const root = join(dir, "ledger-dir-is-a-file");
+    ensureLayout(root);
+    writeFileSync(join(root, "state", "security"), "not a directory");
+    const status = await integrationStatus(root);
+    expect(status.securityLedger.chainOk).toBe(false);
+    // Previously the raw fs message (`scandir '/…/state/security'`) reached
+    // the model tool result; only the sanitized class may ride it now.
+    expect(status.securityLedger.error).toBe("security ledger directory is unreadable: ENOTDIR");
+    expect(status.securityLedger.error ?? "").not.toContain("scandir");
+    // The contract has exactly two fields that NAME the store (top-level `root`
+    // and `store.root`); every other value in the answer must be path-free.
+    const { root: storeRoot, store, ...rest } = status;
+    expect(storeRoot).toBe(root);
+    expect(store.root).toBe(root);
+    expect(JSON.stringify(rest)).not.toContain(root);
+    expect(JSON.stringify(rest)).not.toContain(tmpdir());
   });
 });

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Index } from "../src/core/db.js";
-import { markRecoveryPending } from "../src/core/generation.js";
+import { clearRecoveryPending, markRecoveryPending, prepareGeneration } from "../src/core/generation.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { listMemory, readMemory } from "../src/core/read.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
@@ -323,6 +323,27 @@ describe("R1P-4 withheld reads report a marker instead of counting usage", () =>
     const listed = await listMemory(dir, {});
     expect(listed.degraded).toBe(true);
     // Names are metadata, not half-applied content: the listing still answers.
+    expect(listed.entries.map((entry) => entry.path)).toContain("MEMORY.md");
+  });
+  test("a manifest-only crash window degrades read and list alike (C7 P2-3)", async () => {
+    await seedCited();
+    prepareGeneration(
+      dir,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      { "MEMORY.md": { present: true, content: "old handbook\n" } },
+      { "MEMORY.md": { present: true, content: "new handbook\n" } },
+      {},
+      {},
+      { owner: "c7-rec-owner", seq: 1 },
+    );
+    // The crash window the marker-only gate missed: no marker, parked manifest.
+    clearRecoveryPending(dir);
+    const read = await readMemory(dir, { path: "MEMORY.md" });
+    expect(read.degraded).toBe(true);
+    expect(read.content).toContain("crash recovery is pending");
+    expect(await usage()).toBe(0);
+    const listed = await listMemory(dir, {});
+    expect(listed.degraded).toBe(true);
     expect(listed.entries.map((entry) => entry.path)).toContain("MEMORY.md");
   });
 });

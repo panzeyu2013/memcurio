@@ -28,7 +28,7 @@
 - **要改设置面/表单**：[settings.md](settings.md) → [ui.md](ui.md) 的「入口」与 Settings 面 → [settings-panel-redesign.md](settings-panel-redesign.md)（设计理由，非契约）→ [contract.md](contract.md)。
 - **要发版**：[operations.md](operations.md) 的「发布流程」→ [CHANGELOG.md](../CHANGELOG.md)。
 - **要修复/回退记忆（运维）**：[operations.md](operations.md) 的「Restore」「修剪归档（state/pruned）与备份口径」→ [contract.md](contract.md) 的 generation/restore/prune 段 → [architecture.md](architecture.md) 的「崩溃恢复 · 冲突收敛 · 运维回退」。
-- **要改检索/评测**：[contract.md](contract.md) 的 search / search-backend / search-index / read 段 → [evals/quality/v1/README.md](../evals/quality/v1/README.md)（合成 fixture）→ [evals/quality/v2/README.md](../evals/quality/v2/README.md)（真实数据 fixture，`bun run eval:collect verify` + `bun run eval:retrieval:v2`，nightly 覆盖）。
+- **要改检索/评测**：[contract.md](contract.md) 的 search / search-backend / search-index / read 段 → [evals/quality/v1/README.md](../evals/quality/v1/README.md)（合成 fixture）→ [evals/quality/v2/README.md](../evals/quality/v2/README.md)（真实数据 fixture，`bun run eval:collect verify` + `bun run eval:retrieval:v2`，CI 与 nightly 覆盖）。
 
 ## 文档纪律
 

@@ -1203,6 +1203,42 @@ describe("A4 MEMORY.md usage through the native tools", () => {
     await pluginFiber.dispose();
     await disposeFibers(fibers);
   });
+  test("memory_cite degrades instead of throwing when MEMORY.md is a directory (C7 P2-4)", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("cite-memory-dir"), { meta: { cwd: join(root, "workspace") } });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(session);
+    const store = await seedCitedBlock(root, "dsh|cite-memory-dir");
+    // The store opens; its managed handbook is a directory. The citation
+    // resolver reads MEMORY.md BEFORE integrationCite's fail-soft layer, so
+    // this used to throw "memory path is not a file" out of the model tool.
+    rmSync(join(root, "memory", "MEMORY.md"), { recursive: true, force: true });
+    mkdirSync(join(root, "memory", "MEMORY.md"), { recursive: true });
+
+    const cite = await executeOne(ctx, {
+      callId: ToolCallId("cite-memory-dir"),
+      name: "memory_cite",
+      arguments: { entries: ["MEMORY.md:1-1"] },
+      agent: { session },
+    });
+    expect(cite.isError).toBe(false);
+    const body = JSON.parse(String(cite.value)) as { counted: number; degraded?: boolean };
+    expect(body).toEqual({ counted: 0, degraded: true });
+    expect(await usageOf(root, store.rolloutKey)).toBe(0);
+
+    detach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
 });
 
 describe("A4 per-call usage caps", () => {

@@ -1031,6 +1031,21 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
     writeFileSync(ledgerDir(), "not a directory");
     expect(securityLedgerReadError(root)).toContain("security ledger directory is unreadable");
   });
+  test("a ledger read error carries a sanitized class only, never the store path (C7 P2-7)", () => {
+    rmSync(ledgerDir(), { recursive: true, force: true });
+    writeFileSync(ledgerDir(), "not a directory");
+    // The status projection copies this string into the model-facing JSON: a
+    // raw fs message embeds the absolute store path, so only the class may
+    // remain.
+    const summary = securityLedgerSummary(root);
+    expect(summary.error).toBe("security ledger directory is unreadable: ENOTDIR");
+    expect(summary.error ?? "").not.toContain(root);
+    expect(summary.error ?? "").not.toContain(tmpdir());
+    // The operator CLI guard reads the same sanitized error.
+    const readError = securityLedgerReadError(root);
+    expect(readError).toBe("security ledger directory is unreadable: ENOTDIR");
+    expect(readError ?? "").not.toContain(root);
+  });
 });
 
 describe("security actions wired into the destructive store paths", () => {

@@ -2,7 +2,8 @@ import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { join, relative } from "node:path";
 
-import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
+import { auditRecoveryDegrade } from "./generation.js";
+import { isReadFaceRecoveryPending } from "./inject.js";
 import { readLenientLineWindow } from "./lenient.js";
 import { memoryWorkspace } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
@@ -107,7 +108,10 @@ export async function listMemory(
   // R2-P3: the read face degrades on a pending recovery, list did not even look
   // at the marker. Keep serving names (no half-applied CONTENT leaks through a
   // directory listing) but flag it and audit the degradation once per face.
-  const degraded = isRecoveryPending(root);
+  // C7 P2-3: the verdict is the shared read-face predicate (marker OR durable
+  // manifest/conflict scan), so a manifest-only crash window is flagged here
+  // exactly like injection/search/read/context.
+  const degraded = isReadFaceRecoveryPending(root);
   if (degraded) auditRecoveryDegrade(root, "list");
   const resolved = resolveStrictPath(root, rel);
   const meta = lstatSync(resolved);
@@ -176,7 +180,7 @@ export async function readMemory(
   if (opts.maxLines === 0) {
     throw new Error("max_lines must be >= 1 when provided");
   }
-  if (isRecoveryPending(root)) {
+  if (isReadFaceRecoveryPending(root)) {
     auditRecoveryDegrade(root, "read");
     return {
       path: opts.path,

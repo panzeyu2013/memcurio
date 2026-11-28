@@ -17,6 +17,16 @@ export declare function renderHitBlock(hits: readonly {
     line: number;
     content: string;
 }[]): string;
+/** Crash-recovery verdict shared by every read face: the read faces used to
+ *  degrade on the checkpoint MARKER alone (one stat, the fast path), while
+ *  status/context OR the durable state scan. A crash can leave a parked
+ *  manifest / invalid manifest / blocking conflict bundle with no marker (or
+ *  the marker was cleared while a bundle remains), so the marker alone let
+ *  injection serve a pre-crash summary for a store whose search/read/list/cite
+ *  already answered degraded (review C7 P2-3). Every read face (inject, read,
+ *  list, search, cite) and status now share this ONE predicate. The scan is
+ *  three bounded directory reads, not a SQLite open. */
+export declare function isReadFaceRecoveryPending(root: string): boolean;
 /** The read-path SUMMARY BLOCK — the DATA half of the memory context: the
  *  consolidated summary (sanitized, budget-capped) framed by explicit boundary
  *  markers, or an EMPTY string when there is nothing to inject yet. The how-to

@@ -103,6 +103,7 @@ const USAGE = [
   "  --source <name>     \"latest\" or a state/history entry name (default: latest)",
   "  --confirm <sha12>   current file sha256 prefix printed by plan (required for apply);",
   "                      a bare --confirm acknowledges security verify --repair-head",
+  "                      (any other command is a usage error)",
   "  --repair-head       security verify: rebuild state/security-head.json (requires",
   "                      --confirm; exit 1 when the chain is broken, 2 without --confirm)",
   "  --id <value>        conflict bundle id (conflicts resolve) or note id",
@@ -114,7 +115,7 @@ const USAGE = [
   "                      rollback-to-before | accept-current (required; the",
   "                      committed SQLite marker decides which one is legal)",
   "  --actor <name>      operator identity recorded in the audit row (default: operator)",
-  "  --dry-run           validate everything inside the lease, write nothing",
+  "  --dry-run           apply only: validate everything inside the lease, write nothing",
   "  --allow-degraded    accept history whose citations exist only as files",
   "  --allow-unsafe      write history bytes that match an injection pattern",
   "                      (default: refuse; audited as restore.applied_unsafe)",
@@ -352,8 +353,11 @@ function parseArgs(argv: string[]): CliArgs {
   if ((command === "plan" || command === "apply") && args.rel === undefined) {
     throw new UsageError("--rel is required for plan/apply");
   }
-  if (command === "apply" && !dryRun && (args.confirm === undefined || args.confirm === "")) {
-    throw new UsageError("--confirm is required for apply (copy it from the plan output)");
+  if (dryRun && command !== "apply") {
+    // --dry-run is a "write nothing" promise, but only apply writes. Every other
+    // command silently ignored the flag before this guard: a head repair with
+    // --dry-run still appended evidence and rebuilt the checkpoint (C7 P1).
+    throw new UsageError("--dry-run is only valid for apply");
   }
   if (repairHead) {
     if (command !== "security.verify") {
@@ -363,8 +367,18 @@ function parseArgs(argv: string[]): CliArgs {
       // Rebuilding the head is a deliberate write: never infer the opt-in.
       throw new UsageError("--repair-head requires --confirm to write the rebuilt head");
     }
-  } else if (command === "security.verify" && confirm !== undefined) {
+  } else if (command === "apply") {
+    if (confirm === "") {
+      // apply needs the plan's sha prefix; a bare flag is not a confirmation.
+      throw new UsageError("--confirm requires a value for apply (copy the sha prefix printed by plan)");
+    }
+  } else if (confirm !== undefined) {
+    // --confirm is CAS evidence for apply and the explicit opt-in for the head
+    // repair; a read-only command must not accept it silently (C7 P2).
     throw new UsageError("--confirm is only valid for apply or security verify --repair-head");
+  }
+  if (command === "apply" && !dryRun && (args.confirm === undefined || args.confirm === "")) {
+    throw new UsageError("--confirm is required for apply (copy it from the plan output)");
   }
   if (args.allowUnsafe && command !== "apply") {
     // A dangerous opt-in must never look like it did something on a read-only
@@ -501,9 +515,6 @@ function printPlan(plan: RestorePlan, args: CliArgs): void {
     `--source ${plan.source.entry}`,
     `--confirm ${plan.confirm}`,
   ];
-  if (args.dryRun) {
-    next.push("--dry-run");
-  }
   if (args.allowDegraded) {
     next.push("--allow-degraded");
   }
@@ -651,21 +662,43 @@ function printSecurityVerification(verification: SecurityLedgerVerification): vo
 }
 
 /** Human-readable `security verify --repair-head`: the before/after checkpoint
- *  claims, the appended evidence event, and — on refusal — why nothing was
- *  written (a broken chain is never rebuilt from). */
+ *  claims, the appended evidence event, and — on failure — whether the store is
+ *  genuinely untouched (a broken chain is never rebuilt from) or the evidence
+ *  line was already anchored before the head write failed (never "nothing
+ *  written" in that case: the event stays on disk). */
 function printSecurityRepair(result: SecurityLedgerHeadRepairResult): void {
   const claim = (value: { seq: number; count: number; hash: string } | null): string =>
     value === null ? "absent" : `seq ${String(value.seq)} count ${String(value.count)} hash ${shortHash(value.hash)}`;
   if (!result.ok) {
-    console.error(`security ledger head repair refused (nothing written): ${result.error ?? "unknown error"}`);
-    const before = result.before;
-    if (before.ok) {
-      console.error("  checkpoint  ok (the failure is in the chain itself, so the head is not rebuilt)");
-    } else {
-      console.error(`  checkpoint  ${before.present ? `MISMATCH (${before.reason ?? "unknown"})` : "MISSING"}`);
-      console.error(`  expected    ${claim(before.expected)}`);
-      console.error(`  actual      ${claim(before.actual)}`);
+    const anchored = result.event;
+    if (anchored === null) {
+      console.error(`security ledger head repair refused (nothing written): ${result.error ?? "unknown error"}`);
+      const before = result.before;
+      if (before.ok) {
+        console.error("  checkpoint  ok (the failure is in the chain itself, so the head is not rebuilt)");
+      } else {
+        console.error(`  checkpoint  ${before.present ? `MISMATCH (${before.reason ?? "unknown"})` : "MISSING"}`);
+        console.error(`  expected    ${claim(before.expected)}`);
+        console.error(`  actual      ${claim(before.actual)}`);
+      }
+      return;
     }
+    // The evidence line is append-only: it stays on disk even when the head
+    // write failed afterwards, so "nothing written" would be a lie and a retry
+    // would append a SECOND security.repaired event (C7 P2).
+    if (result.after === null) {
+      console.error(`security ledger head repair FAILED (head not rebuilt): ${result.error ?? "unknown error"}`);
+      console.error(
+        `  evidence    event seq ${String(anchored.seq)} ${anchored.action} ns=${anchored.ns} is already anchored on disk — do not retry (a retry appends another event)`,
+      );
+      console.error("  next        fix why the head cannot be written (state/security-head.json must be a regular file inside the store), then security verify");
+      return;
+    }
+    console.error(`security ledger head repair FAILED (head rebuilt, but the ledger no longer verifies): ${result.error ?? "unknown error"}`);
+    console.error(
+      `  evidence    event seq ${String(anchored.seq)} ${anchored.action} ns=${anchored.ns} is already anchored on disk — do not retry (a retry appends another event)`,
+    );
+    console.error("  next        investigate the ledger with security verify; the evidence event stays anchored");
     return;
   }
   if (!result.repaired) {

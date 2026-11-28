@@ -655,6 +655,33 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     expect(verifySecurityLedger(root).checkpoint.reason).toBe("head-missing");
   });
 
+  test("--dry-run is refused on the writing security commands and writes nothing (C7 P1)", async () => {
+    appendEvents(2);
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    const ledgerBefore = readFileSync(file, "utf8");
+    unlinkSync(join(root, "state", "security-head.json"));
+
+    // --dry-run promises "write nothing": the repair path used to ignore it,
+    // append a security.repaired event and rebuild the head anyway.
+    const repair = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm", "--dry-run"]);
+    expect(repair.code).toBe(2);
+    expect(repair.stderr).toContain("--dry-run is only valid for apply");
+    expect(readFileSync(file, "utf8")).toBe(ledgerBefore);
+    expect(securityLedgerHead(root)).toBeNull();
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+    const verify = await runCli(["security", "verify", "--root", root]);
+    expect(verify.code).toBe(1);
+    expect(verify.stdout).toContain("checkpoint  MISSING");
+
+    // The flag is not silently absorbed by any other non-apply command either.
+    const list = await runCli(["security", "list", "--root", root, "--dry-run"]);
+    expect(list.code).toBe(2);
+    expect(list.stderr).toContain("--dry-run is only valid for apply");
+    const notes = await runCli(["notes", "list", "--root", root, "--dry-run"]);
+    expect(notes.code).toBe(2);
+    expect(notes.stderr).toContain("--dry-run is only valid for apply");
+  });
+
   test("security verify --repair-head --confirm rebuilds a deleted head and exits 0", async () => {
     appendEvents(3);
     unlinkSync(join(root, "state", "security-head.json"));
@@ -694,6 +721,45 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     expect(readFileSync(file, "utf8")).toBe(ledgerBefore);
     expect(readFileSync(join(root, "state", "security-head.json"), "utf8")).toBe(headBefore);
     expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+  });
+
+  test("a head write failure reports the anchored evidence event instead of claiming nothing was written", async () => {
+    appendEvents(1);
+    const outside = join(root, "outside-head.json");
+    writeFileSync(outside, "do-not-touch");
+    const headPath = join(root, "state", "security-head.json");
+    unlinkSync(headPath);
+    // A symlinked head is a safe-state-path violation: the evidence line lands,
+    // the rebuild is fenced.
+    symlinkSync(outside, headPath);
+
+    const run = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm"]);
+    expect(run.code).toBe(1);
+    expect(run.stdout).toBe("");
+    // "nothing written" would be a lie: seq 2 is already on disk and a retry
+    // appends a second security.repaired event.
+    expect(run.stderr).toContain("head not rebuilt");
+    expect(run.stderr).not.toContain("nothing written");
+    expect(run.stderr).toContain("seq 2");
+    expect(run.stderr).toContain("already anchored");
+    expect(run.stderr).toContain("do not retry");
+    expect(readFileSync(outside, "utf8")).toBe("do-not-touch");
+    expect(securityLedgerHead(root)).toBeNull();
+    const anchored = listSecurityEvents(root, { action: "security.repaired" });
+    expect(anchored).toHaveLength(1);
+    expect(anchored[0]).toMatchObject({ seq: 2, ns: "state/security-head.json" });
+    // The chain itself is intact; only the head checkpoint is still unrepaired.
+    const verify = await runCli(["security", "verify", "--root", root]);
+    expect(verify.code).toBe(1);
+    expect(verify.stdout).toContain("chain       ok");
+    expect(verify.stdout).toContain("head-invalid");
+
+    // Why the report says "do not retry": a blind retry appends a SECOND
+    // security.repaired event instead of fixing the fenced head.
+    const retry = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm"]);
+    expect(retry.code).toBe(1);
+    expect(retry.stderr).toContain("do not retry");
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(2);
   });
 
   test("security verify|list refuse a missing/unreadable root instead of reporting an empty ledger", async () => {
@@ -802,6 +868,32 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     const confirmOnVerify = await runCli(["security", "verify", "--root", root, "--confirm", "yes"]);
     expect(confirmOnVerify.code).toBe(2);
     expect(confirmOnVerify.stderr).toContain("--confirm is only valid for apply or security verify --repair-head");
+  });
+
+  test("--confirm is refused on commands that have no confirm opt-in (C7 P2)", async () => {
+    appendEvents(1);
+    // A bare --confirm used to parse as an empty hash and was silently accepted
+    // (exit 0) by every read-only command.
+    const bare = [
+      ["security", "list", "--root", root, "--confirm"],
+      ["security", "verify", "--root", root, "--confirm"],
+      ["notes", "list", "--root", root, "--confirm"],
+      ["conflicts", "list", "--root", root, "--confirm"],
+      ["plan", "--root", root, "--rel", "MEMORY.md", "--confirm"],
+    ] as string[][];
+    for (const args of bare) {
+      const run = await runCli(args);
+      expect(run.code).toBe(2);
+      expect(run.stderr).toContain("--confirm");
+    }
+    // Values are refused too: --confirm is CAS evidence for apply and the opt-in
+    // for the head repair, never a read-only command flag.
+    const valued = await runCli(["notes", "list", "--root", root, "--confirm", "abc123def456"]);
+    expect(valued.code).toBe(2);
+    expect(valued.stderr).toContain("--confirm is only valid for apply or security verify --repair-head");
+    // The rejected parses never touched the store.
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 1, count: 1 });
+    expect(listSecurityEvents(root, { action: "security.*" })).toEqual([]);
   });
 
   test("--help documents the security surface", async () => {

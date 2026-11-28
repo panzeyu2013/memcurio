@@ -100,6 +100,23 @@ export const SECURITY_EVENT_ACTIONS = [
 function ledgerDir(root) {
     return join(resolve(root), "state", "security");
 }
+/** Sanitized class of a filesystem fault. A ledger read error is copied into
+ *  the model-facing status JSON (`api.integrationStatus.securityLedger.error`),
+ *  so a raw fs message — which embeds the store's absolute path — must never
+ *  ride it: keep the error class only (C7 P2-7, same rule as the read faces'
+ *  degraded reasons). */
+function fsFailureCategory(error) {
+    const candidate = error;
+    const code = typeof candidate?.code === "string" ? candidate.code : "";
+    if (/^E[A-Z0-9]{1,20}$/.test(code) || /^SQLITE_[A-Z0-9_]{1,40}$/.test(code)) {
+        return code;
+    }
+    const name = typeof candidate?.name === "string" ? candidate.name : "";
+    if (name !== "" && name !== "Error" && /^[A-Za-z][A-Za-z0-9_]{1,40}$/.test(name)) {
+        return name;
+    }
+    return "unclassified ledger error";
+}
 function ledgerFiles(root) {
     const dir = ledgerDir(root);
     let entries;
@@ -110,7 +127,7 @@ function ledgerFiles(root) {
         if (err.code === "ENOENT") {
             return { files: [] };
         }
-        return { files: [], error: `security ledger directory is unreadable: ${String(err)}` };
+        return { files: [], error: `security ledger directory is unreadable: ${fsFailureCategory(err)}` };
     }
     const files = [];
     for (const entry of entries) {
@@ -243,7 +260,7 @@ function readFileEvents(path) {
         text = readFileSync(path, "utf8");
     }
     catch (err) {
-        return { events: [], errors: [`cannot read security ledger file: ${String(err)}`], unreadable: true };
+        return { events: [], errors: [`cannot read security ledger file: ${fsFailureCategory(err)}`], unreadable: true };
     }
     const events = [];
     const errors = [];

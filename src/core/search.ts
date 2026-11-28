@@ -1,6 +1,7 @@
 import { citationLineFilename, parseMemoryGroups } from "./capacity.js";
 import { Index } from "./db.js";
-import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
+import { auditRecoveryDegrade } from "./generation.js";
+import { isReadFaceRecoveryPending } from "./inject.js";
 import { readLenientText } from "./lenient.js";
 import { indexDb } from "./paths.js";
 import { redactSecrets } from "./sanitize.js";
@@ -251,7 +252,7 @@ export function resolveMemoryUsage(
   // (engine registerReadUsage) and any other caller must not derive provenance
   // from a half-applied handbook: the lenient reader would happily map the
   // mixed file. Count nothing and let the caller treat the read as degraded.
-  if (isRecoveryPending(root)) {
+  if (isReadFaceRecoveryPending(root)) {
     return { blocks: [], refs: [], droppedBlocks: 0 };
   }
   const maxBlocks = options.maxBlocks ?? MAX_USAGE_BLOCKS_PER_CALL;
@@ -319,8 +320,11 @@ export function resolveCitationUsage(root: string, entries: readonly string[], o
   // provenance of a block that is about to be rolled back (the lenient reader
   // happily serves the mixed file). Count nothing while recovery is pending;
   // the caller sees an empty plan and reports the degradation instead of a
-  // false usage tick.
-  if (isRecoveryPending(root)) {
+  // false usage tick. The gate is the shared read-face predicate (see
+  // inject.ts#isReadFaceRecoveryPending), not the marker alone: a leftover
+  // manifest with no marker would otherwise map provenance the other faces
+  // already report degraded (C7 P2-3).
+  if (isReadFaceRecoveryPending(root)) {
     return { blocks: [], refs: [], droppedBlocks: 0 };
   }
   const locators: MemoryUsageLocator[] = [];
@@ -426,8 +430,10 @@ export async function searchMemory(
   // Never serve hits from a half-applied generation: a stale line and a new
   // line could otherwise be reported as one consistent memory (review P1-1).
   // The degradation is SURFACED (review R2-P3): an empty answer from a store
-  // that is still recovering must not look like "no memory matches".
-  if (isRecoveryPending(root)) {
+  // that is still recovering must not look like "no memory matches". The gate
+  // is the shared read-face predicate (marker OR durable state scan), so search
+  // agrees with context/status on a manifest-only crash window (C7 P2-3).
+  if (isReadFaceRecoveryPending(root)) {
     auditRecoveryDegrade(root, "search");
     return { hits, blocked, degraded: true };
   }

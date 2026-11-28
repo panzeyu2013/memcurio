@@ -11,7 +11,7 @@ import {
 } from "./budget.js";
 import { readLenientText } from "./lenient.js";
 import { Index } from "./db.js";
-import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
+import { auditRecoveryDegrade, hasPendingRecovery, isRecoveryPending } from "./generation.js";
 import { indexDb } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
 
@@ -34,6 +34,19 @@ export function renderHitBlock(hits: readonly { rel: string; line: number; conte
   return ["Memory hits:", ...hits.map((hit) => renderHitLine(hit))].join("\n");
 }
 
+/** Crash-recovery verdict shared by every read face: the read faces used to
+ *  degrade on the checkpoint MARKER alone (one stat, the fast path), while
+ *  status/context OR the durable state scan. A crash can leave a parked
+ *  manifest / invalid manifest / blocking conflict bundle with no marker (or
+ *  the marker was cleared while a bundle remains), so the marker alone let
+ *  injection serve a pre-crash summary for a store whose search/read/list/cite
+ *  already answered degraded (review C7 P2-3). Every read face (inject, read,
+ *  list, search, cite) and status now share this ONE predicate. The scan is
+ *  three bounded directory reads, not a SQLite open. */
+export function isReadFaceRecoveryPending(root: string): boolean {
+  return isRecoveryPending(root) || hasPendingRecovery(root);
+}
+
 /** The read-path SUMMARY BLOCK — the DATA half of the memory context: the
  *  consolidated summary (sanitized, budget-capped) framed by explicit boundary
  *  markers, or an EMPTY string when there is nothing to inject yet. The how-to
@@ -45,7 +58,7 @@ export function renderMemoryContext(root: string, budgetTokens?: number): string
   // already applied and another not. Never inject from that half-state: skip
   // the block entirely (no summary is strictly better than a mixed one) and
   // audit the degradation.
-  if (isRecoveryPending(root)) {
+  if (isReadFaceRecoveryPending(root)) {
     auditRecoveryDegrade(root, "inject");
     return "";
   }

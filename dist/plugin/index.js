@@ -6,7 +6,7 @@ import { defineTool } from "@deepseek-ai/dsh-tools";
 import { WorkerAbortedError, WorkerProviderError, WorkerTimeoutError } from "../core/channel.js";
 import { pipelineConfig } from "../core/config.js";
 import { ProviderNotConfiguredError } from "../core/extract.js";
-import { MemcurioAdapter, integrationCite, integrationContext, integrationList, integrationRead, integrationRemember, integrationSearch, integrationStatus, isPendingNote, isRecoveryPending, recordSecurityEvent, } from "../api.js";
+import { MemcurioAdapter, integrationCite, integrationContext, integrationList, integrationRead, integrationRemember, integrationSearch, integrationStatus, isPendingNote, recordSecurityEvent, } from "../api.js";
 import { bootGcEnabled, dirtyStoreRoots, dshHome, liveSessions, memcurioBaseRoot, sweepBatch, storeRootsUnder, workspaceStoreRoot } from "./scope.js";
 import { Index } from "../core/db.js";
 import { withFileLock } from "../core/transaction.js";
@@ -14,7 +14,7 @@ import { recoverWorkspaceState, WORKSPACE_WRITE_LEASE_KEY } from "../core/consol
 import { appendLifecycleAudit, executeStoreGc, gcDirs, restoreTombstonedStore } from "../core/store-gc.js";
 export { workspaceStoreRoot } from "./scope.js";
 import { DEFAULT_MAX_INJECT_TOKENS } from "../core/budget.js";
-import { renderReadPathInstructions } from "../core/inject.js";
+import { isReadFaceRecoveryPending, renderReadPathInstructions } from "../core/inject.js";
 import { lenientFileStat, readLenientText } from "../core/lenient.js";
 import { sanitizeForInjection } from "../core/sanitize.js";
 import { indexDb, memoryWorkspace } from "../core/paths.js";
@@ -968,6 +968,25 @@ async function runTool(runtime, exec, operation) {
     }
     return result;
 }
+/** Query-time structural faults the citation resolver can hit after the store
+ *  opened: the managed MEMORY.md replaced by a directory, or an unreadable /
+ *  looping memory workspace path. Same bounded list the api read faces degrade
+ *  on; anything else is a caller/state error and must still fail the tool call
+ *  (C7 P2-4). */
+const CITATION_STRUCTURAL_CODES = new Set([
+    "EISDIR", "ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG", "EIO", "EMFILE", "ENFILE",
+]);
+function isCitationStoreFault(error) {
+    const candidate = error;
+    const code = typeof candidate?.code === "string" ? candidate.code : "";
+    if (CITATION_STRUCTURAL_CODES.has(code)) {
+        return true;
+    }
+    // core/read.ts + core/lenient.ts refuse a non-file path with a plain Error.
+    // In the citation path the only workspace document read is the managed
+    // MEMORY.md, so this message cannot describe a caller-supplied path.
+    return typeof candidate?.message === "string" && candidate.message.includes("memory path is not a file");
+}
 function stringArg(value, key, required = false, maxLength = Number.MAX_SAFE_INTEGER) {
     if (value === undefined && !required)
         return undefined;
@@ -1223,28 +1242,43 @@ searchBackend, gate) {
                 throw new TypeError("memory_cite requires at least one entry or rolloutId");
             }
             return runTool(runtime, exec, async (gateOpen) => {
-                // A4: MEMORY.md:l-l citations expand to the blocks they cover; the
-                // turn de-duplicator drops anything search/read already counted and
-                // caps one citation call at 8 blocks. The engine still performs the
-                // counting, so "counted" stays the authoritative rollout-key list.
-                const plan = resolveCitationUsage(runtime.root, [...entries, ...rolloutIds]);
-                const refs = collectUsageRefs(runtime, plan);
-                if (refs.length === 0) {
-                    // R2-P3: a citation dropped by the recovery gate must not look like a
-                    // normal "nothing to count" answer — the caller reports the degraded
-                    // read face instead of a silent zero.
-                    return JSON.stringify(isRecoveryPending(runtime.root) ? { counted: 0, degraded: true } : { counted: 0 });
+                try {
+                    // A4: MEMORY.md:l-l citations expand to the blocks they cover; the
+                    // turn de-duplicator drops anything search/read already counted and
+                    // caps one citation call at 8 blocks. The engine still performs the
+                    // counting, so "counted" stays the authoritative rollout-key list.
+                    const plan = resolveCitationUsage(runtime.root, [...entries, ...rolloutIds]);
+                    const refs = collectUsageRefs(runtime, plan);
+                    if (refs.length === 0) {
+                        // R2-P3: a citation dropped by the recovery gate must not look like
+                        // a normal "nothing to count" answer — the caller reports the
+                        // degraded read face instead of a silent zero. C7 P2-3: the shared
+                        // read-face predicate, so a manifest-only crash window is reported
+                        // like the other faces instead of as a silent zero.
+                        return JSON.stringify(isReadFaceRecoveryPending(runtime.root) ? { counted: 0, degraded: true } : { counted: 0 });
+                    }
+                    const cite = await integrationCite(runtime.root, refs, {
+                        isPaused: () => !gateOpen(),
+                    });
+                    const counted = cite.counted;
+                    if (counted.length && gateOpen()) {
+                        // Only the refs the engine actually counted reach the UI timeline:
+                        // unknown keys are dropped by registerMemoryUsage.
+                        bridge.tagCitations(runtime.session.id, counted);
+                    }
+                    return JSON.stringify("degraded" in cite && cite.degraded ? { counted: counted.length, degraded: true } : { counted: counted.length });
                 }
-                const cite = await integrationCite(runtime.root, refs, {
-                    isPaused: () => !gateOpen(),
-                });
-                const counted = cite.counted;
-                if (counted.length && gateOpen()) {
-                    // Only the refs the engine actually counted reach the UI timeline:
-                    // unknown keys are dropped by registerMemoryUsage.
-                    bridge.tagCitations(runtime.session.id, counted);
+                catch (error) {
+                    // P2-4 filter: the citation resolver reads MEMORY.md BEFORE
+                    // integrationCite's own fail-soft layer, so a managed document
+                    // replaced by a directory (or an unreadable memory workspace) used to
+                    // throw "memory path is not a file" out of the model tool. Answer the
+                    // same degraded shape as the recovery gate; caller errors, the pause
+                    // gate and aborts still fail the call.
+                    if (!isCitationStoreFault(error))
+                        throw error;
+                    return JSON.stringify({ counted: 0, degraded: true });
                 }
-                return JSON.stringify("degraded" in cite && cite.degraded ? { counted: counted.length, degraded: true } : { counted: counted.length });
             });
         },
     }));
@@ -2840,7 +2874,11 @@ export function apply(ctx, config = {}) {
             // store for the rest of the window (probe: pending→cleared stayed at 0
             // injected until memory_summary.md changed). Leave the latch undefined
             // so the step after recovery injects.
-            if (runtime.enabled && !isRecoveryPending(runtime.root))
+            // C7 P2-3: the same predicate the renderer gates on — a manifest-only
+            // window also withholds the summary, and latching THAT empty build
+            // would strand the recovered summary just like the marker-only bug
+            // above.
+            if (runtime.enabled && !isReadFaceRecoveryPending(runtime.root))
                 runtime.emptySummaryFingerprint = fingerprint;
             return decision;
         }

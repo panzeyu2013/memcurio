@@ -13,7 +13,7 @@ import {
   searchMemory,
 } from "../src/core/search.js";
 import { integrationCite } from "../src/api.js";
-import { markRecoveryPending } from "../src/core/generation.js";
+import { clearRecoveryPending, markRecoveryPending, prepareGeneration } from "../src/core/generation.js";
 import { ensureLayout } from "../src/core/paths.js";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
 import { Index } from "../src/core/db.js";
@@ -500,6 +500,26 @@ describe("degraded read face (R2-P3)", () => {
     // The API gate agrees and reports the degradation.
     const cited = await integrationCite(dir, ["MEMORY.md:3-3"]);
     expect(cited).toEqual({ counted: [], degraded: true });
+  });
+  test("a manifest-only crash window degrades search and provenance alike (C7 P2-3)", async () => {
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: cited\n\n- cited fact\n");
+    prepareGeneration(
+      dir,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      { "MEMORY.md": { present: true, content: "# Task Group: cited\n\n- cited fact\n" } },
+      { "MEMORY.md": { present: true, content: "# Task Group: cited\n\n- new fact\n" } },
+      {},
+      {},
+      { owner: "c7-rec-owner", seq: 1 },
+    );
+    // The crash window the marker-only gate missed: no marker, parked manifest.
+    clearRecoveryPending(dir);
+    const result = await searchMemory(dir, "cited", 10);
+    expect(result.hits).toEqual([]);
+    expect(result.degraded).toBe(true);
+    expect(resolveCitationUsage(dir, ["MEMORY.md:3-3"])).toEqual({ blocks: [], refs: [], droppedBlocks: 0 });
+    expect(resolveMemoryUsage(dir, [{ rel: "MEMORY.md" }])).toEqual({ blocks: [], refs: [], droppedBlocks: 0 });
+    expect(await integrationCite(dir, ["MEMORY.md:3-3"])).toEqual({ counted: [], degraded: true });
   });
 });
 

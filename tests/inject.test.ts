@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { estimateTokens } from "../src/core/budget.js";
+import { clearRecoveryPending, markRecoveryPending, prepareGeneration } from "../src/core/generation.js";
 import { renderMemoryContext, renderReadPathInstructions, renderStaticContext } from "../src/core/inject.js";
 import { ensureLayout, memoryWorkspace } from "../src/core/paths.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
@@ -126,6 +127,39 @@ describe("renderReadPathInstructions", () => {
     expect(text).not.toContain("grep MEMORY.md");
   });
 });
+
+describe("the injection gate shares the read-face recovery predicate (C7 P2-3)", () => {
+  /** Park a durable generation and clear the marker: the crash window the
+   *  renderer used to ignore (one stat on the marker) while context/status
+   *  already reported the store degraded. */
+  function parkManifestOnly(): void {
+    prepareGeneration(
+      dir,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      { "MEMORY.md": { present: true, content: "old handbook\n" } },
+      { "MEMORY.md": { present: true, content: "new handbook\n" } },
+      {},
+      {},
+      { owner: "c7-rec-owner", seq: 1 },
+    );
+    clearRecoveryPending(dir);
+  }
+
+  test("a leftover manifest with no marker withholds the pre-crash summary", () => {
+    writeWorkspaceText(dir, "memory_summary.md", "v1\n\n## User Profile\n\n- summary from before the crash\n");
+    parkManifestOnly();
+    expect(renderMemoryContext(dir)).toBe("");
+    expect(renderStaticContext(dir)).toBe("");
+  });
+
+  test("the marker-only case keeps the same empty answer", () => {
+    writeWorkspaceText(dir, "memory_summary.md", "v1\n\n## User Profile\n\n- summary from before the crash\n");
+    markRecoveryPending(dir, { id: "test-generation", seq: 1, at: new Date().toISOString(), stage: "prepared" });
+    expect(renderMemoryContext(dir)).toBe("");
+    expect(renderStaticContext(dir)).toBe("");
+  });
+});
+
 describe("A6 lenient summary reads", () => {
   test("a >1MiB summary injects a bounded head+tail instead of throwing", () => {
     mkdirSync(join(dir, "memory"), { recursive: true });

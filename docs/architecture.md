@@ -73,7 +73,7 @@ policy key 是 canonical 绝对路径（`no-cwd` 为保留值）；store 目录�
 
 ```
 src/
-├── api.ts           稳定的宿主集成边界（integration* 读写入口 + 类型导出；宿主包只从 api/engine 入口消费）
+├── api.ts           稳定的宿主集成边界（integration* 读写入口 + 类型导出；坏 store/坏文件的读面降级占位 + 脱敏 reason，写面 fail-closed；宿主包只从 api/engine 入口消费）
 ├── engine.ts        宿主集成引擎（MemcurioAdapter：会话记账 / durable checkpoint / worker / 注入 / 压缩上下文 / 自动整合）
 ├── core/
 │   ├── adhoc.ts        ad-hoc notes（add/list/pending/markApplied + 脱敏 + v12 provenance/revoke 墓碑）
@@ -223,7 +223,8 @@ prune（引擎内自动执行，无 CLI；两阶段、可恢复）：
   入口破坏性 prune 先过恢复门：pending 时先 recoverWorkspaceState；仍不安全则本轮跳过 prune（只删除空窗，
   避免回滚侧 citation 指向已被剪掉的证据），其余流程继续，整合内部会按 blocked(recovery) 处理；
    入口 prune 本身在 workspace write lease 内同步执行（被外部 writer 占用则跳过并审计一次，下一轮补）
-  → 期间 state/recovery_pending.json 存在：search/list/read/inject/cite 统一降级，绝不提供半应用内容
+  → 期间 state/recovery_pending.json 存在：search/list/read/context/inject/cite 统一降级，绝不提供半应用内容
+    （store 打不开或 memory 文件查询期结构错误时，read/context 也返回降级占位 + 脱敏 reason；写面仍 fail-closed）
   → 恢复安全后清 marker；未解决冲突阻塞后续提交，直到 operator 收敛
 冲突收敛（A1，operator）
   scripts/memcurio-restore.ts conflicts list|resolve --id --resolution rollback-to-before|accept-current
@@ -245,6 +246,8 @@ prune（引擎内自动执行，无 CLI；两阶段、可恢复）：
   O_APPEND+fsync、跨进程 .append.lock、残尾截断记 security.repaired；事件 fsync 之后原子写 head（seq/hash/count，0600），
   「链仍自洽但尾被裁/最新月被删」由 head 检查点发现（verify.checkpoint 7 种 reason；summary.checkpointOk/bytes）；
   operator 入口 scripts/memcurio-restore.ts security verify|list（exit 0 clean / 1 finding / 2 usage）；
+  head 显式修复 security verify --repair-head --confirm：同一 append 锁内先验链（链坏拒绝、不写），
+  否则先追加 security.repaired（reason + prev/expected/actual + actor）再按账本文件重建 head（空账本=零 head；幂等）
   非崩溃类 head 不一致先记 security.head_mismatch 再重建头（head-behind 崩溃窗口除外）；
   fail-soft（写不进不影响业务动作）；head 与账本同受 store 写权限约束，能重写整份文件的本地写者可重算链与 head，
   两者一起删除会退化成健康空账本，故非 HMAC/外部锚定；无大小上限（月度文件只增）

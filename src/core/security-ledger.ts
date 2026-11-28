@@ -280,6 +280,24 @@ function ledgerDir(root: string): string {
   return join(resolve(root), "state", "security");
 }
 
+/** Sanitized class of a filesystem fault. A ledger read error is copied into
+ *  the model-facing status JSON (`api.integrationStatus.securityLedger.error`),
+ *  so a raw fs message — which embeds the store's absolute path — must never
+ *  ride it: keep the error class only (C7 P2-7, same rule as the read faces'
+ *  degraded reasons). */
+function fsFailureCategory(error: unknown): string {
+  const candidate = error as { code?: unknown; name?: unknown } | null;
+  const code = typeof candidate?.code === "string" ? candidate.code : "";
+  if (/^E[A-Z0-9]{1,20}$/.test(code) || /^SQLITE_[A-Z0-9_]{1,40}$/.test(code)) {
+    return code;
+  }
+  const name = typeof candidate?.name === "string" ? candidate.name : "";
+  if (name !== "" && name !== "Error" && /^[A-Za-z][A-Za-z0-9_]{1,40}$/.test(name)) {
+    return name;
+  }
+  return "unclassified ledger error";
+}
+
 function ledgerFiles(root: string): { files: LedgerFile[]; error?: string } {
   const dir = ledgerDir(root);
   let entries: Dirent[];
@@ -289,7 +307,7 @@ function ledgerFiles(root: string): { files: LedgerFile[]; error?: string } {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       return { files: [] };
     }
-    return { files: [], error: `security ledger directory is unreadable: ${String(err)}` };
+    return { files: [], error: `security ledger directory is unreadable: ${fsFailureCategory(err)}` };
   }
   const files: LedgerFile[] = [];
   for (const entry of entries) {
@@ -433,7 +451,7 @@ function readFileEvents(path: string): { events: SecurityEvent[]; errors: string
   try {
     text = readFileSync(path, "utf8");
   } catch (err) {
-    return { events: [], errors: [`cannot read security ledger file: ${String(err)}`], unreadable: true };
+    return { events: [], errors: [`cannot read security ledger file: ${fsFailureCategory(err)}`], unreadable: true };
   }
   const events: SecurityEvent[] = [];
   const errors: string[] = [];
