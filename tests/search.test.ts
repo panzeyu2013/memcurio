@@ -273,6 +273,24 @@ describe("ranked retrieval", () => {
   });
 });
 
+/** R4F-2: the query expander's bigrams follow the index's both-CJK rule. A
+ *  cross-script pair ("2部" from "v12部署") is not a token the corpus can carry
+ *  as a unit, and expanding it made the default lexical scan match unrelated
+ *  lines such as "v12部门". */
+describe("mixed-script query expansion (R4F-2)", () => {
+  test("a cross-script pair is not a query term on the lexical backend", async () => {
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: t\n\n- v12部门 说明\n- v12部署 生产环境\n");
+    // The literal word still matches; the unrelated line (which only shares
+    // the "2部" character pair) no longer does.
+    const lexical = await searchMemory(dir, "v12部署", 10);
+    expect(lexical.hits.map((hit) => hit.content)).toEqual(["- v12部署 生产环境"]);
+    // The same two characters split across the ASCII/CJK boundary still work
+    // as the CJK bigram 部署, so the indexed backend agrees.
+    const indexed = await searchMemory(dir, "v12部署", 10, { backend: "fts5" });
+    expect(indexed.hits.map((hit) => hit.content)).toEqual(["- v12部署 生产环境"]);
+  });
+});
+
 describe("A6 top-K and lenient scan", () => {
   test("clamps the top-K window instead of throwing", async () => {
     const lines = ["# Task Group: clamp"];

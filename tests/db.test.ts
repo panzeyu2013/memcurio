@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import { Index, addMissingColumns } from "../src/core/db.js";
+import { Index, addMissingColumns, isPendingNote } from "../src/core/db.js";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
 import { memoryBlocksToken, parseMemoryBlocks } from "../src/core/capacity.js";
 import { openDb } from "../src/core/sqlite.js";
@@ -506,6 +506,36 @@ describe("ad_hoc_notes", () => {
     } finally {
       idx.close();
     }
+  });
+
+  test("noteMarkApplied returns the ids it applied and never applies a revoked note (R4V-P2)", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      idx.noteAdd({ id: "pending", filename: "pending.md", kind: "remember", content: "a", createdAt });
+      idx.noteAdd({ id: "revoked", filename: "revoked.md", kind: "remember", content: "b", createdAt });
+      idx.noteAdd({ id: "done", filename: "done.md", kind: "remember", content: "c", createdAt, applied: true });
+      expect(idx.noteRevoke("revoked", "2026-01-02T00:00:00.000Z")).toBe("revoked");
+
+      // A revoked row must not become "revoked + applied": the tombstone claims
+      // it was never merged. An already-applied row is not re-applied either,
+      // so the caller can tell exactly which notes this commit consumed.
+      expect(idx.noteMarkApplied(["pending", "revoked", "done"])).toEqual(["pending"]);
+      expect(idx.noteGet("pending")?.applied).toBe(true);
+      expect(idx.noteGet("revoked")?.applied).toBe(false);
+      expect(idx.noteGet("revoked")?.revokedAt).toBe("2026-01-02T00:00:00.000Z");
+      expect(idx.noteMarkApplied([])).toEqual([]);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("isPendingNote is the one pending definition shared by every surface (R4V-P4)", () => {
+    expect(isPendingNote({ applied: false, revokedAt: null })).toBe(true);
+    expect(isPendingNote({ applied: false })).toBe(true);
+    expect(isPendingNote({ applied: false, revokedAt: "2026-01-01T00:00:00.000Z" })).toBe(false);
+    expect(isPendingNote({ applied: true, revokedAt: null })).toBe(false);
+    expect(isPendingNote({ applied: true, revokedAt: "2026-01-01T00:00:00.000Z" })).toBe(false);
   });
 });
 
@@ -1472,6 +1502,51 @@ describe("schema v12 memory blocks", () => {
       expect(sources[0]?.rolloutKey).toBe(`~${rowless}`);
       // A live non-stale block's source is keep evidence.
       expect(idx.blockKeepFilenames()).toEqual({ cited: [rowless], pinned: [] });
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("a pinned block keeps its sources across a same-block rewrite until an explicit unpin (R4V-2)", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      const fileA = seedRow(idx, "pinned|a");
+      const fileB = seedRow(idx, "pinned|b");
+      const first = handbookWith([{ header: "pinned", flags: ["pinned: user"], citations: [fileA] }]);
+      idx.withTransaction(() => {
+        idx.blocksReplace(parseMemoryBlocks(first), {
+          syncedAt: "2026-01-01T00:00:00.000Z",
+          contentHash: memoryBlocksToken(first),
+        });
+      });
+      expect(idx.blockKeepFilenames()).toEqual({ cited: [], pinned: [fileA] });
+
+      // SAME header + SAME pinned flag, citation replaced. The pin is a user
+      // guarantee, so the old source must survive the rebuild: deleting it here
+      // would make it a prune candidate on the very next plan.
+      const rewritten = handbookWith([{ header: "pinned", flags: ["pinned: user"], citations: [fileB] }]);
+      idx.withTransaction(() => {
+        idx.blocksReplace(parseMemoryBlocks(rewritten), {
+          syncedAt: "2026-01-02T00:00:00.000Z",
+          contentHash: memoryBlocksToken(rewritten),
+        });
+      });
+      expect(idx.blockKeepFilenames().pinned.sort()).toEqual([fileA, fileB].sort());
+      const block = idx.blocksList()[0];
+      expect(block?.lastReinforcedAt).toBe("2026-01-02T00:00:00.000Z");
+      expect(block?.firstSeenAt).toBe("2026-01-01T00:00:00.000Z");
+
+      // An explicit unpin restores normal replacement: the citation the
+      // handbook no longer carries stops being keep evidence.
+      const unpinned = handbookWith([{ header: "pinned", citations: [fileB] }]);
+      idx.withTransaction(() => {
+        idx.blocksReplace(parseMemoryBlocks(unpinned), {
+          syncedAt: "2026-01-03T00:00:00.000Z",
+          contentHash: memoryBlocksToken(unpinned),
+        });
+      });
+      expect(idx.blockKeepFilenames().pinned).toEqual([]);
+      expect(idx.blockSources().map((source) => source.artifactFilename)).toEqual([fileB]);
     } finally {
       idx.close();
     }

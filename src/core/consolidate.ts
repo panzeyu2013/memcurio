@@ -2027,6 +2027,15 @@ function blockProtectedSources(
 ): { cited: string[]; pinned: string[]; fresh: boolean } {
   const fresh = idx.memoryBlocksContentHash() === createHash("sha256").update(content).digest("hex");
   const keep = idx.blockKeepFilenames();
+  // R4V-1: the content token alone cannot prove the mirror is intact. A store
+  // whose block rows were LOST (self-heal by a build that did not clear the
+  // derived meta, a manual DELETE) keeps the token, so "fresh" would report an
+  // EMPTY citation set for a handbook full of citations and every one of them
+  // would lose its retention protection. An empty mirror next to a parsing
+  // handbook is a lost mirror: degrade to the parser (fail-safe).
+  if (fresh && idx.memoryBlocksCount() === 0 && parseCitations(content).length > 0) {
+    return { cited: [], pinned: keep.pinned, fresh: false };
+  }
   return { cited: fresh ? keep.cited : [], pinned: keep.pinned, fresh };
 }
 
@@ -3471,8 +3480,21 @@ export async function runConsolidation(
       idx.withTransaction(() => {
         generationCrashPoint("in-commit");
         const consumed = new Set(result.consumedNoteFilenames ?? []);
-        for (const note of freshPlan.notes.filter((n) => consumed.has(n.filename))) {
-          idx.noteMarkApplied([note.id]);
+        const consumedNotes = freshPlan.notes.filter((n) => consumed.has(n.filename));
+        // R4V-P2: a note revoked while the provider was running must not become
+        // "revoked + applied": the tombstone claims it was never merged, and a
+        // row marked applied would contradict that audit trail (and was possible
+        // with no guard between the plan read and this commit). noteMarkApplied
+        // skips it; report the skip instead of losing the consumed accounting.
+        const appliedNoteIds = new Set(idx.noteMarkApplied(consumedNotes.map((note) => note.id)));
+        for (const note of consumedNotes) {
+          if (!appliedNoteIds.has(note.id)) {
+            const currentNote = idx.noteGet(note.id);
+            if (currentNote !== undefined && currentNote.revokedAt !== null) {
+              idx.audit("adhoc.skip", "-", `note revoked before commit; not marked applied (${note.filename})`);
+            }
+            continue;
+          }
           // Record the merged file content so an in-place edit of the note
           // file is detected as new work next time (codex-style).
           idx.noteSyncContent(note.id, note.content);

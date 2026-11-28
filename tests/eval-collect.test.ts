@@ -290,6 +290,20 @@ describe("eval-collect collector (synthetic store)", () => {
     expect(Object.keys(suites)).toEqual(["retrieval-v2", "extraction-v2"]);
   });
 
+  test("a corrupt raw session log fails closed and names the offending file", () => {
+    const base = temp.root("memcurio-eval-corrupt-log-");
+    const storeRoot = join(base, "raw");
+    const outDir = join(base, "v2");
+    mkdirSync(storeRoot, { recursive: true });
+    const { selection } = buildFakeStore(storeRoot);
+    writeSelection(outDir, selection);
+    const corruptPath = join(storeRoot, "fake-session-b", "session.v4.jsonl.zstd");
+    writeFileSync(corruptPath, Buffer.from("definitely not a zstd frame\n"));
+    const corrupt = runScript(collectorScript, ["collect", "--sessions-dir", storeRoot, "--workspace", demoWorkspace, "--out", outDir]);
+    expect(corrupt.status).toBe(2);
+    expect(corrupt.stderr).toContain(corruptPath);
+  });
+
   test("refuses when a pinned raw session file drifted from selection sha256 (exit 2)", () => {
     const base = temp.root("memcurio-eval-drift-");
     const storeRoot = join(base, "raw");
@@ -316,6 +330,63 @@ describe("committed eval/quality/v2 fixture", () => {
     expect(workspace.files).toBe(15);
     expect(workspace.rollouts).toBe(12);
     expect(Number(workspace.lines)).toBeGreaterThanOrEqual(150);
+    // The privacy gate must cover every committed data surface, including the
+    // sessions/*.json evidence that the workspace de-duplication/caps drop.
+    const scanned = asArray(asRecord(report.privacy, "privacy").scanned, "privacy.scanned").map((rel) => asString(rel, "scanned"));
+    expect(scanned).toContain("fixtures/workspace.json");
+    expect(scanned).toContain("gold/retrieval-v2.jsonl");
+    expect(scanned).toContain("gold/extraction-v2.jsonl");
+    expect(scanned.filter((rel) => /^sessions\/s\d+\.json$/.test(rel))).toHaveLength(12);
+  });
+
+  test("verify fails closed on a secret in a session line that never enters the workspace", () => {
+    const copyDir = join(temp.root("memcurio-eval-session-scan-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const workspace = asRecord(readJson(join(copyDir, "fixtures", "workspace.json")), "workspace");
+    const workspaceText = asArray(workspace.files, "files")
+      .map((rawFile) => asString(asRecord(rawFile, "file").content, "content"))
+      .join("\n");
+
+    // Pick a session evidence line that the workspace build drops (de-duplicated
+    // across sessions or ranked past the per-session caps). Those 99/285 lines
+    // are invisible to the byte-identical rebuild gate.
+    let sessionName = "";
+    let lineIndex = -1;
+    const sessionNames = readdirSync(join(copyDir, "sessions"))
+      .filter((name) => name.endsWith(".json") && name !== "selection.json")
+      .sort();
+    for (const name of sessionNames) {
+      const session = asRecord(readJson(join(copyDir, "sessions", name)), "session " + name);
+      const lines = asArray(session.lines, "session lines");
+      const found = lines.findIndex((rawLine) => !workspaceText.includes(asString(asRecord(rawLine, "line").text, "line text")));
+      if (found >= 0) {
+        sessionName = name;
+        lineIndex = found;
+        break;
+      }
+    }
+    expect(lineIndex).toBeGreaterThanOrEqual(0);
+
+    const sessionPath = join(copyDir, "sessions", sessionName);
+    const session = asRecord(readJson(sessionPath), "session");
+    const line = asRecord(asArray(session.lines, "session lines")[lineIndex], "line");
+    line.text = asString(line.text, "line text")
+      + " leaked -----BEGIN RSA PRIVATE KEY----- AKIAIOSFODNN7EXAMPLE Bearer eyJhbGciOiJIUzI1NiJ9payloadsignature12345";
+    writeFileSync(sessionPath, JSON.stringify(session, null, 2) + "\n");
+
+    const build = runScript(collectorScript, ["build", "--out", copyDir]);
+    expect(build.status).toBe(0);
+    // Proof the leak is outside the rebuild gate: workspace stays byte-identical.
+    expect(readFileSync(join(copyDir, "fixtures", "workspace.json"), "utf8")).toBe(
+      readFileSync(join(qualityDir, "fixtures", "workspace.json"), "utf8"),
+    );
+    const result = runScript(collectorScript, ["verify", "--out", copyDir]);
+    expect(result.status).toBe(1);
+    const report = asRecord(JSON.parse(result.stdout) as unknown, "verify report");
+    expect(report.ok).toBe(false);
+    const failures = asArray(report.failures, "failures").join("\n");
+    expect(failures).toContain("privacy scan failed for sessions/" + sessionName);
+    for (const flag of ["private-key", "aws-access-key", "bearer-token"]) expect(failures).toContain(flag);
   });
 
   test("manifest carries the documented consent, provenance and suite configuration", () => {

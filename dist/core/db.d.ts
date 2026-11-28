@@ -47,6 +47,15 @@ export interface AdHocNoteRow {
      *  re-adopted, but the row and its file are kept (B7). */
     revokedAt: string | null;
 }
+/** The ONE "still needs consolidation" predicate (R4V-P4): a note is pending
+ *  work only while it is NEVER applied AND not tombstoned by a revoke. Every
+ *  surface (status counts, search, the engine's actionable check) must agree;
+ *  the core owns it so a caller-side copy cannot drift. Layered conditions
+ *  (e.g. "needs a model channel") wrap this predicate, they never redefine it. */
+export declare function isPendingNote(note: {
+    applied: boolean;
+    revokedAt?: string | null;
+}): boolean;
 /** One MEMORY.md Task Group block mirrored into the v12 block table. */
 export interface MemoryBlockRow {
     blockId: string;
@@ -269,7 +278,13 @@ export declare class Index {
      *  forget/purge path instead. The row and its file are never deleted; only
      *  revoked_at is set, and a second revoke is a no-op on the timestamp. */
     noteRevoke(id: string, revokedAt: string): "revoked" | "already_revoked" | "applied" | "not_found";
-    noteMarkApplied(ids: string[]): void;
+    /** Mark the given notes applied and return the ids this call actually
+     *  applied. The revoked guard is load-bearing (R4V-P2): a note can be revoked
+     *  between the plan that listed it and this commit, and a row that is both
+     *  `revoked` (tombstone: "never merged") and `applied` would make the audit
+     *  trail contradict itself. A revoked or already-applied row simply does not
+     *  change; the caller decides what to report. */
+    noteMarkApplied(ids: string[]): string[];
     /** Record the file's current content after a note was merged, so an
      *  in-place edit of the note file is detected as new work on the next
      *  consolidation (codex-style: note edits are diff input). */
@@ -294,6 +309,12 @@ export declare class Index {
      *  was never backfilled: the caller must rebuild, not assume "fresh". */
     memoryBlocksContentHash(): string | undefined;
     memoryBlocksSyncedAt(): string | undefined;
+    /** Number of mirrored blocks (live AND soft-deleted). The content token alone
+     *  cannot prove the mirror is intact: an EMPTY table with a live token means
+     *  the rows were lost (self-heal by an older build, manual DELETE), not that
+     *  the handbook cites nothing, so the keep-set falls back to the parser and
+     *  the backfill rebuilds instead of trusting "fresh" (R4V-1). */
+    memoryBlocksCount(): number;
     /** Rebuild the block mirror from ONE handbook parse (caller wraps this in
      *  withTransaction). Idempotent and content-token driven:
      *  - a block seen for the first time is inserted (first_seen_at = now);

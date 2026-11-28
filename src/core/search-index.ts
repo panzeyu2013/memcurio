@@ -20,10 +20,20 @@
  * new one — never a half-filled table.
  *
  * Rows whose line fails the injection scan are stored with grams only: the raw
- * promptware text must not be recoverable from the index (it is only counted as
- * blocked, exactly like the lexical scanner). Files above the workspace size
- * limit are skipped, and the byte/line budgets bound one build the same way the
- * lexical scan is bounded.
+ * line is never persisted and can never be a search hit (it is only counted as
+ * blocked, exactly like the lexical scanner). This is not a confidentiality
+ * boundary: the token set still exposes the line's words and CJK bigrams.
+ * Files above the workspace size limit are skipped, and the byte/line budgets
+ * bound one build the same way the lexical scan is bounded.
+ *
+ * The body is a cache of BOTH the files and the current tokenizer/grammar
+ * policy: the meta carries a {@link SEARCH_INDEX_FORMAT} and the query path
+ * re-runs the injection scan on every candidate line, so an index written by
+ * an older policy is rebuilt (never served) and a newer promptware rule wins
+ * even before a rebuild. A matching file revision alone is not sufficient:
+ * the persisted meta is only trusted when the table body still holds exactly
+ * the rows it describes (a manual DELETE, or a DROP followed by an object-only
+ * repair, leaves an EMPTY table whose revision still matches).
  */
 import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
@@ -38,6 +48,12 @@ import { MAX_WORKSPACE_FILE_BYTES, listWorkspaceFiles, readWorkspaceText } from 
 /** Meta key holding the {@link SearchIndexMeta} JSON: the index revision plus the
  *  build statistics the query path needs (line count for IDF, truncation flag). */
 export const SEARCH_INDEX_META_KEY = "memory_fts_meta";
+/** On-disk index format/policy version. Bump whenever the gram tokenizer, the
+ *  document-frequency/IDF strategy, the meta shape or the injection-sanitizer
+ *  rules change in a way that makes existing rows wrong: a persisted revision
+ *  is only reusable when the meta was written by THIS version. 0 is a legacy
+ *  index from before the field existed (rebuilt on first use). */
+export const SEARCH_INDEX_FORMAT = 1;
 /** Byte/line ceilings for one build: the same order of magnitude as the
  *  per-call lexical scan budget, so one build can never scan the whole corpus. */
 export const SEARCH_INDEX_BUDGET_BYTES = 32 * 1024 * 1024;
@@ -52,8 +68,9 @@ const INSERT_CHUNK_ROWS = 1_000;
 const MAX_SKIPPED_DETAILS = 20;
 const MAX_GRAM_TOKENS_PER_TERM = 32;
 /** Matches search.ts's expanded-term ceiling (MAX_SEARCH_QUERY_WORDS * 4), so a
- *  long CJK query can still surface lines that only share its later bigrams. */
-const MAX_GRAM_TOKENS_PER_QUERY = 128;
+ *  long CJK query can still surface lines that only share its later bigrams.
+ *  Exported so the query path can report the ceiling it fell back on. */
+export const MAX_GRAM_TOKENS_PER_QUERY = 128;
 const ROLLOUT_REL_PREFIX = "rollout_summaries/";
 
 /** Unicode ranges whose scripts have no word separators (Han, kana, Hangul).
@@ -63,6 +80,8 @@ export const CJK_CHAR = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u
 const WORD_CHAR = /[\p{L}\p{N}]/u;
 
 export interface SearchIndexMeta {
+  /** Format/policy version that wrote this index ({@link SEARCH_INDEX_FORMAT}). */
+  format: number;
   /** Hash of (rel, size, mtime) for every searchable file at build time. */
   revision: string;
   /** Total lines scanned by the build (the IDF denominator). */
@@ -166,7 +185,12 @@ export function searchIndexGrams(text: string): string {
 }
 
 /** FTS5 clauses for ONE query term. Word tokens become prefix phrases (substring
- *  recall like the lexical scanner); CJK tokens are exact bigrams. */
+ *  recall like the lexical scanner); CJK tokens are exact bigrams, using the
+ *  SAME both-characters-CJK rule as {@link searchIndexGrams}. A one-character
+ *  ASCII/digit fragment is not a usable clause: the index DOES store one-letter
+ *  word tokens, but querying "2" as a prefix would match every "2026…" line and
+ *  flood the candidate ceiling (R4F-2). A term with no clause is reported as
+ *  "uncovered" by {@link searchIndexQueryPlan} and the caller falls back. */
 function termClauses(term: string): string[] {
   const clauses: string[] = [];
   const seen = new Set<string>();
@@ -180,7 +204,7 @@ function termClauses(term: string): string[] {
   const flush = (): void => {
     const token = word;
     word = "";
-    if (token !== "") push(`grams:"${token}"*`);
+    if ([...token].length >= 2) push(`grams:"${token}"*`);
   };
   for (let index = 0; index < chars.length; index += 1) {
     const char = chars[index] ?? "";
@@ -207,22 +231,60 @@ export function searchIndexTermExpression(term: string): string | undefined {
   return clauses.length === 0 ? undefined : clauses.join(" OR ");
 }
 
-/** FTS5 MATCH expression for the whole query: the disjunction of every term's
- *  clauses. OR (never AND) keeps the candidate set a superset of the lexical
- *  scanner's, which is what the shared reranker expects. */
-export function searchIndexQueryExpression(terms: readonly string[]): string | undefined {
+/** How the token index can (or cannot) answer one query. */
+export interface SearchIndexQueryPlan {
+  /** FTS5 MATCH expression over every clause of every representable term.
+   *  Undefined when the terms carry no token at all (empty query). */
+  expression?: string;
+  /** Terms whose text cannot be represented by the index grammar: a
+   *  mixed-script term such as "第2章" whose only ASCII fragments are single
+   *  characters and which has no adjacent CJK pair. A non-empty list means the
+   *  MATCH candidate set is NOT a superset of the lexical scanner's, because a
+   *  line containing that literal term has no token the expression can match:
+   *  the caller must answer from lexical instead of dropping those lines. */
+  uncovered: readonly string[];
+  /** The per-query clause ceiling cut the expression short: later terms are not
+   *  searched, so even a fully covered term list is no longer a superset. */
+  truncated: boolean;
+}
+
+/** Plan one query against the index grammar. OR (never AND) keeps the candidate
+ *  set a superset of the lexical scanner's, which is what the shared reranker
+ *  expects — but only when every term is representable; see
+ *  {@link SearchIndexQueryPlan.uncovered}. */
+export function searchIndexQueryPlan(terms: readonly string[]): SearchIndexQueryPlan {
   const clauses: string[] = [];
   const seen = new Set<string>();
+  const uncovered: string[] = [];
+  let truncated = false;
   for (const term of terms) {
-    for (const clause of termClauses(term)) {
-      if (clauses.length >= MAX_GRAM_TOKENS_PER_QUERY) break;
+    const termList = termClauses(term);
+    if (termList.length === 0) {
+      uncovered.push(term);
+      continue;
+    }
+    for (const clause of termList) {
       if (seen.has(clause)) continue;
+      if (clauses.length >= MAX_GRAM_TOKENS_PER_QUERY) {
+        truncated = true;
+        break;
+      }
       seen.add(clause);
       clauses.push(clause);
     }
-    if (clauses.length >= MAX_GRAM_TOKENS_PER_QUERY) break;
+    if (truncated) break;
   }
-  return clauses.length === 0 ? undefined : clauses.join(" OR ");
+  return {
+    ...(clauses.length === 0 ? {} : { expression: clauses.join(" OR ") }),
+    uncovered,
+    truncated,
+  };
+}
+
+/** FTS5 MATCH expression for the whole query (compatibility helper: callers
+ *  that must not silently lose recall use {@link searchIndexQueryPlan}). */
+export function searchIndexQueryExpression(terms: readonly string[]): string | undefined {
+  return searchIndexQueryPlan(terms).expression;
 }
 
 function indexedSearchFiles(root: string): IndexedSearchFile[] {
@@ -332,6 +394,9 @@ export function readSearchIndexMeta(index: Index): SearchIndexMeta | undefined {
       ? value.skipped.filter((entry): entry is string => typeof entry === "string")
       : [];
     return {
+      // A meta written before the field existed reads as format 0: callers that
+      // care compare it against SEARCH_INDEX_FORMAT and rebuild.
+      format: typeof value.format === "number" && Number.isFinite(value.format) ? value.format : 0,
       revision: value.revision,
       lineCount: value.lineCount,
       rows: value.rows,
@@ -342,6 +407,21 @@ export function readSearchIndexMeta(index: Index): SearchIndexMeta | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** True only when the persisted meta was written by the current format AND the
+ *  table body still holds exactly the rows it describes. A manual
+ *  `DELETE FROM memory_fts` (or a DROP repaired by recreating the object while
+ *  the derived meta survives) leaves an EMPTY table with the file revision
+ *  unchanged; trusting the revision alone would then answer every search from
+ *  the empty index: zero hits, no `truncated`, no fallback audit (R4F-1). The
+ *  count is a cheap scan of the FTS row index compared to the rebuild it
+ *  prevents. */
+function indexIsCurrent(index: Index, current: SearchIndexMeta | undefined, revision: string): boolean {
+  if (current === undefined || current.revision !== revision || current.format !== SEARCH_INDEX_FORMAT) {
+    return false;
+  }
+  return index.memoryFtsCount() === current.rows;
 }
 
 function ensureWithIndex(index: Index, root: string, options: SearchIndexOptions): SearchIndexRefreshResult {
@@ -355,11 +435,12 @@ function ensureWithIndex(index: Index, root: string, options: SearchIndexOptions
   const files = indexedSearchFiles(root);
   const revision = searchIndexRevision(files);
   const current = readSearchIndexMeta(index);
-  if (options.force !== true && current !== undefined && current.revision === revision) {
+  if (options.force !== true && current !== undefined && indexIsCurrent(index, current, revision)) {
     return { rebuilt: false, meta: current };
   }
   const gathered = gatherSearchIndexRows(root, files, options);
   const meta: SearchIndexMeta = {
+    format: SEARCH_INDEX_FORMAT,
     revision,
     lineCount: gathered.lineCount,
     rows: gathered.rows.length,
@@ -375,7 +456,7 @@ function ensureWithIndex(index: Index, root: string, options: SearchIndexOptions
     // with the same file snapshot: keep them and skip a redundant replace.
     if (options.force !== true) {
       const latest = readSearchIndexMeta(index);
-      if (latest !== undefined && latest.revision === revision) {
+      if (latest !== undefined && indexIsCurrent(index, latest, revision)) {
         result = latest;
         rebuilt = false;
         return;

@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { statSync, statfsSync, unlinkSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, statSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, relative } from "node:path";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "./artifacts.js";
-import { migrationSnapshotPath } from "./paths.js";
+import { migrationLockPath, migrationSnapshotPath, pruneMigrationSnapshots } from "./paths.js";
 import { isSqliteBusyError, openDb, openDbSync, runWithSqliteBusyRetry } from "./sqlite.js";
 import { HOSTS } from "./events.js";
 import { redactSecrets } from "./sanitize.js";
@@ -164,6 +164,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
   tokenize='unicode61'
 );
 `;
+/** The ONE "still needs consolidation" predicate (R4V-P4): a note is pending
+ *  work only while it is NEVER applied AND not tombstoned by a revoke. Every
+ *  surface (status counts, search, the engine's actionable check) must agree;
+ *  the core owns it so a caller-side copy cannot drift. Layered conditions
+ *  (e.g. "needs a model channel") wrap this predicate, they never redefine it. */
+export function isPendingNote(note) {
+    return !note.applied && (note.revokedAt ?? null) === null;
+}
 function rowToStage1(r) {
     const status = r.status === "deleted" || r.status === "selected" ? r.status : "pending";
     return {
@@ -691,10 +699,24 @@ export class Index {
         ]);
         return "revoked";
     }
+    /** Mark the given notes applied and return the ids this call actually
+     *  applied. The revoked guard is load-bearing (R4V-P2): a note can be revoked
+     *  between the plan that listed it and this commit, and a row that is both
+     *  `revoked` (tombstone: "never merged") and `applied` would make the audit
+     *  trail contradict itself. A revoked or already-applied row simply does not
+     *  change; the caller decides what to report. */
     noteMarkApplied(ids) {
-        for (const id of ids) {
-            this.driver.run("UPDATE ad_hoc_notes SET applied = 1 WHERE id = ?", [id]);
+        const applied = [];
+        for (let start = 0; start < ids.length; start += 400) {
+            const chunk = ids.slice(start, start + 400);
+            const rows = this.driver.all(`UPDATE ad_hoc_notes SET applied = 1
+          WHERE revoked_at IS NULL AND applied = 0 AND id IN (${chunk.map(() => "?").join(",")})
+        RETURNING id`, chunk);
+            for (const row of rows) {
+                applied.push(row.id);
+            }
         }
+        return applied;
     }
     /** Record the file's current content after a note was merged, so an
      *  in-place edit of the note file is detected as new work on the next
@@ -753,6 +775,14 @@ export class Index {
     }
     memoryBlocksSyncedAt() {
         return this.metaGet("memory_blocks_synced_at");
+    }
+    /** Number of mirrored blocks (live AND soft-deleted). The content token alone
+     *  cannot prove the mirror is intact: an EMPTY table with a live token means
+     *  the rows were lost (self-heal by an older build, manual DELETE), not that
+     *  the handbook cites nothing, so the keep-set falls back to the parser and
+     *  the backfill rebuilds instead of trusting "fresh" (R4V-1). */
+    memoryBlocksCount() {
+        return this.driver.get("SELECT COUNT(*) AS c FROM memory_blocks")?.c ?? 0;
     }
     /** Rebuild the block mirror from ONE handbook parse (caller wraps this in
      *  withTransaction). Idempotent and content-token driven:
@@ -814,7 +844,15 @@ export class Index {
                 if (reinforced)
                     result.reinforced += 1;
             }
-            this.driver.run("DELETE FROM memory_block_sources WHERE block_id = ?", [draft.blockId]);
+            // R4V-2: a PINNED block's old sources are never dropped by a same-block
+            // rewrite. The pin is an explicit user guarantee ("never prune this
+            // source") that must outlive whatever citation text the provider wrote;
+            // deleting the rows here would make the source a prune candidate on the
+            // very next plan. An explicit unpin (draft.pinned = false) restores
+            // normal replacement, so a citation that is genuinely gone can drop again.
+            if (pinned === 0) {
+                this.driver.run("DELETE FROM memory_block_sources WHERE block_id = ?", [draft.blockId]);
+            }
             for (const filename of draft.citations) {
                 this.driver.run("INSERT OR REPLACE INTO memory_block_sources(block_id, rollout_key, artifact_filename) VALUES (?,?,?)", [draft.blockId, resolved.get(filename) ?? `~${filename}`, filename]);
                 result.sources += 1;
@@ -1434,17 +1472,222 @@ export function addMissingColumns(driver, table, columns) {
         throw err;
     }
 }
-function migrate(driver, dbPath) {
-    const version = driver.get("SELECT value FROM meta WHERE key = 'schema_version'")?.value;
-    const current = typeof version === "string" && /^\d+$/.test(version) ? Number(version) : 1;
-    // v12 (Track B/B3): the pre-v12 snapshot is the FIRST migration step, before
-    // any v12 object is created or ALTERed, so state/snap holds a true
-    // pre-migration database. A failure aborts the open: the store stays at its
-    // previous version instead of migrating without a rollback path. (A fresh
-    // store has no version row and nothing to roll back to.)
-    if (current < 12 && version !== undefined) {
-        backupPreV12Snapshot(driver, dbPath, current);
+/** Wait bound for another process's migration lock. A migration is a small
+ *  store copy plus a handful of DDL statements; a wait longer than this means
+ *  the holder is wedged, and failing the open is better than hanging a tool
+ *  call forever. */
+const MIGRATION_LOCK_WAIT_MS = 60_000;
+const MIGRATION_LOCK_POLL_MS = 25;
+/** A lock older than this belongs to a crashed/misbehaving holder: steal it.
+ *  Live-holder detection (pid) is the normal path; this is the backstop for a
+ *  reused pid or a lock written by a process we cannot signal. */
+const MIGRATION_LOCK_STALE_MS = 10 * 60_000;
+/** Grace for a lock file whose pid cannot be read yet (the holder is between
+ *  create and write): a just-created lock must never be stolen in that window. */
+const MIGRATION_LOCK_UNREADABLE_GRACE_MS = 5_000;
+/** Can the recorded lock holder still be running? ESRCH means gone; EPERM means
+ *  alive but not signalable. */
+function processAlive(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) {
+        return false;
     }
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (err) {
+        return err.code === "EPERM";
+    }
+}
+/** Identity of the lock file as one thief observed it. A stale lock is only
+ *  removed while this identity is unchanged, so the thief cannot delete a FRESH
+ *  lock that another thief created between the staleness probe and the unlink. */
+function migrationLockIdentity(lockPath) {
+    try {
+        const stat = statSync(lockPath);
+        return `${String(stat.ino)}:${String(stat.mtimeMs)}:${String(stat.size)}`;
+    }
+    catch {
+        return undefined;
+    }
+}
+function migrationLockIsStale(lockPath) {
+    let mtimeMs;
+    let identity;
+    try {
+        const stat = statSync(lockPath);
+        mtimeMs = stat.mtimeMs;
+        identity = `${String(stat.ino)}:${String(stat.mtimeMs)}:${String(stat.size)}`;
+    }
+    catch {
+        return { stale: true };
+    }
+    const ageMs = Date.now() - mtimeMs;
+    if (ageMs > MIGRATION_LOCK_STALE_MS) {
+        return { stale: true, identity };
+    }
+    try {
+        const raw = JSON.parse(readFileSync(lockPath, "utf8"));
+        if (typeof raw.pid === "number") {
+            return { stale: !processAlive(raw.pid), identity };
+        }
+    }
+    catch {
+        // unreadable/empty: the holder is between create and write
+    }
+    return { stale: ageMs > MIGRATION_LOCK_UNREADABLE_GRACE_MS, identity };
+}
+/** Run `work` while holding the store's cross-process migration lock (R4V-3).
+ *  O_EXCL creation is the mutex; a live holder is waited on (bounded), a dead
+ *  one is stolen, and the lock is always released in `finally`. Only the
+ *  v11 -> v12 migration path takes it: a healthy v12 open keeps its fast,
+ *  state/-free path. */
+function withMigrationLock(root, work) {
+    const lockPath = migrationLockPath(root);
+    const deadline = Date.now() + MIGRATION_LOCK_WAIT_MS;
+    for (;;) {
+        try {
+            writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
+            break;
+        }
+        catch (err) {
+            if (err.code !== "EEXIST") {
+                throw err;
+            }
+        }
+        const verdict = migrationLockIsStale(lockPath);
+        if (verdict.stale) {
+            // Steal only the exact file that was judged stale.
+            if (verdict.identity === undefined || migrationLockIdentity(lockPath) === verdict.identity) {
+                try {
+                    unlinkSync(lockPath);
+                }
+                catch {
+                    // another waiter removed it first: retry the O_EXCL create
+                }
+            }
+            continue;
+        }
+        if (Date.now() >= deadline) {
+            throw new Error(`store migration is still running in another process after ${String(MIGRATION_LOCK_WAIT_MS)}ms (lock ${relative(root, lockPath)}); retry the operation`);
+        }
+        sleep(MIGRATION_LOCK_POLL_MS);
+    }
+    try {
+        return work();
+    }
+    finally {
+        try {
+            unlinkSync(lockPath);
+        }
+        catch {
+            // released by the stale-steal path already
+        }
+    }
+}
+function readSchemaVersion(driver) {
+    const version = driver.get("SELECT value FROM meta WHERE key = 'schema_version'")?.value;
+    return { version, current: typeof version === "string" && /^\d+$/.test(version) ? Number(version) : 1 };
+}
+/** The v12 objects whose ABSENCE means the store lost v12 (downgrade, manual
+ *  drop); any missing one is recreated by the additive repair below. */
+const V12_OBJECT_NAMES = ["memory_blocks", "memory_block_sources", "memory_fts"];
+/** Meta keys DERIVED from the v12 objects. They must not survive a recreation of
+ *  the object they describe: an empty table plus a live content token reads as
+ *  "fresh mirror with no citations", which drops every citation's retention
+ *  protection and (for FTS) blocks the rebuild as up to date (R4V-1). */
+const V12_DERIVED_META_KEYS = ["memory_blocks_content_hash", "memory_blocks_synced_at", "memory_fts_meta"];
+function missingV12Objects(driver) {
+    const existing = new Set(driver.all("SELECT name FROM sqlite_master WHERE type IN ('table','view')").map((row) => row.name));
+    return V12_OBJECT_NAMES.filter((name) => !existing.has(name));
+}
+function clearDerivedV12Meta(driver) {
+    for (const key of V12_DERIVED_META_KEYS) {
+        driver.run("DELETE FROM meta WHERE key = ?", [key]);
+    }
+}
+/** Audit one migration outcome. The audit table is best-effort evidence: a
+ *  failed insert must never turn a completed migration into a failed open, and
+ *  a failed migration into an unreadable error. */
+function recordMigrationAudit(driver, action, detail) {
+    try {
+        driver.run("INSERT INTO audit(ts, action, ns, detail) VALUES (?,?,?,?)", [
+            new Date().toISOString(),
+            action,
+            "index.sqlite",
+            detail.slice(0, 300),
+        ]);
+    }
+    catch {
+        // diagnostics only
+    }
+}
+function removeSnapshotOnFailure(snapshotPath) {
+    try {
+        unlinkSync(snapshotPath);
+        return ", snapshot removed";
+    }
+    catch (err) {
+        return `, snapshot cleanup failed (${String(err).slice(0, 120)})`;
+    }
+}
+function migrate(driver, dbPath) {
+    const { version, current } = readSchemaVersion(driver);
+    if (version !== undefined && current < 12) {
+        // R4V-3: a v11 -> v12 open copies the whole database and then switches the
+        // schema; two processes doing that concurrently each produce a snapshot and
+        // race the DDL (VACUUM INTO re-prepares the source schema and fails with
+        // "table ... already exists", or the same-millisecond stamp collides on the
+        // copy target). The lock makes snapshot + DDL one critical section, and the
+        // version is re-read INSIDE it so the loser becomes a no-op instead of
+        // writing a second "pre-v12" image of an already-migrated store.
+        withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath));
+        return;
+    }
+    migrateStore(driver, dbPath);
+}
+function migrateStore(driver, dbPath) {
+    const { version, current } = readSchemaVersion(driver);
+    let snapshotPath;
+    try {
+        // v12 (Track B/B3): the pre-v12 snapshot is the FIRST migration step,
+        // before any v12 object is created or ALTERed, so state/snap holds a true
+        // pre-migration database. A failure aborts the open: the store stays at its
+        // previous version instead of migrating without a rollback path. (A fresh
+        // store has no version row and nothing to roll back to; a store another
+        // process already migrated while we waited for the lock needs no image.)
+        if (version !== undefined && current < 12) {
+            snapshotPath = backupPreV12Snapshot(driver, dbPath, current);
+        }
+        migrateSchema(driver, current);
+    }
+    catch (err) {
+        // R4V-P1: a failing migration must not leave (or accumulate) whole-database
+        // copies behind on every retry. Remove THIS attempt's image and leave an
+        // audit trail of both the failure and the cleanup.
+        let cleanup = "";
+        try {
+            cleanup = snapshotPath === undefined ? "" : removeSnapshotOnFailure(snapshotPath);
+        }
+        catch {
+            cleanup = ", snapshot cleanup failed";
+        }
+        recordMigrationAudit(driver, "migration.failed", `from=v${String(current)}${cleanup}: ${String(err instanceof Error ? err.message : err)}`);
+        throw err;
+    }
+    if (snapshotPath !== undefined) {
+        // Retention and the success audit are diagnostics: neither may turn a
+        // committed migration into a failed open.
+        try {
+            const removed = pruneMigrationSnapshots(dirname(dbPath));
+            recordMigrationAudit(driver, "migration.v12", `from=v${String(current)}, snapshot=${relative(dirname(dbPath), snapshotPath)}${removed.length > 0 ? `, pruned=${String(removed.length)}` : ""}`);
+        }
+        catch {
+            // best effort
+        }
+    }
+}
+function migrateSchema(driver, current) {
     if (current < 5) {
         // v5: the v2 pipeline replaces the §-entry store (entries/fts) and the
         // curate bookkeeping (contradictions) with stage1_outputs + ad_hoc_notes.
@@ -1531,11 +1774,35 @@ function migrate(driver, dbPath) {
     // read. The note columns are ALTERed before the version gate for the same
     // reason and stay idempotent through addMissingColumns.
     addMissingColumns(driver, "ad_hoc_notes", V12_NOTE_COLUMNS);
+    const lostV12 = missingV12Objects(driver);
+    // R4V-1: an object that is about to be (re)created invalidates the meta
+    // derived from it. Clear it in the SAME transaction as the DDL, so a healed
+    // store can never end up with an empty table and a live token.
     if (current < 12) {
         driver.exec("BEGIN IMMEDIATE");
         try {
+            if (lostV12.length > 0) {
+                clearDerivedV12Meta(driver);
+            }
             driver.exec(V12);
             driver.run("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '12')");
+            driver.exec("COMMIT");
+        }
+        catch (err) {
+            try {
+                driver.exec("ROLLBACK");
+            }
+            catch {
+                void 0;
+            }
+            throw err;
+        }
+    }
+    else if (lostV12.length > 0) {
+        driver.exec("BEGIN IMMEDIATE");
+        try {
+            clearDerivedV12Meta(driver);
+            driver.exec(V12);
             driver.exec("COMMIT");
         }
         catch (err) {
@@ -1561,6 +1828,10 @@ const V12_NOTE_COLUMNS = [
 /** Free-space floor for a pre-migration snapshot: the database copy itself plus
  *  headroom for the v12 tables/indexes the migration is about to create. */
 const SNAPSHOT_SPACE_MARGIN_BYTES = 4 * 1024 * 1024;
+/** Bounded retry for a snapshot attempt that lost a schema race (see
+ *  isSchemaChangedError); the copy is removed before each retry. */
+const SNAPSHOT_ATTEMPTS = 3;
+const SNAPSHOT_RETRY_DELAY_MS = 100;
 /** Filename-safe snapshot stamp (ISO with ':' and '.' folded to '-'). */
 function snapshotStamp(now) {
     return now.toISOString().replace(/[:.]/g, "-");
@@ -1574,7 +1845,9 @@ function snapshotStamp(now) {
  *
  * VACUUM INTO cannot run inside a transaction and takes its own read snapshot,
  * so a concurrent writer can never produce a torn copy; the v12 DDL itself then
- * runs under BEGIN IMMEDIATE (writes stopped for the version switch).
+ * runs under BEGIN IMMEDIATE (writes stopped for the version switch). The
+ * caller holds the cross-process migration lock (withMigrationLock), so no
+ * cooperating process can move the schema while this copy is being taken.
  */
 function backupPreV12Snapshot(driver, dbPath, fromVersion) {
     const root = dirname(dbPath);
@@ -1615,11 +1888,40 @@ function backupPreV12Snapshot(driver, dbPath, fromVersion) {
     catch {
         // busy: the copy below is still consistent
     }
-    const snapshotPath = migrationSnapshotPath(root, snapshotStamp(new Date()));
-    driver.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
-    // Verify the COPY, not just the source: a snapshot that cannot be opened is
-    // not a rollback image. A bad copy is removed and the migration aborts, so
-    // the next boot retries cleanly.
+    // Bounded retry for a schema that changes UNDER the copy (an older build that
+    // does not take the migration lock can commit DDL while VACUUM INTO reads the
+    // source, which surfaces as "table ... already exists" inside the copy). A
+    // fresh copy of the settled schema is safe; every other failure aborts.
+    let lastError;
+    for (let attempt = 1; attempt <= SNAPSHOT_ATTEMPTS; attempt += 1) {
+        // A random suffix keeps the target unique even against a process that
+        // bypasses the lock: VACUUM INTO hard-fails when its target exists.
+        const snapshotPath = migrationSnapshotPath(root, `${snapshotStamp(new Date())}-${randomUUID().slice(0, 8)}`);
+        try {
+            driver.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+            verifySnapshotCopy(snapshotPath);
+            return snapshotPath;
+        }
+        catch (err) {
+            lastError = err;
+            try {
+                unlinkSync(snapshotPath);
+            }
+            catch {
+                // best effort: the aborted attempt is the signal that matters
+            }
+            if (!isSchemaChangedError(err) || attempt >= SNAPSHOT_ATTEMPTS) {
+                break;
+            }
+            sleep(SNAPSHOT_RETRY_DELAY_MS);
+        }
+    }
+    throw new Error(`pre-v12 migration aborted (from v${String(fromVersion)}): snapshot creation failed: ${String(lastError)}`, { cause: lastError });
+}
+/** Verify the COPY, not just the source: a snapshot that cannot be opened is
+ *  not a rollback image. Throws (the caller removes the bad copy) so the next
+ *  boot retries cleanly. */
+function verifySnapshotCopy(snapshotPath) {
     let snapshotDb;
     try {
         snapshotDb = openDbSync(snapshotPath, true);
@@ -1628,17 +1930,13 @@ function backupPreV12Snapshot(driver, dbPath, fromVersion) {
             throw new Error(`snapshot integrity_check failed (${String(copy?.integrity_check ?? "no result")})`);
         }
     }
-    catch (err) {
-        try {
-            unlinkSync(snapshotPath);
-        }
-        catch {
-            // best effort: the aborted migration is the signal that matters
-        }
-        throw new Error(`pre-v12 migration aborted: snapshot verification failed: ${String(err)}`);
-    }
     finally {
         snapshotDb?.close();
     }
-    return snapshotPath;
+}
+/** SQLite failures that mean "the source schema moved under this statement",
+ *  i.e. a fresh attempt against the settled schema can succeed. */
+function isSchemaChangedError(error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return /schema has changed|already exists|database schema/i.test(message);
 }

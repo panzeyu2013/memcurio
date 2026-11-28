@@ -6,7 +6,7 @@
  * headline property: a 20k audit prune cannot erase a security event.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -17,6 +17,7 @@ import { writeWorkspaceText } from "../src/core/workspace.js";
 import {
   listSecurityEvents,
   recordSecurityEvent,
+  SECURITY_EVENT_ACTIONS,
   SECURITY_LEDGER_DIR,
   SECURITY_LEDGER_GENESIS,
   securityLedgerSummary,
@@ -191,6 +192,79 @@ describe("security ledger chain", () => {
     expect(verification.errors.some((error) => error.includes("unparseable"))).toBe(true);
     // The corruption is contained: the one valid event is still readable.
     expect(listSecurityEvents(root).map((event) => event.detail)).toEqual(["valid"]);
+  });
+
+  test("a torn tail without a trailing newline is truncated and repaired before the next append", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "before crash" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "second" });
+    const file = ledgerFile();
+    // Simulated crash between write() and the trailing newline: half a JSON line.
+    const torn = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+    writeFileSync(file, readFileSync(file, "utf8") + torn);
+    const before = verifySecurityLedger(root);
+    expect(before.ok).toBe(false);
+    expect(before.count).toBe(2);
+    expect(before.errors.some((error) => error.includes("unparseable"))).toBe(true);
+
+    // The next append repairs the tail instead of chaining behind it: before the
+    // fix the new event merged into the torn line, its seq was reused and verify
+    // stayed false forever.
+    const afterCrash = recordSecurityEvent(root, { action: "restore.refused", ns: "MEMORY.md", detail: "after crash" });
+    expect(afterCrash).toBeDefined();
+    expect(afterCrash?.seq).toBe(4);
+    const events = readEvents();
+    for (let index = 1; index < events.length; index += 1) {
+      expect(events[index]?.prevHash).toBe(events[index - 1]?.hash ?? "");
+    }
+    expect(events.map((event) => event.seq)).toEqual([1, 2, 3, 4]);
+    expect(events.map((event) => event.action)).toEqual(["restore.applied", "purge.hard", "security.repaired", "restore.refused"]);
+    expect(SECURITY_EVENT_ACTIONS).toContain("security.repaired");
+    expect(events[2]?.ns).toBe(ledgerFiles()[0] ?? "");
+    expect(events[2]?.detail).toContain("torn tail");
+    expect(events[2]?.detail).toContain("dropped=");
+    expect(events[3]?.detail).toBe("after crash");
+    // Nothing of the torn line survives and the repaired file still ends cleanly.
+    const stored = readFileSync(file, "utf8");
+    expect(stored).not.toContain(torn);
+    expect(stored.endsWith("\n")).toBe(true);
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 4 });
+    expect(securityLedgerSummary(root)).toMatchObject({
+      count: 4,
+      chainOk: true,
+      last: { seq: 4, action: "restore.refused", ns: "MEMORY.md" },
+    });
+    // The post-crash event is visible: no event was swallowed into the bad line.
+    expect(listSecurityEvents(root, { action: "restore.refused" }).map((event) => event.detail)).toEqual(["after crash"]);
+  });
+
+  test("a ledger file that is only a torn line (no newline at all) is truncated and rebuilt", () => {
+    const name = "ledger-" + new Date().toISOString().slice(0, 7) + ".jsonl";
+    mkdirSync(ledgerDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(ledgerDir(), name), '{"v":1,"seq":1,"at":"2026-01-01T00:00:00.000Z","act');
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: false, count: 0 });
+    expect(securityLedgerSummary(root).chainOk).toBe(false);
+
+    const event = recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "rebuilt" });
+    expect(event?.seq).toBe(2);
+    const events = readEvents();
+    expect(events.map((entry) => entry.seq)).toEqual([1, 2]);
+    expect(events.map((entry) => entry.action)).toEqual(["security.repaired", "restore.applied"]);
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 2 });
+  });
+
+  test("a complete but invalid tail line stays as tamper evidence and is never truncated", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "valid" });
+    const file = ledgerFile();
+    writeFileSync(file, readFileSync(file, "utf8") + "not-json-at-all\n");
+    const appended = recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "after tamper" });
+    expect(appended).toBeDefined();
+    // Only a non-newline-terminated tail is a crash artifact; a complete bad line
+    // may be tampering, so it is preserved and verify keeps reporting it.
+    expect(readFileSync(file, "utf8")).toContain("not-json-at-all");
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(false);
+    expect(verification.count).toBe(2);
+    expect(verification.errors.some((error) => error.includes("unparseable"))).toBe(true);
   });
 
   test("the chain continues across monthly files and verifies", () => {

@@ -1147,6 +1147,37 @@ describe("runConsolidation", () => {
     }
   });
 
+  test("a note revoked while the provider runs is not marked applied at commit (R4V-P2)", async () => {
+    const note = await addAdHocNote(dir, "fact that will be revoked mid-run", "remember");
+    const provider: ConsolidateProvider = {
+      name: "revoker",
+      async consolidate(input): Promise<ConsolidateResult> {
+        const target = input.notes.find((entry) => entry.filename === note.filename);
+        expect(target).toBeDefined();
+        const idx = await Index.create(indexDb(dir));
+        try {
+          expect(idx.noteRevoke(note.id, new Date().toISOString())).toBe("revoked");
+        } finally {
+          idx.close();
+        }
+        return { edits: [], report: "revoked", rejected: [], completed: true, consumedNoteFilenames: [note.filename] };
+      },
+    };
+    const run = await runConsolidation(dir, provider, { execute: true });
+    expect(run.result?.completed).toBe(true);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const row = idx.noteGet(note.id);
+      // The tombstone claims the note was never merged; the commit must not
+      // contradict it by writing applied = 1.
+      expect(row?.revokedAt).not.toBeNull();
+      expect(row?.applied).toBe(false);
+      expect(idx.auditRecent(20).map((entry) => String(entry.action))).toContain("adhoc.skip");
+    } finally {
+      idx.close();
+    }
+  });
+
   test("execute prunes extension resources before the provider and surfaces them in the prompt", async () => {
     const extDir = join(dir, "memory", "extensions", "samples");
     const resourcesDir = join(extDir, "resources");
@@ -2184,6 +2215,100 @@ describe("v12 block-source keep-set (B4)", () => {
     }
     expect((await planConsolidation(dir)).pruned).toEqual([]);
   });
+
+  test("a lost block mirror falls back to the parser instead of pruning cited evidence (R4V-1)", async () => {
+    const citedFile = await seedRestoredRow("test|selfheal-cited", { sourceUpdatedAt: daysAgo(400) });
+    writeRolloutSummary(dir, citedFile, "cited recap");
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("selfheal", citedFile));
+    await syncBlocks();
+    expect((await planConsolidation(dir)).pruned).toEqual([]);
+
+    // The documented self-heal path: the v12 objects are dropped and the next
+    // open recreates them. The content token must die with them, or "fresh"
+    // reports an EMPTY citation set and the cited row becomes prunable.
+    const broken = await Index.create(indexDb(dir));
+    try {
+      broken.driver.exec("DROP TABLE memory_block_sources");
+      broken.driver.exec("DROP TABLE memory_blocks");
+    } finally {
+      broken.close();
+    }
+    const healed = await Index.create(indexDb(dir));
+    try {
+      expect(healed.memoryBlocksContentHash()).toBeUndefined();
+      const keep = currentMemoryKeepSet(dir, healed);
+      expect(keep.source).toBe("parser");
+      expect(keep.filenames).toEqual([citedFile]);
+    } finally {
+      healed.close();
+    }
+    const after = await planConsolidation(dir);
+    expect(after.pruned).toEqual([]);
+    expect(after.keptReferenced?.map((row) => row.rolloutKey)).toContain("test|selfheal-cited");
+  });
+
+  test("an empty block table with a live token is a lost mirror, not an empty citation set (R4V-1)", async () => {
+    const citedFile = await seedRestoredRow("test|empty-mirror", { sourceUpdatedAt: daysAgo(400) });
+    writeRolloutSummary(dir, citedFile, "cited recap");
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("empty", citedFile));
+    await syncBlocks();
+    const broken = await Index.create(indexDb(dir));
+    try {
+      // Old-build self-heal shape: the rows are gone but the token survived.
+      broken.driver.exec("DELETE FROM memory_block_sources");
+      broken.driver.exec("DELETE FROM memory_blocks");
+      expect(broken.memoryBlocksContentHash()).toBeDefined();
+      expect(broken.blocksList()).toEqual([]);
+      const keep = currentMemoryKeepSet(dir, broken);
+      expect(keep.source).toBe("parser");
+      expect(keep.filenames).toEqual([citedFile]);
+    } finally {
+      broken.close();
+    }
+    expect((await planConsolidation(dir)).pruned).toEqual([]);
+
+    // The drain backfill heals the empty mirror instead of trusting the token.
+    const rebuilt = await new MemcurioAdapter({ durableQueue: true, root: dir }).syncMemoryBlocks({ reason: "drain" });
+    expect(rebuilt.status).toBe("rebuilt");
+    const healed = await Index.create(indexDb(dir));
+    try {
+      expect(healed.memoryBlocksCount()).toBe(1);
+      expect(healed.blockKeepFilenames().cited).toEqual([citedFile]);
+    } finally {
+      healed.close();
+    }
+  });
+
+  test("a pinned source survives a same-block rewrite that drops its citation (R4V-2)", async () => {
+    const pinnedFile = await seedRestoredRow("test|pinned-sameblock", { sourceUpdatedAt: daysAgo(400) });
+    const replacementFile = await seedRestoredRow("test|pinned-replacement", { sourceUpdatedAt: daysAgo(1) });
+    writeRolloutSummary(dir, pinnedFile, "pinned recap");
+    writeRolloutSummary(dir, replacementFile, "replacement recap");
+    const pinned = (file: string): string =>
+      handbookCiting("pinned", file).replace("scope: test\n", "scope: test\npinned: user\n");
+    writeWorkspaceText(dir, "MEMORY.md", pinned(pinnedFile));
+    await syncBlocks();
+    expect((await planConsolidation(dir)).pruned).toEqual([]);
+
+    // A rewrite the validator accepts: the SAME block header and pinned flag,
+    // but the citation is replaced by a fresh in-window summary.
+    writeWorkspaceText(dir, "MEMORY.md", pinned(replacementFile));
+    await syncBlocks();
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const keep = currentMemoryKeepSet(dir, idx);
+      expect(keep.source).toBe("blocks");
+      expect(keep.pinned?.sort()).toEqual([pinnedFile, replacementFile].sort());
+      expect(idx.blockSources().map((source) => source.artifactFilename).sort()).toEqual(
+        [pinnedFile, replacementFile].sort(),
+      );
+    } finally {
+      idx.close();
+    }
+    const after = await planConsolidation(dir);
+    expect(after.pruned.map((row) => row.rolloutKey)).not.toContain("test|pinned-sameblock");
+    expect(after.keptReferenced?.map((row) => row.rolloutKey)).toContain("test|pinned-sameblock");
+  });
 });
 
 describe("engine block backfill hook (B3)", () => {
@@ -2250,6 +2375,25 @@ describe("engine block backfill hook (B3)", () => {
     } finally {
       idx.close();
     }
+  });
+
+  test("the drain backfill rebuilds an empty mirror even when the content token still matches (R4V-1)", async () => {
+    const adapter = new MemcurioAdapter({ durableQueue: true, root: dir });
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("heal", "rollout-heal.md"));
+    expect((await adapter.syncMemoryBlocks({ reason: "adoption" })).status).toBe("rebuilt");
+    const broken = await Index.create(indexDb(dir));
+    try {
+      broken.driver.exec("DELETE FROM memory_block_sources");
+      broken.driver.exec("DELETE FROM memory_blocks");
+      expect(broken.memoryBlocksContentHash()).toBeDefined();
+    } finally {
+      broken.close();
+    }
+    // Token-gated "fresh" would freeze the empty mirror forever; the emptiness
+    // is the lost-mirror signal and the backfill must rebuild.
+    const healed = await adapter.syncMemoryBlocks({ reason: "drain" });
+    expect(healed.status).toBe("rebuilt");
+    expect(healed.blocks).toBe(1);
   });
 });
 

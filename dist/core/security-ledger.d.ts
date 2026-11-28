@@ -12,10 +12,10 @@ export declare const SECURITY_LEDGER_FILE_RE: RegExp;
 export declare const SECURITY_LEDGER_LOCK_STALE_MS = 15000;
 /** Security actions mirrored into the ledger. Kept as data so docs/tests can
  *  assert the surface without importing every call site. `security.*` stays
- *  reserved for the ledger's own state (rotation/tamper incidents); unknown
- *  dotted actions are accepted so a future operator action needs no module
- *  change, but the shape is validated. */
-export declare const SECURITY_EVENT_ACTIONS: readonly ["restore.applied", "restore.applied_unsafe", "restore.refused", "restore.rollback", "restore.rollback_failed", "recovery.conflict_resolved", "purge.hard", "write.approval", "history.failed", "notes.revoked", "notes.revoke_rejected"];
+ *  reserved for the ledger's own state (torn-tail repair, rotation/tamper
+ *  incidents); unknown dotted actions are accepted so a future operator action
+ *  needs no module change, but the shape is validated. */
+export declare const SECURITY_EVENT_ACTIONS: readonly ["security.repaired", "restore.applied", "restore.applied_unsafe", "restore.refused", "restore.rollback", "restore.rollback_failed", "recovery.conflict_resolved", "purge.hard", "write.approval", "history.failed", "notes.revoked", "notes.revoke_rejected"];
 export interface SecurityEvent {
     v: 1;
     /** 1-based, contiguous across files (a gap means a deleted event). */

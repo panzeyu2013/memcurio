@@ -298,14 +298,22 @@ function scanZstdFrames(buffer: Buffer): FrameRange[] {
 
 function decodeSessionLog(path: string): { buffer: Buffer; sha256: string; events: unknown[] } {
   const buffer = readFileSync(path);
-  const frames = scanZstdFrames(buffer);
+  let frames: FrameRange[];
+  try {
+    frames = scanZstdFrames(buffer);
+  } catch (error) {
+    // The frame scanner is path-agnostic; a corrupt log must name itself so an
+    // operator with a directory of raw logs can find the offender.
+    if (error instanceof CollectError) throw new CollectError(2, error.message + " (" + path + ")");
+    throw error;
+  }
   if (frames.length === 0) throw new CollectError(2, "empty frame container: " + path);
   let plaintext = "";
   for (const frame of frames) {
     try {
       plaintext += zstdDecompressSync(buffer.subarray(frame.start, frame.end)).toString("utf8");
     } catch (error) {
-      throw new CollectError(2, "corrupt session log: frame at byte " + String(frame.start) + " failed validation: " + String(error));
+      throw new CollectError(2, "corrupt session log at " + path + ": frame at byte " + String(frame.start) + " failed validation: " + String(error));
     }
   }
   const events: unknown[] = [];
@@ -992,8 +1000,10 @@ function scanPrivacy(text: string): string[] {
     { label: "email", pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/ },
     { label: "session-id", pattern: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i },
     { label: "prompt-user", pattern: /(?<![\w.<])[A-Za-z][A-Za-z0-9._-]{1,31}@[A-Za-z][A-Za-z0-9-]{1,63}\b/ },
-    { label: "private-key", pattern: /-----BEGIN (?:RSA |OPENSSH |EC |DSA |PGP )?PRIVATE KEY-----/ },
-    { label: "api-key", pattern: /(?:sk-[\p{L}\p{N}_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})/gu },
+    { label: "private-key", pattern: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----/ },
+    { label: "api-key", pattern: /(?:sk-[\p{L}\p{N}_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,})/gu },
+    { label: "aws-access-key", pattern: /\bAKIA[0-9A-Z]{16}\b/ },
+    { label: "bearer-token", pattern: /(?<![A-Za-z0-9])(?:Bearer|bearer|BEARER)\s+["']?[\p{L}\p{N}._~+/-]{20,}["']?/gu },
   ];
   for (const rule of rules) {
     rule.pattern.lastIndex = 0;
@@ -1137,8 +1147,16 @@ function verify(qualityDir: string): number {
     if ((gold.verdicts[verdict] ?? 0) === 0) failures.push("extraction gold has no " + verdict + " facts");
   }
 
+  // Every surface that carries evidence text is scanned: the workspace only
+  // mirrors the lines that ranking kept, while sessions/*.json still holds the
+  // (de-identified) lines dropped from the workspace by de-duplication/caps.
   const scanTargets: Array<[string, string]> = [["fixtures/workspace.json", workspaceText]];
-  for (const rel of ["gold/retrieval-v2.jsonl", "gold/extraction-v2.jsonl", "sessions/selection.json"]) {
+  const sessionsDir = join(qualityDir, "sessions");
+  for (const name of readdirSync(sessionsDir).sort()) {
+    if (!name.endsWith(".json")) continue;
+    scanTargets.push(["sessions/" + name, readFileSync(join(sessionsDir, name), "utf8")]);
+  }
+  for (const rel of ["gold/retrieval-v2.jsonl", "gold/extraction-v2.jsonl"]) {
     const path = join(qualityDir, rel);
     if (existsSync(path)) scanTargets.push([rel, readFileSync(path, "utf8")]);
   }

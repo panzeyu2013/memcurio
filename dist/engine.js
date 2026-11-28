@@ -6,7 +6,7 @@ import { loadConfig } from "./core/config.js";
 import { pipelineConfig } from "./core/config.js";
 import { ADHOC_GROUP, ConsolidationContentionError, currentMemoryKeepSet, drainPruneOutbox, LlmLoopConsolidateProvider, recoverWorkspaceState, RuleConsolidateProvider, runConsolidation, WORKSPACE_WRITE_LEASE_KEY, WORKSPACE_WRITE_LEASE_MS, WorkspaceOversizedError } from "./core/consolidate.js";
 import { CAPACITY_BACKOFF_MS, CapacityError, MEMORY_HARD_BYTES, memoryBlocksToken, parseMemoryBlocks } from "./core/capacity.js";
-import { Index } from "./core/db.js";
+import { Index, isPendingNote } from "./core/db.js";
 import { createEvidenceSnapshot, enqueueExtractionJob, LlmExtractProvider, policyRepairAuditor, processExtractionQueue, ProviderNotConfiguredError, stageSession } from "./core/extract.js";
 import { renderHitBlock, renderStaticContext } from "./core/inject.js";
 import { readLenientText } from "./core/lenient.js";
@@ -1366,7 +1366,14 @@ export class MemcurioAdapter {
             idx.metaDelete("memory_blocks_skipped_degraded");
         }
         const token = memoryBlocksToken(read.text);
-        if (idx.memoryBlocksContentHash() === token) {
+        // A matching token is not proof of an intact mirror: a self-heal by a build
+        // that did not clear the derived meta recreated an EMPTY block table while
+        // the token survived, so "fresh" would keep the mirror empty forever and
+        // every citation would silently lose its retention protection (R4V-1). An
+        // empty mirror next to a handbook that parses blocks is lost: rebuild. A
+        // handbook with genuinely zero blocks stays fresh (the steady path writes
+        // nothing).
+        if (idx.memoryBlocksContentHash() === token && (idx.memoryBlocksCount() > 0 || parseMemoryBlocks(read.text).length === 0)) {
             return { status: "fresh", token };
         }
         const drafts = parseMemoryBlocks(read.text, { adhocHeader: ADHOC_GROUP });
@@ -1446,7 +1453,9 @@ export class MemcurioAdapter {
         const usableChannel = modelChannel && typeof modelChannel.agent === "function" ? modelChannel : undefined;
         // A revoked note (B7) is never mergeable: counting it as work would keep the
         // automatic trigger running no-op batches forever.
-        const actionableNote = (note) => !note.applied && (note.revokedAt ?? null) === null && (usableChannel !== undefined || note.kind === "remember");
+        // The pending definition lives in core (R4V-P4); this wrapper only adds the
+        // channel condition the automatic drain needs.
+        const actionableNote = (note) => isPendingNote(note) && (usableChannel !== undefined || note.kind === "remember");
         // R2-1: crash recovery must run BEFORE the destructive entry-side retention
         // prune. A pending generation's rollback side can still cite evidence this
         // prune would delete; the rollback then restores a dangling citation and

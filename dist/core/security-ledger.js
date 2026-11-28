@@ -21,6 +21,11 @@
  *   processes (the append is a read-compute-write, so O_APPEND alone is not
  *   enough); a stale lock (crashed writer) is reclaimed after
  *   {@link SECURITY_LEDGER_LOCK_STALE_MS}.
+ * - A crash between the write and its trailing newline leaves a torn last line.
+ *   Under the append lock such a tail (no trailing "\n") is truncated back to
+ *   the last newline before the next event is chained, and the repair itself is
+ *   recorded as `security.repaired`. A complete but invalid line is never
+ *   rewritten: it may be tampering and stays visible to verification.
  * - A known limitation: an attacker who can rewrite the whole ledger can also
  *   rewrite a valid chain. The chain is evidence integrity against accidental /
  *   partial tampering and pruning, not an HMAC anchored outside the store.
@@ -31,7 +36,7 @@
  * `undefined` when the event could not be persisted; callers keep going.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, fchmodSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeSync, } from "node:fs";
+import { chmodSync, closeSync, fchmodSync, fsyncSync, ftruncateSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeSync, } from "node:fs";
 import { join, resolve } from "node:path";
 import { assertStatePath, ensureStateDir } from "./paths.js";
 import { redactSecrets } from "./sanitize.js";
@@ -54,10 +59,11 @@ const HASH_TAIL_BYTES = 256 * 1024;
 const SUMMARY_CACHE_LIMIT = 64;
 /** Security actions mirrored into the ledger. Kept as data so docs/tests can
  *  assert the surface without importing every call site. `security.*` stays
- *  reserved for the ledger's own state (rotation/tamper incidents); unknown
- *  dotted actions are accepted so a future operator action needs no module
- *  change, but the shape is validated. */
+ *  reserved for the ledger's own state (torn-tail repair, rotation/tamper
+ *  incidents); unknown dotted actions are accepted so a future operator action
+ *  needs no module change, but the shape is validated. */
 export const SECURITY_EVENT_ACTIONS = [
+    "security.repaired",
     "restore.applied",
     "restore.applied_unsafe",
     "restore.refused",
@@ -303,6 +309,66 @@ function readHeadOfFile(file) {
     // reported by verifySecurityLedger, not silently chained into a new event).
     return scanTail(file.size);
 }
+/**
+ * Truncate a torn last line (one that does not end in "\n") and return how many
+ * bytes were dropped; `null` means the file already ends with a newline.
+ * Only a non-newline-terminated tail is touched: a complete but invalid line
+ * may be evidence of tampering and is left visible to verification. Called
+ * under the append lock, before the chain head is read for the new event.
+ */
+function repairTornTail(file) {
+    if (file.size === 0) {
+        return null;
+    }
+    // Check the tail read-only first: an intact file is never opened for writing,
+    // so a read-only older ledger file does not block appends to a newer one.
+    let torn = false;
+    const readFd = openSync(file.path, "r");
+    try {
+        const last = Buffer.allocUnsafe(1);
+        torn = readSync(readFd, last, 0, 1, file.size - 1) === 1 && last[0] !== 0x0a;
+    }
+    finally {
+        closeSync(readFd);
+    }
+    if (!torn) {
+        return null;
+    }
+    const fd = openSync(file.path, "r+");
+    try {
+        // Find the last newline backwards in bounded chunks; no newline at all
+        // truncates the whole torn file (it never contained a complete event).
+        let keep = 0;
+        let end = file.size;
+        while (end > 0 && keep === 0) {
+            const start = Math.max(0, end - 64 * 1024);
+            const length = end - start;
+            const buffer = Buffer.allocUnsafe(length);
+            let filled = 0;
+            while (filled < length) {
+                const got = readSync(fd, buffer, filled, length - filled, start + filled);
+                if (got === 0) {
+                    break;
+                }
+                filled += got;
+            }
+            for (let index = filled - 1; index >= 0; index -= 1) {
+                if (buffer[index] === 0x0a) {
+                    keep = start + index + 1;
+                    break;
+                }
+            }
+            end = start;
+        }
+        ftruncateSync(fd, keep);
+        // Durable before the replacement event is chained after the repaired tail.
+        fsyncSync(fd);
+        return file.size - keep;
+    }
+    finally {
+        closeSync(fd);
+    }
+}
 // --------------------------------------------------------------------- lock
 function sleepSync(ms) {
     try {
@@ -406,36 +472,73 @@ export function recordSecurityEvent(root, input) {
         return undefined;
     }
     try {
-        const head = readHeadEvent(root);
-        const event = {
-            v: SECURITY_LEDGER_VERSION,
-            seq: (head?.seq ?? 0) + 1,
-            at,
-            action,
-            ns,
-            detail,
-            prevHash: head?.hash ?? SECURITY_LEDGER_GENESIS,
-            hash: "",
-        };
-        event.hash = chainHash(event.prevHash, event);
-        // Appends are strictly monotonic even when a caller backdates an event (a
-        // clock skew, an operator replaying an incident): the target file is never
-        // older than the head's month, so lexicographic file order stays chain
-        // order and verification never sees seq out of order across files. The
-        // event's own `at` keeps the real timestamp.
-        const stamp = head === null ? fileStamp(at) : maxStamp(fileStamp(head.at), fileStamp(at));
-        const rel = `${SECURITY_LEDGER_DIR}/ledger-${stamp}.jsonl`;
-        const path = assertStatePath(root, rel);
-        const fd = openSync(path, "a", 0o600);
-        try {
-            fchmodSync(fd, 0o600);
-            writeSync(fd, `${JSON.stringify(event)}\n`);
-            // The ledger is evidence: flush the append before the caller continues.
-            // Missing one fsync on crash would break the chain at the last line.
-            fsyncSync(fd);
+        const listed = ledgerFiles(root);
+        if (listed.error !== undefined) {
+            // The chain head cannot be proven: appending would fork the chain.
+            return undefined;
         }
-        finally {
-            closeSync(fd);
+        // A torn tail (crash between write and newline) would swallow the next
+        // event and duplicate its seq, so repair it under the same lock first.
+        const repairs = [];
+        for (const file of listed.files) {
+            const droppedBytes = repairTornTail(file);
+            if (droppedBytes !== null) {
+                repairs.push({ file: file.name, droppedBytes });
+            }
+        }
+        const head = readHeadEvent(root);
+        const nowAt = new Date().toISOString();
+        const appends = [];
+        let seq = head?.seq ?? 0;
+        let prevHash = head?.hash ?? SECURITY_LEDGER_GENESIS;
+        let lastStamp = head === null ? "" : fileStamp(head.at);
+        const next = (fields) => {
+            seq += 1;
+            const event = {
+                v: SECURITY_LEDGER_VERSION,
+                seq,
+                at: fields.at,
+                action: fields.action,
+                ns: fields.ns,
+                detail: fields.detail,
+                prevHash,
+                hash: "",
+            };
+            event.hash = chainHash(event.prevHash, event);
+            prevHash = event.hash;
+            // Appends are strictly monotonic even when a caller backdates an event (a
+            // clock skew, an operator replaying an incident): the target file is never
+            // older than the head's month, so lexicographic file order stays chain
+            // order and verification never sees seq out of order across files. The
+            // event's own `at` keeps the real timestamp.
+            const stamp = lastStamp === "" ? fileStamp(event.at) : maxStamp(lastStamp, fileStamp(event.at));
+            lastStamp = stamp;
+            appends.push({ event, stamp });
+            return event;
+        };
+        for (const repair of repairs) {
+            next({
+                at: nowAt,
+                action: "security.repaired",
+                ns: repair.file,
+                detail: `dropped=${String(repair.droppedBytes)}B; torn tail without a trailing newline truncated to the last newline before append`,
+            });
+        }
+        const event = next({ at, action, ns, detail });
+        for (const append of appends) {
+            const rel = `${SECURITY_LEDGER_DIR}/ledger-${append.stamp}.jsonl`;
+            const path = assertStatePath(root, rel);
+            const fd = openSync(path, "a", 0o600);
+            try {
+                fchmodSync(fd, 0o600);
+                writeSync(fd, `${JSON.stringify(append.event)}\n`);
+                // The ledger is evidence: flush the append before the caller continues.
+                // Missing one fsync on crash would break the chain at the last line.
+                fsyncSync(fd);
+            }
+            finally {
+                closeSync(fd);
+            }
         }
         summaryCache.delete(resolve(root));
         return event;

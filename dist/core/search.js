@@ -461,12 +461,16 @@ export async function searchMemory(root, query, topK, opts = {}) {
     return { hits, blocked, ...(collection.truncated ? { truncated: true } : {}) };
 }
 /** Query terms: every word lowercased plus, for CJK-bearing words, its adjacent
- *  two-character grams (the shared CJK_CHAR definition lives in search-index.ts so
- *  query expansion and index grams can never disagree). The scanner is
- *  substring-based, so a Chinese sentence arrives as one long token that can
- *  never match the corpus; the grams give those queries the same recall English
- *  gets from whitespace tokens. Whole terms stay in the list, so the exact phrase
- *  bonus still applies when the source wording repeats verbatim. */
+ *  two-character CJK grams. The rule is EXACTLY the one the index gram builder
+ *  uses (search-index.ts#searchIndexGrams): both characters of a gram must be
+ *  CJK. Cross-script pairs like "2部" (from "v12部署") or "第2" are not in the
+ *  index, and expanding them used to feed the FTS query a one-character ASCII
+ *  prefix clause ("2"*) that matched every "2026…" line and flooded the
+ *  candidate ceiling on a large store (R4F-2). The scanner is substring-based,
+ *  so a Chinese sentence arrives as one long token that can never match the
+ *  corpus; the grams give those queries the same recall English gets from
+ *  whitespace tokens. Whole terms stay in the list, so the exact phrase bonus
+ *  still applies when the source wording repeats verbatim. */
 function queryTerms(words) {
     const terms = [];
     const seen = new Set();
@@ -484,10 +488,12 @@ function queryTerms(words) {
         }
         push(lower);
         if (CJK_CHAR.test(lower)) {
-            for (let i = 0; i + 2 <= lower.length; i += 1) {
-                const gram = lower.slice(i, i + 2);
-                if (CJK_CHAR.test(gram)) {
-                    push(gram);
+            const chars = [...lower];
+            for (let i = 0; i + 1 < chars.length; i += 1) {
+                const first = chars[i] ?? "";
+                const second = chars[i + 1] ?? "";
+                if (CJK_CHAR.test(first) && CJK_CHAR.test(second)) {
+                    push(`${first}${second}`);
                 }
             }
         }

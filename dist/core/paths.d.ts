@@ -46,6 +46,27 @@ export declare function ensureStateDir(root: string, rel: string): string;
 export declare function assertStateLayout(root: string): string;
 /** Store-relative directory holding pre-migration database snapshots. */
 export declare const MIGRATION_SNAPSHOT_DIR = "state/snap";
+/** Store-relative path of the cross-process migration lock. The lock makes the
+ *  pre-v12 snapshot and the v12 DDL one critical section between processes
+ *  first-opening the same store (R4V-3): without it two migrators each copy the
+ *  whole database and race the schema switch ("table ... already exists" out of
+ *  VACUUM INTO, two "pre-v12" images where one is already v12). */
+export declare const MIGRATION_LOCK_REL = "state/migration.lock";
+/** Fenced absolute path of the migration lock file. Its parent `state/` must be
+ *  a real directory inside the store, so a symlinked/escaping state tree aborts
+ *  the open BEFORE any snapshot or DDL runs. */
+export declare function migrationLockPath(root: string): string;
+/** How many pre-migration snapshots the store keeps: the newest is the rollback
+ *  image for the current migration, older ones only matter for a downgrade /
+ *  re-upgrade cycle, and each is a whole-database copy (R4V-P1). */
+export declare const MIGRATION_SNAPSHOT_KEEP = 3;
+/** Existing pre-v12 snapshots, newest first (absolute paths). Every component is
+ *  fenced and each entry is lstat'ed: a symlink or non-regular file planted in
+ *  state/snap is skipped, never followed for a read or a delete. */
+export declare function listMigrationSnapshots(root: string): string[];
+/** Bound the snapshot directory to its newest `keep` images. Returns the
+ *  store-relative paths it deleted (for the migration audit line). */
+export declare function pruneMigrationSnapshots(root: string, keep?: number): string[];
 /** Absolute, fenced path of one pre-migration snapshot file. The `state/snap`
  *  directory is created (and re-validated) first: a symlinked state/ tree
  *  aborts the caller instead of redirecting a whole-database copy outside the

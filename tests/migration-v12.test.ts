@@ -10,13 +10,16 @@
  *   build can still open it (no snapshot, no version bump).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { memoryBlocksToken, parseMemoryBlocks } from "../src/core/capacity.js";
 import { Index } from "../src/core/db.js";
+import { ensureLayout, migrationLockPath, migrationSnapshotPath } from "../src/core/paths.js";
+import { ensureSearchIndex } from "../src/core/search-index.js";
 import { openDb, openDbSync } from "../src/core/sqlite.js";
-import { migrationSnapshotPath } from "../src/core/paths.js";
+import { writeWorkspaceText } from "../src/core/workspace.js";
 
 let dir: string;
 let dbPath: string;
@@ -36,6 +39,41 @@ function snapshotFiles(root: string): string[] {
   return readdirSync(snapDir).filter((name) => name.endsWith(".sqlite")).sort();
 }
 
+const DB_MODULE = join(import.meta.dir, "..", "src", "core", "db.ts");
+
+async function waitForPath(path: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`timeout waiting for ${path}`);
+}
+
+/** Child process that first-opens the store at a synchronized instant. The
+ *  ready/go handshake makes both children enter Index.create together even when
+ *  process startup is slow, so the race is real instead of serialized. */
+function migrationChildScript(readyPath: string, goPath: string): string {
+  const q = JSON.stringify;
+  return [
+    `const { existsSync, writeFileSync } = await import("node:fs");`,
+    `const { Index } = await import(${q(DB_MODULE)});`,
+    `writeFileSync(${q(readyPath)}, "ready");`,
+    "const spin = new Int32Array(new SharedArrayBuffer(4));",
+    `while (!existsSync(${q(goPath)})) { Atomics.wait(spin, 0, 0, 2); }`,
+    "try {",
+    `  const idx = await Index.create(${q(dbPath)});`,
+    '  const version = idx.metaGet("schema_version");',
+    "  idx.close();",
+    "  console.log(JSON.stringify({ ok: true, version }));",
+    "} catch (err) {",
+    "  console.log(JSON.stringify({ ok: false, error: String(err instanceof Error ? err.message : err) }));",
+    "}",
+  ].join("\n");
+}
+
 /** Turn a freshly created store into the state a v11 build would leave behind:
  *  version 11 and none of the v12 objects. */
 async function downgradeToV11(): Promise<void> {
@@ -44,7 +82,7 @@ async function downgradeToV11(): Promise<void> {
     driver.exec("DROP TABLE IF EXISTS memory_block_sources");
     driver.exec("DROP TABLE IF EXISTS memory_blocks");
     driver.exec("DROP TABLE IF EXISTS memory_fts");
-    driver.run("DELETE FROM meta WHERE key LIKE 'memory_blocks%' OR key = 'schema_version'");
+    driver.run("DELETE FROM meta WHERE key LIKE 'memory_blocks%' OR key IN ('memory_fts_meta', 'schema_version')");
     driver.run("INSERT INTO meta(key, value) VALUES ('schema_version', '11')");
   } finally {
     driver.close();
@@ -250,4 +288,216 @@ describe("v11 -> v12 migration", () => {
     expect(smuggled.startsWith(`${join(dir, "state", "snap")}/`)).toBe(true);
     expect(smuggled.includes("..")).toBe(false);
   });
+
+  test("a self-heal invalidates the derived block/FTS meta instead of leaving a fresh empty mirror (R4V-1)", async () => {
+    const content = "# Task Group: live\nscope: test\n\n- fact\n\n### rollout_summary_files\n\n- rollout_summaries/rollout-cited.md\n";
+    const seed = await Index.create(dbPath);
+    try {
+      seed.withTransaction(() => {
+        seed.blocksReplace(parseMemoryBlocks(content), {
+          syncedAt: new Date().toISOString(),
+          contentHash: memoryBlocksToken(content),
+        });
+        seed.metaSet(
+          "memory_fts_meta",
+          JSON.stringify({ revision: "stale", lineCount: 3, rows: 2, builtAt: new Date().toISOString(), skipped: [] }),
+        );
+      });
+      expect(seed.memoryBlocksContentHash()).toBe(memoryBlocksToken(content));
+    } finally {
+      seed.close();
+    }
+    const raw = await openDb(dbPath);
+    try {
+      raw.exec("DROP TABLE memory_block_sources");
+      raw.exec("DROP TABLE memory_blocks");
+      raw.exec("DROP TABLE memory_fts");
+    } finally {
+      raw.close();
+    }
+    const healed = await Index.create(dbPath);
+    try {
+      // The token described a mirror that no longer exists. Keeping it would
+      // make "fresh" report an EMPTY citation set (every citation loses its
+      // retention protection) and freeze the FTS rebuild as up to date.
+      expect(healed.memoryBlocksContentHash()).toBeUndefined();
+      expect(healed.memoryBlocksSyncedAt()).toBeUndefined();
+      expect(healed.memoryBlocksCount()).toBe(0);
+      expect(healed.metaGet("memory_fts_meta")).toBeUndefined();
+      const tables = healed.driver
+        .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .map((row) => row.name);
+      for (const table of ["memory_blocks", "memory_block_sources", "memory_fts"]) {
+        expect(tables).toContain(table);
+      }
+    } finally {
+      healed.close();
+    }
+  });
+
+  test("a dropped memory_fts is rebuilt by the next refresh instead of staying empty-but-current (R4V-1)", async () => {
+    ensureLayout(dir);
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: search\nscope: test\n\n- durable fact about sqlite indexing\n");
+    const first = await ensureSearchIndex(dir);
+    expect(first.rebuilt).toBe(true);
+    expect(first.meta.rows).toBeGreaterThan(0);
+    const raw = await openDb(dbPath);
+    try {
+      raw.exec("DROP TABLE memory_fts");
+    } finally {
+      raw.close();
+    }
+    const second = await ensureSearchIndex(dir);
+    expect(second.rebuilt).toBe(true);
+    expect(second.meta.rows).toBe(first.meta.rows);
+    const idx = await Index.create(dbPath);
+    try {
+      expect(idx.memoryFtsCount()).toBe(second.meta.rows);
+      expect(idx.memoryFtsSearch("durable", 10).length).toBeGreaterThan(0);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("an aborted migration removes its snapshot and audits every failure (R4V-P1)", async () => {
+    const seed = await Index.create(dbPath);
+    seed.close();
+    const driver = await openDb(dbPath);
+    try {
+      driver.exec("DROP TABLE memory_block_sources");
+      driver.exec("DROP TABLE memory_blocks");
+      driver.exec("DROP TABLE memory_fts");
+      // Right NAME, wrong shape: creating the v12 indexes then fails AFTER the
+      // snapshot was written, which is exactly the accumulation path under retry.
+      driver.exec("CREATE TABLE memory_blocks(block_id TEXT PRIMARY KEY)");
+      driver.run("DELETE FROM meta WHERE key LIKE 'memory_blocks%' OR key IN ('memory_fts_meta', 'schema_version')");
+      driver.run("INSERT INTO meta(key, value) VALUES ('schema_version', '11')");
+    } finally {
+      driver.close();
+    }
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      await expect(Index.create(dbPath)).rejects.toThrow(/deleted_at/);
+      expect(snapshotFiles(dir)).toEqual([]);
+    }
+    const verify = await openDb(dbPath);
+    try {
+      expect(verify.get<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'")?.value).toBe("11");
+      expect(verify.get<{ c: number }>("SELECT COUNT(*) AS c FROM sqlite_master WHERE name = 'memory_fts'")?.c).toBe(0);
+      expect(verify.get<{ c: number }>("SELECT COUNT(*) AS c FROM audit WHERE action = 'migration.failed'")?.c).toBe(3);
+    } finally {
+      verify.close();
+    }
+  });
+
+  test("snapshot retention keeps only the newest images (R4V-P1)", async () => {
+    const seed = await Index.create(dbPath);
+    seed.close();
+    await downgradeToV11();
+    const snapDir = join(dir, "state", "snap");
+    mkdirSync(snapDir, { recursive: true });
+    for (let index = 1; index <= 5; index += 1) {
+      const path = join(snapDir, `pre-v12-old-${String(index)}.sqlite`);
+      writeFileSync(path, "dummy");
+      utimesSync(path, new Date(2020, 0, index), new Date(2020, 0, index));
+    }
+    const migrated = await Index.create(dbPath);
+    try {
+      expect(migrated.metaGet("schema_version")).toBe("12");
+      expect(migrated.auditRecent(10).map((row) => String(row.action))).toContain("migration.v12");
+    } finally {
+      migrated.close();
+    }
+    const snaps = snapshotFiles(dir);
+    expect(snaps).toHaveLength(3);
+    expect(snaps).toContain("pre-v12-old-5.sqlite");
+    expect(snaps).toContain("pre-v12-old-4.sqlite");
+    expect(snaps.some((name) => !name.startsWith("pre-v12-old-"))).toBe(true);
+  });
+
+  test("a migration lock left by a dead process is stolen instead of blocking the open (R4V-3)", async () => {
+    const seed = await Index.create(dbPath);
+    seed.close();
+    await downgradeToV11();
+    const lockPath = migrationLockPath(dir);
+    mkdirSync(join(dir, "state"), { recursive: true });
+    writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, at: new Date().toISOString() }));
+    const healed = await Index.create(dbPath);
+    try {
+      expect(healed.metaGet("schema_version")).toBe("12");
+    } finally {
+      healed.close();
+    }
+    expect(existsSync(lockPath)).toBe(false);
+    expect(snapshotFiles(dir)).toHaveLength(1);
+  });
+
+  test("two processes first-opening the same v11 store both migrate and leave one pre-v12 snapshot (R4V-3)", async () => {
+    const seed = await Index.create(dbPath);
+    try {
+      seed.stageUpsert({
+        rolloutKey: "test|race",
+        rawMemory: "raw",
+        rolloutSummary: "summary",
+        rolloutSlug: "race",
+        sourceUpdatedAt: new Date().toISOString(),
+      });
+    } finally {
+      seed.close();
+    }
+    for (let round = 1; round <= 2; round += 1) {
+      await downgradeToV11();
+      const goPath = join(dir, `race-go-${String(round)}`);
+      const children = ["a", "b"].map((tag) => {
+        const readyPath = join(dir, `race-ready-${String(round)}-${tag}`);
+        return {
+          readyPath,
+          child: Bun.spawn({
+            cmd: [process.execPath, "-e", migrationChildScript(readyPath, goPath)],
+            stdout: "pipe",
+            stderr: "pipe",
+          }),
+        };
+      });
+      try {
+        await Promise.all(children.map(({ readyPath }) => waitForPath(readyPath, 20_000)));
+        writeFileSync(goPath, "go");
+        const reports = await Promise.all(
+          children.map(async ({ child }) => {
+            const code = await child.exited;
+            const stdout = child.stdout === undefined ? "" : await new Response(child.stdout).text();
+            const stderr = child.stderr === undefined ? "" : await new Response(child.stderr).text();
+            if (code !== 0) {
+              throw new Error(`migration child failed (${String(code)}): ${stderr}`);
+            }
+            const lastLine = stdout.trim().split("\n").at(-1) ?? "";
+            return JSON.parse(lastLine) as { ok: boolean; version?: string; error?: string };
+          }),
+        );
+        for (const report of reports) {
+          expect(report.ok).toBe(true);
+          expect(report.version).toBe("12");
+        }
+        expect(snapshotFiles(dir)).toHaveLength(round);
+      } finally {
+        for (const { child } of children) {
+          child.kill();
+        }
+        await Promise.all(children.map(({ child }) => child.exited.catch(() => undefined)));
+      }
+    }
+    // Every surviving image is a TRUE pre-v12 database, taken before the DDL by
+    // the one process that won the migration lock.
+    for (const name of snapshotFiles(dir)) {
+      const snapshot = openDbSync(join(dir, "state", "snap", name), true);
+      try {
+        expect(snapshot.get<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'")?.value).toBe("11");
+        expect(
+          snapshot.get<{ c: number }>("SELECT COUNT(*) AS c FROM sqlite_master WHERE name IN ('memory_blocks', 'memory_fts')")?.c,
+        ).toBe(0);
+        expect(snapshot.get<{ c: number }>("SELECT COUNT(*) AS c FROM stage1_outputs")?.c).toBe(1);
+      } finally {
+        snapshot.close();
+      }
+    }
+  }, 60_000);
 });

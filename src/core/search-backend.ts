@@ -28,10 +28,10 @@ import { lenientFileStat } from "./lenient.js";
 import { indexDb } from "./paths.js";
 import { sanitizeForInjection } from "./sanitize.js";
 import {
+  MAX_GRAM_TOKENS_PER_QUERY,
   SEARCH_INDEX_MAX_CANDIDATES,
   ensureSearchIndex,
-  searchIndexQueryExpression,
-  searchIndexTermExpression,
+  searchIndexQueryPlan,
   searchableRels,
 } from "./search-index.js";
 import { utf8ByteLength } from "./utf8.js";
@@ -270,10 +270,25 @@ async function collectLexical(root: string, query: SearchQuery, budgets: SearchB
   return { candidates, documentFrequency, lineCount, blocked, skipped, truncated: scanCapped };
 }
 
-/** Index-backed candidate collection. Document frequency comes straight from
- *  the token index (one MATCH count per query term) so IDF keeps the same
- *  corpus-wide meaning as the lexical scan; the sampled line count is persisted
- *  in the index meta for the same reason. */
+/** Thrown when the token index cannot answer a query FAITHFULLY: a term has no
+ *  usable clause (e.g. the mixed-script term "第2章"), the per-query clause
+ *  ceiling cut the expression, or the MATCH hit the candidate ceiling. The
+ *  answer would be an arbitrary subset of the lexical scanner's candidates, so
+ *  the caller must fall back instead of returning it (R4F-2). */
+class SearchIndexCoverageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SearchIndexCoverageError";
+  }
+}
+
+/** Index-backed candidate collection. Document frequency uses the SAME
+ *  literal-occurrence counting as the lexical scan, computed over the candidate
+ *  lines the MATCH expression returned, so a multi-character CJK term keeps its
+ *  whole-term df (the old per-term MATCH count was the OR of the term's bigrams
+ *  and inflated df by every line sharing just one bigram — R4F-P1). The sampled
+ *  corpus line count still comes from the index meta, for the same IDF
+ *  denominator the lexical scan uses. */
 async function collectFts5(root: string, query: SearchQuery, budgets: SearchBudgets): Promise<CandidateCollection> {
   const index = await Index.create(indexDb(root));
   try {
@@ -284,17 +299,31 @@ async function collectFts5(root: string, query: SearchQuery, budgets: SearchBudg
     let blocked = 0;
     let lineCount = meta.lineCount;
     let truncated = meta.truncated;
-    const expression = searchIndexQueryExpression(query.terms);
-    const rows = expression === undefined ? [] : index.memoryFtsSearch(expression, SEARCH_INDEX_MAX_CANDIDATES);
-    if (rows.length >= SEARCH_INDEX_MAX_CANDIDATES) {
-      truncated = true;
+    // A term the index grammar cannot represent, or a query whose clause list
+    // had to be cut, makes the MATCH candidate set a strict subset of the
+    // lexical scanner's: answering that subset would silently drop real hits
+    // (the mixed CJK+ASCII "第2章"/"v12部署" class, R4F-2). Fall back instead.
+    const plan = searchIndexQueryPlan(query.terms);
+    if (plan.uncovered.length > 0) {
+      throw new SearchIndexCoverageError(
+        `token index cannot represent query term(s): ${plan.uncovered.slice(0, 3).join(", ")}`,
+      );
     }
-    for (const term of query.terms) {
-      const termExpression = searchIndexTermExpression(term);
-      if (termExpression === undefined) continue;
-      const df = index.memoryFtsMatchCount(termExpression);
-      if (df > 0) {
-        documentFrequency.set(term, df);
+    if (plan.truncated) {
+      throw new SearchIndexCoverageError(`query needs more than ${String(MAX_GRAM_TOKENS_PER_QUERY)} index clauses`);
+    }
+    if (plan.expression === undefined) {
+      throw new SearchIndexCoverageError("query produced no index clauses");
+    }
+    const rows = index.memoryFtsSearch(plan.expression, SEARCH_INDEX_MAX_CANDIDATES);
+    if (rows.length >= SEARCH_INDEX_MAX_CANDIDATES) {
+      // The LIMIT result may be an arbitrary truncation, not the candidate set:
+      // a real hit can sit outside it. Count the MATCH without the LIMIT to tell
+      // "exactly at the ceiling" (complete) from "over it" (truncated). An over-
+      // ceiling list is not returned with only a `truncated` flag — the search
+      // answers from the lexical scan (audited fallback) instead.
+      if (index.memoryFtsMatchCount(plan.expression) > SEARCH_INDEX_MAX_CANDIDATES) {
+        throw new SearchIndexCoverageError(`candidate ceiling ${String(SEARCH_INDEX_MAX_CANDIDATES)} exceeded`);
       }
     }
     for (const row of rows) {
@@ -307,6 +336,20 @@ async function collectFts5(root: string, query: SearchQuery, budgets: SearchBudg
       // the literal term does not ("café" matches "cafe"). Such a line is not a
       // lexical candidate either; drop it instead of scoring zero counts.
       if (counts.size === 0) continue;
+      // Document frequency = literal occurrence count over candidate lines,
+      // exactly like the lexical scan. Every line containing a term is a
+      // candidate (its clause matched), so this is the lexical df (blocked
+      // rows excepted: their text is not stored and they are never returned).
+      for (const term of counts.keys()) {
+        documentFrequency.set(term, (documentFrequency.get(term) ?? 0) + 1);
+      }
+      // The stored injection verdict is a build-time cache. A promptware rule
+      // added after the index was built must still win without waiting for a
+      // rebuild or a file edit (R4F-P2), so re-run the sanitizer per candidate.
+      if (!sanitizeForInjection(row.text).safe) {
+        blocked += 1;
+        continue;
+      }
       candidates.push({ rel: row.rel, line: row.line, text: row.text, pending: false, counts });
     }
     // Unapplied ad-hoc notes live in the state DB, not in the workspace index;
