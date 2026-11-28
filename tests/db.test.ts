@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { Index, addMissingColumns } from "../src/core/db.js";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
+import { memoryBlocksToken, parseMemoryBlocks } from "../src/core/capacity.js";
 import { openDb } from "../src/core/sqlite.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,8 +30,8 @@ const stage = {
   sourceUpdatedAt: daysAgo(1),
 };
 
-describe("Index schema v11", () => {
-  test("create migrates legacy stores and sets schema_version 11", async () => {
+describe("Index schema v12", () => {
+  test("create migrates legacy stores and sets schema_version 12", async () => {
     // Simulate a legacy v4 store with the old tables.
     const driver = await openDb(dbPath);
     try {
@@ -46,7 +47,7 @@ describe("Index schema v11", () => {
     const idx = await Index.create(dbPath);
     try {
       const schema = idx.driver.get<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'");
-      expect(schema?.value).toBe("11");
+      expect(schema?.value).toBe("12");
       const legacy = idx.driver.get<{ c: number }>(
         "SELECT count(*) AS c FROM sqlite_master WHERE name IN ('entries', 'fts', 'contradictions')",
       );
@@ -135,7 +136,7 @@ describe("Index schema v11", () => {
 
     const migrated = await Index.create(dbPath);
     try {
-      expect(migrated.metaGet("schema_version")).toBe("11");
+      expect(migrated.metaGet("schema_version")).toBe("12");
       expect(migrated.extractionList().map((job) => [job.host, job.provider])).toEqual([
         ["codex", "codex-exec"],
         ["opencode", "http"],
@@ -178,7 +179,7 @@ describe("Index schema v11", () => {
 
     const migrated = await Index.create(dbPath);
     try {
-      expect(migrated.metaGet("schema_version")).toBe("11");
+      expect(migrated.metaGet("schema_version")).toBe("12");
       expect(migrated.extractionList().map((job) => [job.host, job.provider])).toEqual([
         ["codex", "codex-exec"],
         ["opencode", "http"],
@@ -209,7 +210,7 @@ describe("Index schema v11", () => {
 
     const repaired = await Index.create(dbPath);
     try {
-      expect(repaired.metaGet("schema_version")).toBe("11");
+      expect(repaired.metaGet("schema_version")).toBe("12");
       expect(repaired.stageGet(stage.rolloutKey)?.artifactFilename).toMatch(/^rollout-[0-9a-f]{24}\.md$/);
     } finally {
       repaired.close();
@@ -237,7 +238,7 @@ describe("Index schema v11", () => {
 
     const migrated = await Index.create(dbPath);
     try {
-      expect(migrated.metaGet("schema_version")).toBe("11");
+      expect(migrated.metaGet("schema_version")).toBe("12");
       const indexes = migrated.driver
         .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_stage1_retention', 'idx_extraction_jobs_host_session')")
         .map((r) => r.name)
@@ -1148,7 +1149,7 @@ test("unparsable config files do not affect DB open", async () => {
   const idx = await Index.create(dbPath);
   try {
     const version = idx.driver.get<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'");
-    expect(version?.value).toBe("11");
+    expect(version?.value).toBe("12");
     expect(idx.stageList()).toEqual([]);
   } finally {
     idx.close();
@@ -1324,6 +1325,190 @@ describe("prune outbox and ledger (A2)", () => {
       const keys = idx.stageKeysForArtifactFilenames([...filenames, "unknown-row.md", filenames[0] as string]);
       expect(keys.sort()).toEqual(["batch|0", "batch|1", "batch|2", "batch|3", "batch|4"]);
       expect(idx.stageKeysForArtifactFilenames([])).toEqual([]);
+    } finally {
+      idx.close();
+    }
+  });
+});
+
+
+describe("schema v12 memory blocks", () => {
+  test("base tables include the block mirror and the FTS table exists for B5 to fill", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      const names = idx.driver
+        .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .map((row) => row.name);
+      for (const table of ["memory_blocks", "memory_block_sources", "memory_fts"]) {
+        expect(names).toContain(table);
+      }
+      // B3 only CREATES the FTS table (B5 fills it); the schema must already be
+      // usable so the next task cannot discover a broken tokenizer/schema.
+      idx.driver.run(
+        "INSERT INTO memory_fts(rel, line, text, blocked, grams) VALUES ('MEMORY.md', '3', 'hello world', '0', '你好')",
+      );
+      const hits = idx.driver.all<{ rel: string }>("SELECT rel FROM memory_fts WHERE memory_fts MATCH ?", ["hello"]);
+      expect(hits.map((row) => row.rel)).toEqual(["MEMORY.md"]);
+    } finally {
+      idx.close();
+    }
+  });
+
+  function handbookWith(blocks: Array<{ header: string; flags?: string[]; citations?: string[] }>): string {
+    return blocks
+      .map((block) => {
+        const flags = block.flags ?? [];
+        const citations = (block.citations ?? []).map((name) => `- rollout_summaries/${name}`).join("\n");
+        return [
+          `# Task Group: ${block.header}`,
+          "scope: test",
+          ...flags,
+          "",
+          "## Task 1: work",
+          "",
+          "- fact",
+          "",
+          ...(citations ? ["### rollout_summary_files", "", citations, ""] : []),
+        ].join("\n");
+      })
+      .join("\n");
+  }
+
+  function seedRow(idx: Index, rolloutKey: string): string {
+    idx.stageUpsert({
+      rolloutKey,
+      rawMemory: "raw",
+      rolloutSummary: "summary",
+      rolloutSlug: rolloutKey.replaceAll("|", "-"),
+      sourceUpdatedAt: daysAgo(1),
+    });
+    return artifactFilenameForId(artifactIdForRolloutKey(rolloutKey));
+  }
+
+  test("blocksReplace mirrors blocks and sources, resolves rollout keys and soft-deletes removed blocks", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      const fileA = seedRow(idx, "blocks|a");
+      const fileB = seedRow(idx, "blocks|b");
+      const first = handbookWith([
+        { header: "alpha", flags: ["pinned: user"], citations: [fileA] },
+        { header: "beta", flags: ["stale: true"], citations: [fileB] },
+      ]);
+      const firstToken = memoryBlocksToken(first);
+      const firstAt = "2026-01-01T00:00:00.000Z";
+      idx.withTransaction(() => {
+        idx.blocksReplace(parseMemoryBlocks(first), { syncedAt: firstAt, contentHash: firstToken });
+      });
+      expect(idx.memoryBlocksContentHash()).toBe(firstToken);
+      expect(idx.memoryBlocksSyncedAt()).toBe(firstAt);
+      const blocks = idx.blocksList();
+      expect(blocks).toHaveLength(2);
+      const alpha = blocks.find((block) => block.taskGroup === "# Task Group: alpha");
+      const beta = blocks.find((block) => block.taskGroup === "# Task Group: beta");
+      expect(alpha?.pinned).toBe(true);
+      expect(alpha?.stale).toBe(false);
+      expect(alpha?.firstSeenAt).toBe(firstAt);
+      expect(beta?.pinned).toBe(false);
+      expect(beta?.stale).toBe(true);
+      // Sources carry the real rollout key when the stage row exists.
+      const sources = idx.blockSources();
+      expect(sources.map((source) => source.artifactFilename).sort()).toEqual([fileA, fileB].sort());
+      expect(sources.find((source) => source.artifactFilename === fileA)?.rolloutKey).toBe("blocks|a");
+
+      // Pinned sources are protected regardless of classification; a stale
+      // block only contributes prune candidates (never keep evidence).
+      expect(idx.blockKeepFilenames()).toEqual({ cited: [], pinned: [fileA] });
+
+      // Rewrite: alpha disappears (soft delete, pinned sources survive), beta
+      // changes (reinforced).
+      const second = handbookWith([
+        { header: "beta", flags: ["stale: true"], citations: [fileB, "rollout-beta-extra.md"] },
+      ]);
+      const secondAt = "2026-01-02T00:00:00.000Z";
+      idx.withTransaction(() => {
+        const sync = idx.blocksReplace(parseMemoryBlocks(second), {
+          syncedAt: secondAt,
+          contentHash: memoryBlocksToken(second),
+        });
+        expect(sync.softDeleted).toBe(1);
+        expect(sync.reinforced).toBe(1);
+      });
+      const after = idx.blocksList();
+      const softAlpha = after.find((block) => block.taskGroup === "# Task Group: alpha");
+      expect(softAlpha?.deletedAt).toBe(secondAt);
+      expect(softAlpha?.pinned).toBe(true);
+      expect(after.find((block) => block.taskGroup === "# Task Group: beta")?.lastReinforcedAt).toBe(secondAt);
+      // The pinned block is soft-deleted but its source stays protected.
+      expect(idx.blockKeepFilenames()).toEqual({ cited: [], pinned: [fileA] });
+
+      // A block that reappears is undeleted and keeps its first_seen_at.
+      idx.withTransaction(() => {
+        idx.blocksReplace(parseMemoryBlocks(first), { syncedAt: secondAt, contentHash: firstToken });
+      });
+      const restored = idx.blocksList().find((block) => block.taskGroup === "# Task Group: alpha");
+      expect(restored?.deletedAt).toBeNull();
+      expect(restored?.firstSeenAt).toBe(firstAt);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("a rowless citation is recorded with a synthetic key instead of being dropped", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      const rowless = "rollout-rowless-citation.md";
+      const handbook = handbookWith([{ header: "rowless", citations: [rowless] }]);
+      idx.withTransaction(() => {
+        idx.blocksReplace(parseMemoryBlocks(handbook), {
+          syncedAt: "2026-01-01T00:00:00.000Z",
+          contentHash: memoryBlocksToken(handbook),
+        });
+      });
+      const sources = idx.blockSources();
+      expect(sources).toHaveLength(1);
+      expect(sources[0]?.artifactFilename).toBe(rowless);
+      // Synthetic prefix: the file is the only evidence, there is no stage row
+      // whose key could be resolved.
+      expect(sources[0]?.rolloutKey).toBe(`~${rowless}`);
+      // A live non-stale block's source is keep evidence.
+      expect(idx.blockKeepFilenames()).toEqual({ cited: [rowless], pinned: [] });
+    } finally {
+      idx.close();
+    }
+  });
+});
+
+describe("schema v12 ad_hoc_notes provenance and revoke", () => {
+  test("provenance lands, only a never-applied note is revocable, and refusal is explicit", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      idx.noteAdd({
+        id: "note-open",
+        filename: "open.md",
+        kind: "remember",
+        content: "open fact",
+        createdAt,
+        sessionId: "session-1",
+        origin: "memory_remember",
+      });
+      idx.noteAdd({ id: "note-applied", filename: "applied.md", kind: "remember", content: "merged", createdAt, applied: true });
+      const open = idx.noteGet("note-open");
+      expect(open?.sessionId).toBe("session-1");
+      expect(open?.origin).toBe("memory_remember");
+      expect(open?.revokedAt).toBeNull();
+      expect(idx.noteGet("note-applied")?.sessionId).toBeNull();
+
+      const revokedAt = "2026-01-02T00:00:00.000Z";
+      expect(idx.noteRevoke("note-open", revokedAt)).toBe("revoked");
+      expect(idx.noteGet("note-open")?.revokedAt).toBe(revokedAt);
+      expect(idx.noteRevoke("note-open", "2026-01-03T00:00:00.000Z")).toBe("already_revoked");
+      expect(idx.noteGet("note-open")?.revokedAt).toBe(revokedAt);
+      // An applied note is already part of memory: revoking the row would
+      // silently rewrite committed memory.
+      expect(idx.noteRevoke("note-applied", revokedAt)).toBe("applied");
+      expect(idx.noteGet("note-applied")?.revokedAt).toBeNull();
+      expect(idx.noteRevoke("missing", revokedAt)).toBe("not_found");
     } finally {
       idx.close();
     }

@@ -8,13 +8,100 @@
  * move the model-reuse window; the plugin's model-facing memory_* tools
  * keep the counting behavior through api.integration*.
  */
+import { constants as fsConstants, accessSync, lstatSync } from "node:fs";
+import { resolve } from "node:path";
 import { Index } from "../core/db.js";
 import { ADHOC_HARD_BYTES, ADHOC_SOFT_BYTES, GROUP_COUNT_HARD, GROUP_COUNT_SOFT, GROUP_HARD_BYTES, GROUP_SOFT_BYTES, MEMORY_HARD_BYTES, MEMORY_SOFT_BYTES, measureMemoryCapacity, } from "../core/capacity.js";
+import { adHocNotesUsage } from "../core/adhoc.js";
 import { ADHOC_GROUP } from "../core/consolidate.js";
 import { readLenientText } from "../core/lenient.js";
 import { indexDb } from "../core/paths.js";
 import { listMemory, readMemory } from "../core/read.js";
 import { searchMemory } from "../core/search.js";
+/** Access probe used by `status` and by `api.integrationStatus`. Never throws:
+ *  an unreadable store is a degraded state, not a reason to break the caller. */
+export function probeStoreAccess(root) {
+    const abs = resolve(root);
+    let stat;
+    try {
+        stat = lstatSync(abs);
+    }
+    catch (err) {
+        if (err.code === "ENOENT") {
+            return { root: abs, exists: false, readable: true, writable: true, readOnly: false, degraded: false };
+        }
+        return {
+            root: abs,
+            exists: true,
+            readable: false,
+            writable: false,
+            readOnly: true,
+            degraded: true,
+            reason: `store root is unreadable: ${String(err)}`,
+        };
+    }
+    if (!stat.isDirectory()) {
+        return {
+            root: abs,
+            exists: true,
+            readable: false,
+            writable: false,
+            readOnly: true,
+            degraded: true,
+            reason: "store root is not a directory",
+        };
+    }
+    const readable = canAccess(abs, fsConstants.R_OK);
+    const dbPath = indexDb(abs);
+    let writable = canAccess(abs, fsConstants.W_OK);
+    if (writable) {
+        try {
+            const dbStat = lstatSync(dbPath);
+            if (!dbStat.isFile()) {
+                return {
+                    root: abs,
+                    exists: true,
+                    readable,
+                    writable: false,
+                    readOnly: false,
+                    degraded: true,
+                    reason: "index.sqlite is not a regular file",
+                };
+            }
+            writable = canAccess(dbPath, fsConstants.W_OK);
+        }
+        catch (err) {
+            if (err.code !== "ENOENT") {
+                return {
+                    root: abs,
+                    exists: true,
+                    readable,
+                    writable: false,
+                    readOnly: false,
+                    degraded: true,
+                    reason: `store database is unreadable: ${String(err)}`,
+                };
+            }
+        }
+    }
+    return { root: abs, exists: true, readable, writable, readOnly: !writable, degraded: !readable };
+}
+function canAccess(path, mode) {
+    try {
+        accessSync(path, mode);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/** One predicate for "this note still needs consolidation" (B7/R3-S2): never
+ *  applied AND not tombstoned. All service faces (status counts, snapshot,
+ *  plugin GC) share this so a revoked note is never counted as pending work by
+ *  one surface and skipped by another. */
+export function isPendingNote(note) {
+    return !note.applied && (note.revokedAt ?? null) === null;
+}
 /** Measure MEMORY.md for the state surface. An unreadable (e.g. oversized)
  *  handbook is measured leniently and flagged, never silently reported as 0
  *  bytes (an oversized handbook used to look like an empty store). */
@@ -81,9 +168,44 @@ export function list(root, options) {
 export async function read(root, options) {
     return readMemory(root, { ...options, trackUsage: false });
 }
-/** Status counts for the state face (stage/notes/extraction/audit). */
+/** The filesystem half of the state face (capacity, notes quota, access) is
+ *  still measurable on a store whose database cannot be opened; the SQLite half
+ *  reports zeroes and `degraded: true` instead of failing the whole status. */
+function degradedStatus(root, access) {
+    return {
+        root,
+        stage1: { pending: 0, selected: 0, deleted: 0 },
+        notes: { total: 0, pending: 0, deferred: 0 },
+        extraction: { pending: 0, processing: 0, blocked: 0, dead: 0 },
+        auditCount: 0,
+        capacity: capacityStatus(root),
+        consolidation: { blocked: false, deferredNotes: 0 },
+        notesQuota: adHocNotesUsage(root),
+        store: access,
+        degraded: true,
+    };
+}
+/** Status counts for the state face (stage/notes/extraction/audit).
+ *
+ *  Fail-soft (R2-P5): a read-only or structurally broken store must answer
+ *  `degraded: true` with the filesystem-measurable fields intact instead of
+ *  throwing out of the workbench snapshot and the model-facing status tool. */
 export async function status(root) {
-    const index = await Index.create(indexDb(root));
+    const access = probeStoreAccess(root);
+    if (!access.readable || access.degraded) {
+        return degradedStatus(root, access);
+    }
+    let index;
+    try {
+        index = await Index.create(indexDb(root));
+    }
+    catch (err) {
+        return degradedStatus(root, {
+            ...access,
+            degraded: true,
+            reason: `store database is unavailable: ${String(err)}`,
+        });
+    }
     try {
         const stage1 = index.stageList();
         const notes = index.noteList();
@@ -92,6 +214,7 @@ export async function status(root) {
         const kind = index.metaGet("consolidation_auto_kind");
         const retryAt = index.metaGet("consolidation_auto_retry_at");
         const repairHint = index.metaGet("consolidation_capacity_repair_hint");
+        const deferred = Number.isFinite(deferredNotes) && deferredNotes > 0 ? deferredNotes : 0;
         return {
             root,
             stage1: {
@@ -101,8 +224,8 @@ export async function status(root) {
             },
             notes: {
                 total: notes.length,
-                pending: notes.filter((note) => !note.applied).length,
-                deferred: Number.isFinite(deferredNotes) && deferredNotes > 0 ? deferredNotes : 0,
+                pending: notes.filter(isPendingNote).length,
+                deferred,
             },
             extraction: {
                 pending: jobs.filter((job) => job.status === "pending").length,
@@ -117,8 +240,11 @@ export async function status(root) {
                 blocked: kind === "capacity" || kind === "recovery",
                 ...(retryAt !== undefined ? { retryAt } : {}),
                 ...(kind === "capacity" && repairHint !== undefined ? { repairHint } : {}),
-                deferredNotes: Number.isFinite(deferredNotes) && deferredNotes > 0 ? deferredNotes : 0,
+                deferredNotes: deferred,
             },
+            notesQuota: adHocNotesUsage(root),
+            store: access,
+            degraded: false,
         };
     }
     finally {

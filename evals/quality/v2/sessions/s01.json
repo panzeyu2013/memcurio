@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s01",
+  "topic": "upstream-rc5-audit",
+  "source": {
+    "sha256": "cf04ff8aa94ba1aa1f9072000dfc0a94cbdfe44b4c1963b0fc6dd81f4ed35fae",
+    "bytes": 365964,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-23T03:17:39.603Z"
+  },
+  "stats": {
+    "userTurns": 5,
+    "assistantTurns": 1,
+    "injectedTurnsDropped": 4,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 41
+  },
+  "lines": [
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "你在 <workspace> 仓库做一次\"上游 DSH 版本适配\"分析。",
+      "redacted": true
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "严格只读仓库源码（不许改 src/client/tests/docs/package.json/dist，不许 git commit/stash/checkout/build），只允许在 .scratch/upstream-audit/a/ 下写笔记。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "本仓库是 @memcurio/dsh-plugin（DSH = DeepSeek Harness 的记忆插件，TypeScript，node:sqlite），版本 0.0.14。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "它当前把 25 个 @deepseek-ai/dsh-* devDependency 钉死在 0.2.2-rc.3，peer 声明 ^0.2.2-rc.3。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "上游 npm 包已发布：0.2.2-rc.4（2026-11-17）、0.2.2-rc.5（2026-11-18，dist-tag latest/next）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "如果某版本目录缺失或 package.json 缺失/损坏（后台下载可能被截断），删掉该目录后运行：cd .scratch/upstream-audit && node fetch.mjs（幂等，会跳过已存在 tgz）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "找出这批包里 0.2.2-rc.3 与 0.2.2-rc.5 之间 dist/ 的真实差异（先 diff -rq 拿变更文件清单，再只读有变化的 .d.ts 和关键 .js）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "对照本仓库真实用到的符号：运行 grep -rhno \"@deepseek-ai/[a-z0-9-]*\"' src client scripts tests 和 grep -rn \"import .*@deepseek-ai\" src client tests 拿到真实 import 面，只深入分析\"我们会碰到\"的变更，不要泛泛罗列。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "session/agent 事件与 append 语义（我们往 session 里追加非 user 的 user/message 做注入）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "compaction 接口（我们挂 compaction 相关逻辑）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "settings（配置页/配置 schema、config dispatch 形状）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "插件装载：package.json 的 dsh.bundle.patch / dsh.client.inject 语义、cordis.patch.yml 语义、peerDependencies 解析规则（会不会因为 ^0.2.2-rc.3 把 rc.4/rc.5 拒掉？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "semver 对 prerelease 的比较规则要实测：写个最小脚本或用 node -e 调仓库里的 semver 实现验证 0.2.2-rc.5 是否满足 ^0.2.2-rc.3）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "是否有上游\"内建记忆/上下文注入\"新能力，会和我们竞争或冲突（比如 dsh-compaction 家族新增了 memory 相关包、dsh-session 新增 context 行投影）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "给出判定：逐个结论分\"必须改 / 建议改 / 无需改\"，每条带证据路径（形如 pkgs/dsh-session/0.2.2-rc.5/dist/xxx.d.ts:行号）和本仓库对应位置（src/xxx.ts:行号）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "不需要做源码/契约适配：在 25 个包里，除 dsh-llm 新增一个拒答错误码外，rc.3→rc.5 的 lib/、src/、类型和 locale 全部逐字节相同；按现有 ^0.2.2-rc.3 peer 范围，0.0.14 已能装在 rc.5 宿主。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "如果按 latest-only 跟到 rc.5，只需同步版本 pin、lock、门禁断言和文档，不改 src/client。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "证据根：.scratch/upstream-audit/；下文 pkgs/... 均相对该目录。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "注意这批 tarball 没有 dist/，产物在 lib/（.d.ts 在 lib/types/）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "dsh-llm（唯一代码差异）：LLM_FAILURE_CODES 新增 CONTENT_REFUSED，MALFORMED_RESPONSE 保留。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "真正发该码的是 dsh-deepseek-llm（不在本批 tarball）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "dsh-base 交付组合（rc.4→rc.5）：web 行删掉 searchProvider: deepseek-search-api。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "dsh 元包：docs/config-catalog.md、docs/subsystems/web.md 只改 searchProvider 语义描述；新增 docs/upgrade-guide/v0.2.2-rc.3|v0.2.2-rc.4；package.json 依赖全部 pin rc.5。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "其余 23 包：lib/、src/、locale/、package.json 的非版本键全部相同；归一化版本号后无新增/删除依赖。",
+      "redacted": false
+    }
+  ]
+}

@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 
 import { addAdHocNote, pendingAdHocNotes } from "../src/core/adhoc.js";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
-import { LlmLoopConsolidateProvider, PHASE2_DIFF_FILENAME, PHASE2_DIFF_READABLE_BYTES, READ_FILE_RESERVED_BYTES, READ_FILE_TOTAL_BYTES_PER_RUN, RuleConsolidateProvider, deletePrunableResources, formatPruneArchiveStamp, parseCitations, planConsolidation, projectRawMemories, pruneExtensionResources, removeBlocksCitingOnly, renderRawMemories, runConsolidation, scanPrunableResources, sweepPruneArchives, syncArtifacts } from "../src/core/consolidate.js";
+import { parseMemoryBlocks } from "../src/core/capacity.js";
+import { currentMemoryKeepSet, LlmLoopConsolidateProvider, PHASE2_DIFF_FILENAME, PHASE2_DIFF_READABLE_BYTES, READ_FILE_RESERVED_BYTES, READ_FILE_TOTAL_BYTES_PER_RUN, RuleConsolidateProvider, deletePrunableResources, formatPruneArchiveStamp, parseCitations, planConsolidation, projectRawMemories, pruneExtensionResources, removeBlocksCitingOnly, renderRawMemories, runConsolidation, scanPrunableResources, sweepPruneArchives, syncArtifacts } from "../src/core/consolidate.js";
+import { MemcurioAdapter } from "../src/engine.js";
 import type { ConsolidateInput, ConsolidateProvider, ConsolidateResult } from "../src/core/consolidate.js";
 import { stageSession } from "../src/core/extract.js";
 import type { ExtractProvider, RolloutSnapshot, Stage1Output } from "../src/core/extract.js";
@@ -2023,3 +2025,231 @@ describe("Phase-2 prompt note filtering (R3-S3)", () => {
     expect(prompt).toContain("1 pending note(s) were omitted from this prompt");
   });
 });
+
+// ------------------------------------------------- v12 block keep-set (B4)
+
+/** Backfill the v12 block mirror exactly like the engine drain does. */
+async function syncBlocks(reason = "test"): Promise<void> {
+  const adapter = new MemcurioAdapter({ durableQueue: true, root: dir });
+  await adapter.syncMemoryBlocks({ reason });
+}
+
+describe("v12 block-source keep-set (B4)", () => {
+  test("a fresh block mirror wins over the parser: a stale block only enters the prune candidates", async () => {
+    const staleFile = await seedRestoredRow("test|stale-block", { sourceUpdatedAt: daysAgo(400) });
+    const liveFile = await seedRestoredRow("test|live-block", { sourceUpdatedAt: daysAgo(400) });
+    writeRolloutSummary(dir, staleFile, "stale recap");
+    writeRolloutSummary(dir, liveFile, "live recap");
+    writeWorkspaceText(
+      dir,
+      "MEMORY.md",
+      [
+        "# Task Group: stale",
+        "scope: test",
+        "stale: true",
+        "",
+        "## Task 1: work",
+        "",
+        "- stale fact",
+        "",
+        "### rollout_summary_files",
+        "",
+        `- rollout_summaries/${staleFile}`,
+        "",
+        "# Task Group: live",
+        "scope: test",
+        "applies_to: cwd=all",
+        "",
+        "## Task 1: work",
+        "",
+        "- live fact",
+        "",
+        "### rollout_summary_files",
+        "",
+        `- rollout_summaries/${liveFile}`,
+        "",
+      ].join("\n"),
+    );
+    await syncBlocks();
+
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const keep = currentMemoryKeepSet(dir, idx);
+      expect(keep.source).toBe("blocks");
+      // The stale block is a prune candidate: neither of its citations is keep
+      // evidence. The live block's citation is.
+      expect(keep.filenames).toEqual([liveFile]);
+    } finally {
+      idx.close();
+    }
+
+    const plan = await planConsolidation(dir);
+    expect(plan.pruned.map((row) => row.rolloutKey)).toEqual(["test|stale-block"]);
+    expect(plan.keptReferenced?.map((row) => row.rolloutKey)).toEqual(["test|live-block"]);
+  });
+
+  test("a pinned block's source is never pruned, even after the handbook stops citing it", async () => {
+    const pinnedFile = await seedRestoredRow("test|pinned-block", { sourceUpdatedAt: daysAgo(400) });
+    writeRolloutSummary(dir, pinnedFile, "pinned recap");
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("pinned", pinnedFile).replace("scope: test\n", "scope: test\npinned: user\n"));
+    await syncBlocks();
+
+    // Rewrite the handbook without the pinned block: the table soft-deletes it
+    // but keeps its sources, and the pinned guarantee outlives the citation.
+    const unrelatedFile = "rollout-unrelated.md";
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("other", unrelatedFile));
+    await syncBlocks();
+
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const soft = idx.blocksList().find((block) => block.taskGroup === "# Task Group: pinned");
+      expect(soft?.deletedAt).not.toBeNull();
+      expect(soft?.pinned).toBe(true);
+      const keep = currentMemoryKeepSet(dir, idx);
+      // The rewritten handbook does not cite the pinned source: it is protected
+      // by the pinned flag alone.
+      expect(keep.source).toBe("blocks");
+      expect(keep.pinned).toEqual([pinnedFile]);
+      expect(keep.filenames).toContain(pinnedFile);
+    } finally {
+      idx.close();
+    }
+    const plan = await planConsolidation(dir);
+    expect(plan.pruned.map((row) => row.rolloutKey)).not.toContain("test|pinned-block");
+    expect(plan.keptReferenced?.map((row) => row.rolloutKey)).toContain("test|pinned-block");
+  });
+
+  test("a provider rewrite cannot drop a pinned source from the retention keep-set", async () => {
+    const pinnedFile = await seedRestoredRow("test|pinned-rewrite", { sourceUpdatedAt: daysAgo(400) });
+    writeRolloutSummary(dir, pinnedFile, "pinned recap");
+    writeWorkspaceText(
+      dir,
+      "MEMORY.md",
+      handbookCiting("pinned", pinnedFile).replace("scope: test\n", "scope: test\npinned: user\n"),
+    );
+    await syncBlocks();
+    const replacementFile = await seedRestoredRow("test|replacement", { sourceUpdatedAt: daysAgo(1) });
+    writeRolloutSummary(dir, replacementFile, "replacement recap");
+    const provider: ConsolidateProvider = {
+      name: "echo",
+      async consolidate(): Promise<ConsolidateResult> {
+        // A valid rewrite that drops the pinned block (and its citation) whole.
+        return {
+          edits: [{ rel: "MEMORY.md", content: handbookCiting("replacement", replacementFile) }],
+          report: "ok",
+          rejected: [],
+          completed: true,
+        };
+      },
+    };
+    const run = await runConsolidation(dir, provider, { execute: true });
+    expect(run.applied).toBe(true);
+    // The pin is a user guarantee, not a property of the new text: the row and
+    // its summary survive the rewrite (retention keepKeys carry the pin).
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.stageGet("test|pinned-rewrite")).toBeDefined();
+    } finally {
+      idx.close();
+    }
+    expect(existsSync(join(dir, "memory", "rollout_summaries", pinnedFile))).toBe(true);
+  });
+
+  test("without a fresh mirror the shared parser is the fallback and still protects citations", async () => {
+    const citedFile = await seedRestoredRow("test|parser-fallback", { sourceUpdatedAt: daysAgo(400) });
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("fallback", citedFile));
+    // No backfill has run (blocks table empty): the parser keeps the citation.
+    let idx = await Index.create(indexDb(dir));
+    try {
+      const keep = currentMemoryKeepSet(dir, idx);
+      expect(keep.source).toBe("parser");
+      expect(keep.filenames).toEqual([citedFile]);
+    } finally {
+      idx.close();
+    }
+    expect((await planConsolidation(dir)).pruned).toEqual([]);
+
+    // Even after a backfill, a hand-edited handbook whose token no longer
+    // matches falls back to the parser instead of trusting stale classification.
+    await syncBlocks();
+    const edited = handbookCiting("fallback", citedFile).replace("- a durable fact", "- an edited durable fact");
+    writeWorkspaceText(dir, "MEMORY.md", edited);
+    idx = await Index.create(indexDb(dir));
+    try {
+      const keep = currentMemoryKeepSet(dir, idx);
+      expect(keep.source).toBe("parser");
+      expect(keep.filenames).toEqual([citedFile]);
+    } finally {
+      idx.close();
+    }
+    expect((await planConsolidation(dir)).pruned).toEqual([]);
+  });
+});
+
+describe("engine block backfill hook (B3)", () => {
+  test("Index.create never backfills: the mirror is built only by the explicit hook", async () => {
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("boot", "rollout-boot.md"));
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.blocksList()).toEqual([]);
+      expect(idx.memoryBlocksContentHash()).toBeUndefined();
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("the backfill is content-token gated and rebuilds after a handbook change", async () => {
+    const adapter = new MemcurioAdapter({ durableQueue: true, root: dir });
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("one", "rollout-one.md"));
+    expect((await adapter.syncMemoryBlocks({ reason: "adoption" })).status).toBe("rebuilt");
+    expect((await adapter.syncMemoryBlocks({ reason: "drain" })).status).toBe("fresh");
+
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("two", "rollout-two.md"));
+    const rebuilt = await adapter.syncMemoryBlocks({ reason: "drain" });
+    expect(rebuilt.status).toBe("rebuilt");
+    expect(rebuilt.blocks).toBe(1);
+    expect(rebuilt.sources).toBe(1);
+
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const blocks = idx.blocksList({ includeDeleted: false });
+      expect(blocks.map((block) => block.taskGroup)).toEqual(["# Task Group: two"]);
+      expect(blocks[0]?.deletedAt).toBeNull();
+      // The replaced block is soft-deleted, never dropped: its provenance and
+      // first_seen_at stay available for audit.
+      expect(idx.blocksList().find((block) => block.taskGroup === "# Task Group: one")?.deletedAt).not.toBeNull();
+      // Exactly two rebuilds: the fresh call wrote nothing.
+      const backfills = idx.rawAll<{ n: number }>("SELECT COUNT(*) AS n FROM audit WHERE action = 'blocks.backfill'");
+      expect(backfills[0]?.n).toBe(2);
+      expect(idx.memoryBlocksSyncedAt()).toBeDefined();
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("an unreadable-in-full handbook is never rebuilt from partial content", async () => {
+    const adapter = new MemcurioAdapter({ durableQueue: true, root: dir });
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("keep", "rollout-keep.md"));
+    await adapter.syncMemoryBlocks({ reason: "adoption" });
+    const before = parseMemoryBlocks(readWorkspaceText(dir, "MEMORY.md")).map((draft) => draft.blockId);
+
+    // A hand-edited >1MiB handbook: the lenient read sees head+tail only, so a
+    // rebuild would soft-delete the block whose text fell into the ellipse.
+    writeFileSync(
+      join(dir, "memory", "MEMORY.md"),
+      `# Task Group: huge\nscope: test\n\n${"x".repeat(1024 * 1024 + 128)}\n`,
+    );
+    const degraded = await adapter.syncMemoryBlocks({ reason: "drain" });
+    expect(degraded.status).toBe("degraded");
+
+    const idx = await Index.create(indexDb(dir));
+    try {
+      // The mirror still holds the pre-degraded state, untouched.
+      expect(idx.blocksList().map((block) => block.blockId)).toEqual(before);
+      expect(idx.auditRecent(20).map((row) => String(row.action))).toContain("blocks.skipped_degraded");
+    } finally {
+      idx.close();
+    }
+  });
+});
+

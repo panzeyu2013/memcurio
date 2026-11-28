@@ -67,6 +67,7 @@ describe("memcurio config schema", () => {
       // R2-6: both A10/A11 fields are part of the visible settings view now.
       writeApproval: "once-per-window",
       subagentExtraction: "keep",
+      searchBackend: "lexical",
     });
     expect(() => plugin.Config({ injectContext: "false" } as never)).toThrow();
     expect(() => plugin.Config({ scope: "elsewhere" } as never)).toThrow();
@@ -96,6 +97,7 @@ describe("live settings view", () => {
       storeTrashDays: 7,
       writeApproval: "once-per-window",
       subagentExtraction: "keep",
+      searchBackend: "lexical",
     });
     scope = "global";
     budget = 900;
@@ -106,6 +108,14 @@ describe("live settings view", () => {
       provider: "p",
       model: "m",
     });
+  });
+
+  test("the B5 retrieval backend defaults to lexical, switches to fts5, and refuses a malformed value", () => {
+    expect(settingsView({}).searchBackend).toBe("lexical");
+    expect(settingsView({ searchBackend: "fts5" }).searchBackend).toBe("fts5");
+    // A stale/unknown persisted value must not disable search: the resolver
+    // falls back to the reference backend the same way the schema default does.
+    expect(settingsView({ searchBackend: "bogus" as never }).searchBackend).toBe("lexical");
   });
 
   test("the resolved workspace policy view normalizes overrides", () => {
@@ -128,6 +138,7 @@ describe("live settings view", () => {
       storeTrashDays: 7,
       writeApproval: "once-per-window",
       subagentExtraction: "keep",
+      searchBackend: "lexical",
     });
     expect(settingsView({})).toEqual({
       scope: "workspace",
@@ -137,6 +148,7 @@ describe("live settings view", () => {
       storeTrashDays: 7,
       writeApproval: "once-per-window",
       subagentExtraction: "keep",
+      searchBackend: "lexical",
     });
     // The schema accepts `null` for an absent optional half; the view treats
     // it as absent, while falsy scalars remain real values.
@@ -156,6 +168,7 @@ describe("live settings view", () => {
       storeTrashDays: 7,
       writeApproval: "once-per-window",
       subagentExtraction: "keep",
+      searchBackend: "lexical",
     });
   });
 });
@@ -200,6 +213,7 @@ describe("settings service wiring", () => {
         storeTrashDays: 7,
         writeApproval: "once-per-window",
         subagentExtraction: "keep",
+        searchBackend: "lexical",
       },
     ]);
   });
@@ -459,6 +473,7 @@ describe("pinned worker route rule", () => {
       storeTrashDays: 30,
       writeApproval: "once-per-window" as const,
       subagentExtraction: "keep" as const,
+      searchBackend: "lexical" as const,
     };
     expect(pinnedRoute(base)).toBeUndefined();
     expect(pinnedRoute({ ...base, provider: "p" })).toBeUndefined();

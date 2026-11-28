@@ -1,7 +1,11 @@
 /** Stable host-integration surface. Harness packages should import only here. */
-import { type AdHocNote } from "./core/adhoc.js";
-import type { ConflictResolution, ConflictResolveResult } from "./core/generation.js";
+import { listNotesExtended, type AdHocNote, type AdHocNotesUsage, type AddAdHocNoteOptions, type NoteRevokeResult, type RevokeNoteOptions } from "./core/adhoc.js";
+import type { ConflictBundleInfo, ConflictResolution, ConflictResolveResult, RecoveryPendingState } from "./core/generation.js";
+import { listSecurityEvents, recordSecurityEvent, securityLedgerSummary, verifySecurityLedger } from "./core/security-ledger.js";
+import type { SecurityEvent, SecurityLedgerSummary, SecurityLedgerVerification } from "./core/security-ledger.js";
 import type { StoreGcPolicy } from "./core/store-gc.js";
+import { isPendingNote, probeStoreAccess } from "./services/memory.js";
+import type { CapacityStatus, StoreAccess } from "./services/memory.js";
 /**
  * Crash-recovery surface.
  *
@@ -24,6 +28,7 @@ export type { AgentFinish, AgentToolReply, AgentTurnMessage, LlmChannel, ToolCal
 export declare function integrationSearch(root: string, query: string, topK?: number, options?: {
     trackUsage?: boolean;
     isPaused?: () => boolean;
+    backend?: "lexical" | "fts5";
 }): Promise<{
     degraded?: boolean | undefined;
     truncated?: boolean | undefined;
@@ -55,12 +60,33 @@ export declare function integrationRead(root: string, options: {
     trackUsage?: boolean;
     isPaused?: () => boolean;
 }): Promise<import("./core/read.js").MemoryReadResult>;
-export declare function integrationRemember(root: string, content: string, kind?: AdHocNote["kind"], options?: {
-    isPaused?: () => boolean;
-}): Promise<AdHocNote>;
-export declare function integrationStatus(root: string): Promise<{
-    auditCount: number;
-    capacity?: import("./services/memory.js").CapacityStatus | undefined;
+export declare function integrationRemember(root: string, content: string, kind?: AdHocNote["kind"], options?: AddAdHocNoteOptions): Promise<AdHocNote>;
+export { listNotesExtended };
+export type { AdHocNoteExtended, NoteRevokeReason, NoteRevokeResult, RevokeNoteOptions, } from "./core/adhoc.js";
+/** Host-facing note revocation (B7) with security-ledger evidence.
+ *
+ * Thin wrapper over the core tombstone writer: the core already audits
+ * `notes.revoked` / `notes.revoke_rejected` in the bounded audit table, this
+ * wrapper mirrors the decision into the hash-chained ledger (G4) so the record
+ * of a revocation — or of a refused attempt to un-merge applied memory — is not
+ * erasable by read-traffic audit pruning. An applied note is never revoked:
+ * the result points the operator at the forget/purge path instead. */
+export declare function revokeNote(root: string, id: string, options?: RevokeNoteOptions & {
+    actor?: string;
+}): Promise<NoteRevokeResult>;
+/** Alias with the integration-prefix naming used by the other host surfaces. */
+export declare const integrationRevokeNote: typeof revokeNote;
+export { listSecurityEvents, recordSecurityEvent, securityLedgerSummary, verifySecurityLedger };
+export type { SecurityEvent, SecurityLedgerSummary, SecurityLedgerVerification };
+/** Pending-note predicate shared by every face (never applied AND not revoked). */
+export { isPendingNote };
+/** Store read/write access probe used by `integrationStatus`. */
+export { probeStoreAccess };
+export type { StoreAccess };
+/** Shape shared by the healthy and the degraded status answer: every field a
+ *  consumer may touch is always present, so a store problem degrades VALUES
+ *  instead of changing the schema (R2-P5). */
+interface IntegrationStatusResult {
     root: string;
     stage1: {
         pending: number;
@@ -72,7 +98,7 @@ export declare function integrationStatus(root: string): Promise<{
         pending: number;
         deferred: number;
     };
-    notesQuota: import("./core/adhoc.js").AdHocNotesUsage;
+    notesQuota: AdHocNotesUsage;
     extraction: {
         pending: number;
         processing: number;
@@ -80,7 +106,6 @@ export declare function integrationStatus(root: string): Promise<{
         dead: number;
     };
     consolidation: {
-        repairHint?: string | undefined;
         last: string | null;
         failed: string | null;
         attempts: number;
@@ -89,9 +114,10 @@ export declare function integrationStatus(root: string): Promise<{
         paused: boolean;
         blocked: boolean;
         deferredNotes: number;
+        repairHint?: string;
     };
     recovery: {
-        pending: import("./core/generation.js").RecoveryPendingState | {
+        pending: RecoveryPendingState | {
             stage: "unknown";
         } | null;
         degraded: boolean;
@@ -99,9 +125,16 @@ export declare function integrationStatus(root: string): Promise<{
             id?: string;
             seq: number;
         };
-        conflicts: import("./core/generation.js").ConflictBundleInfo[];
+        conflicts: ConflictBundleInfo[];
     };
-}>;
+    capacity?: CapacityStatus;
+    auditCount: number;
+    /** R2-P5: read/write access of the store this status was measured from. */
+    store: StoreAccess;
+    /** G4: hash-chained security ledger summary (count / last / chainOk). */
+    securityLedger: SecurityLedgerSummary;
+}
+export declare function integrationStatus(root: string): Promise<IntegrationStatusResult>;
 /** Operator convergence of ONE parked conflict bundle (review R1R-2/R2-2).
  *
  * Runs under the workspace write lease so a resolution can never interleave

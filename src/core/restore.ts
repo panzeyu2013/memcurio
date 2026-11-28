@@ -48,6 +48,7 @@ import { Index } from "./db.js";
 import { inspectGenerationManifests, isRecoveryPending, readRecoveryPending, unresolvedConflictBundles } from "./generation.js";
 import { assertStatePath, configPath, ensureStateDir, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
+import { recordSecurityEvent } from "./security-ledger.js";
 import { atomicWrite } from "./transaction.js";
 import { utf8ByteLength } from "./utf8.js";
 import { MAX_WORKSPACE_FILE_BYTES, deleteWorkspaceText, readWorkspaceText, writeWorkspaceText } from "./workspace.js";
@@ -875,11 +876,16 @@ function confirmMatches(provided: string, expected: string): boolean {
 }
 
 function refuse(idx: Index, plan: RestorePlan, actor: string, error: RestoreError): never {
+  // A refusal is a security decision (fail-closed on provenance/injection/CAS):
+  // it rides the hash-chained ledger as well as the bounded audit table, so a
+  // read-traffic audit prune cannot erase the only trace of it (G4).
+  const securityDetail = `code=${error.code}; actor=${actor}; ${error.message}`;
   try {
-    idx.audit("restore.refused", plan.rel, `code=${error.code}; actor=${actor}; ${error.message}`);
+    idx.audit("restore.refused", plan.rel, securityDetail);
   } catch {
     // The refusal must still propagate if the audit write fails.
   }
+  recordSecurityEvent(plan.root, { action: "restore.refused", ns: plan.rel, detail: securityDetail });
   throw error;
 }
 
@@ -890,14 +896,18 @@ function rollbackWrite(root: string, rel: RestoreRel, previous: CurrentSnapshot,
     } else {
       deleteWorkspaceText(root, rel);
     }
-    idx.audit("restore.rollback", rel, `actor=${actor}; reason=${reason}; restored=${previous.present ? "previous" : "absent"}`);
+    const detail = `actor=${actor}; reason=${reason}; restored=${previous.present ? "previous" : "absent"}`;
+    idx.audit("restore.rollback", rel, detail);
+    recordSecurityEvent(root, { action: "restore.rollback", ns: rel, detail });
     return true;
   } catch (err) {
+    const detail = `actor=${actor}; reason=${reason}; error=${String(err)}`;
     try {
-      idx.audit("restore.rollback_failed", rel, `actor=${actor}; reason=${reason}; error=${String(err)}`);
+      idx.audit("restore.rollback_failed", rel, detail);
     } catch {
       void 0;
     }
+    recordSecurityEvent(root, { action: "restore.rollback_failed", ns: rel, detail });
     return false;
   }
 }
@@ -1049,7 +1059,9 @@ export async function executeRestore(
     try {
       writeWorkspaceText(storeRoot, rel, source.content);
     } catch (err) {
-      idx.audit("restore.refused", rel, `code=write-verify-failed; actor=${actor}; ${String(err)}`);
+      const detail = `code=write-verify-failed; actor=${actor}; ${String(err)}`;
+      idx.audit("restore.refused", rel, detail);
+      recordSecurityEvent(storeRoot, { action: "restore.refused", ns: rel, detail });
       throw new RestoreError("write-verify-failed", `failed to write ${rel}: ${String(err)}`, { historyEntry });
     }
     renew();
@@ -1078,11 +1090,9 @@ export async function executeRestore(
     // An operator-forced unsafe write is a distinct audit action: evidence
     // readers must be able to tell it apart from a normal restore (G5).
     const appliedAudit: RestoreResult["audit"] = injectionHits > 0 ? "restore.applied_unsafe" : "restore.applied";
-    idx.audit(
-      appliedAudit,
-      rel,
-      `source=${plan.source.entry}; actor=${actor}; previous=${current.present ? current.sha256.slice(0, CONFIRM_HEX_CHARS) : "absent"}; target=${plan.target.sha256.slice(0, CONFIRM_HEX_CHARS)}; bytes=${String(plan.target.bytes)}; backup=${historyEntry ?? "none"}; degraded=${postProvenance.degraded ? "1" : "0"}; unsafe=${injectionHits > 0 ? "1" : "0"}`,
-    );
+    const appliedDetail = `source=${plan.source.entry}; actor=${actor}; previous=${current.present ? current.sha256.slice(0, CONFIRM_HEX_CHARS) : "absent"}; target=${plan.target.sha256.slice(0, CONFIRM_HEX_CHARS)}; bytes=${String(plan.target.bytes)}; backup=${historyEntry ?? "none"}; degraded=${postProvenance.degraded ? "1" : "0"}; unsafe=${injectionHits > 0 ? "1" : "0"}`;
+    idx.audit(appliedAudit, rel, appliedDetail);
+    recordSecurityEvent(storeRoot, { action: appliedAudit, ns: rel, detail: appliedDetail });
     return resultOf("applied", storeRoot, plan, current, postProvenance, safety, warnings, historyEntry, actor, appliedAudit);
   });
 }

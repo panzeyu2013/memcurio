@@ -4,6 +4,7 @@ import { artifactFilenameForId } from "./artifacts.js";
 import { DEFAULT_MAX_INJECT_TOKENS, evaluateSummary, preferNonGrowingSummary } from "./budget.js";
 import { applyGeneration, discardGeneration, GenerationConflictError, markGenerationCommitted, prepareGeneration, RecoveryPendingError, recoverPendingGenerations, resolveConflictBundle, } from "./generation.js";
 import { ConsolidationContentionError, generationApplyFence, generationRecoveryOptions, generationScope, recordPreWriteHistory, renderRawMemories, removeBlocksCitingOnly, RuleConsolidateProvider, withWorkspaceWriteLease, } from "./consolidate.js";
+import { recordSecurityEvent } from "./security-ledger.js";
 import { atomicWrite } from "./transaction.js";
 import { diffWorkspace, listWorkspaceFiles, loadBaseline, readWorkspaceText } from "./workspace.js";
 function snapshotWorkspace(root) {
@@ -230,6 +231,15 @@ injectBudgetTokens) {
                 const committed = markGenerationCommitted(root, generation);
                 discardGeneration(root, committed.id);
                 generationId = undefined;
+                // A hard purge is irreversible evidence destruction: mirror it into the
+                // hash-chained ledger so the 20k audit window (which the purge itself
+                // also trims) cannot erase the record. The detail repeats the audit row
+                // verbatim: counts only, never the purged identifiers.
+                recordSecurityEvent(root, {
+                    action: "purge.hard",
+                    ns: "-",
+                    detail: `exports=${String(exportRecords)}; jobs=${String(extractionJobs)}; sessions=${String(sessionRows)}; audit=${String(auditRows)}; skills=${String(skillsRemoved)}; history=${String(historyEntries.length)}`,
+                });
                 return {
                     rolloutKey,
                     artifactId: row.artifactId,

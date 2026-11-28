@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { statSync, statfsSync, unlinkSync } from "node:fs";
+import { dirname } from "node:path";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "./artifacts.js";
-import { isSqliteBusyError, openDb, runWithSqliteBusyRetry } from "./sqlite.js";
+import { migrationSnapshotPath } from "./paths.js";
+import { isSqliteBusyError, openDb, openDbSync, runWithSqliteBusyRetry } from "./sqlite.js";
 import { HOSTS } from "./events.js";
 import { redactSecrets } from "./sanitize.js";
 /** Flatten line/column control characters into a space. redactSecrets leaves
@@ -42,7 +45,15 @@ CREATE TABLE IF NOT EXISTS ad_hoc_notes(
   kind TEXT NOT NULL,
   content TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  applied INTEGER NOT NULL DEFAULT 0
+  applied INTEGER NOT NULL DEFAULT 0,
+  -- v12 provenance/revoke (ALTERed onto legacy stores by migrate(); fresh
+  -- stores get them here so both paths converge on one schema):
+  -- session_id/origin record who wrote the note, revoked_at tombstones it
+  -- without deleting the file or the row (B7: a revoked note is never merged,
+  -- but the evidence stays on disk for audit).
+  session_id TEXT,
+  origin TEXT,
+  revoked_at TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions(
   session_id TEXT PRIMARY KEY,
@@ -112,6 +123,47 @@ CREATE TABLE IF NOT EXISTS prune_ledger(
 );
 CREATE INDEX IF NOT EXISTS idx_prune_ledger_deleted ON prune_ledger(deleted_at DESC);
 `;
+/** Schema v12 additions (Track B): the MEMORY.md block mirror (blocks +
+ *  per-block sources), the FTS5 content table and the note revoke index. Kept
+ *  OUT of BASE on purpose: a v11 store must be snapshotted BEFORE any v12 object
+ *  exists, so the pre-v12 image in state/snap is a true pre-migration database.
+ *  Every statement is IF NOT EXISTS, so a v12 store that lost an object
+ *  (manual drop, downgrade/upgrade) self-heals on the next open. */
+const V12 = `
+CREATE TABLE IF NOT EXISTS memory_blocks(
+  block_id TEXT PRIMARY KEY,
+  task_group TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  last_reinforced_at TEXT NOT NULL,
+  last_exposed_at TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  importance REAL NOT NULL DEFAULT 1,
+  stale INTEGER NOT NULL DEFAULT 0,
+  content_hash TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS memory_block_sources(
+  block_id TEXT NOT NULL,
+  rollout_key TEXT NOT NULL,
+  artifact_filename TEXT NOT NULL,
+  PRIMARY KEY(block_id, rollout_key)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_block_sources_artifact ON memory_block_sources(artifact_filename);
+CREATE INDEX IF NOT EXISTS idx_memory_blocks_live ON memory_blocks(deleted_at, stale);
+CREATE INDEX IF NOT EXISTS idx_ad_hoc_notes_revoked ON ad_hoc_notes(revoked_at);
+-- Memory FTS index (B5 fills it; B3 only creates it): rel/line/blocked are
+-- metadata columns (UNINDEXED), text holds the line, grams holds the CJK
+-- bigram tokens so two-character queries can match. unicode61 is the only
+-- tokenizer that behaves identically on both drivers.
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+  rel UNINDEXED,
+  line UNINDEXED,
+  text,
+  blocked UNINDEXED,
+  grams,
+  tokenize='unicode61'
+);
+`;
 function rowToStage1(r) {
     const status = r.status === "deleted" || r.status === "selected" ? r.status : "pending";
     return {
@@ -133,7 +185,31 @@ function rowToStage1(r) {
 }
 function rowToNote(r) {
     const kind = r.kind === "remember" || r.kind === "forget" || r.kind === "update" ? r.kind : "remember";
-    return { id: r.id, filename: r.filename, kind, content: r.content, createdAt: r.created_at, applied: r.applied === 1 };
+    return {
+        id: r.id,
+        filename: r.filename,
+        kind,
+        content: r.content,
+        createdAt: r.created_at,
+        applied: r.applied === 1,
+        sessionId: r.session_id ?? null,
+        origin: r.origin ?? null,
+        revokedAt: r.revoked_at ?? null,
+    };
+}
+function rowToBlock(r) {
+    return {
+        blockId: r.block_id,
+        taskGroup: r.task_group,
+        firstSeenAt: r.first_seen_at,
+        lastReinforcedAt: r.last_reinforced_at,
+        lastExposedAt: r.last_exposed_at,
+        pinned: r.pinned === 1,
+        importance: r.importance,
+        stale: r.stale === 1,
+        contentHash: r.content_hash,
+        deletedAt: r.deleted_at,
+    };
 }
 function rowToExtractionJob(r) {
     const status = r.status === "processing" || r.status === "blocked" || r.status === "completed" || r.status === "dead"
@@ -203,7 +279,7 @@ export class Index {
             // already spent the busy budget, so it still propagates.
             runWithSqliteBusyRetry(() => {
                 driver.exec(BASE);
-                migrate(driver);
+                migrate(driver, path);
             });
             return new Index(driver, path);
         }
@@ -580,12 +656,40 @@ export class Index {
     }
     // ------------------------------------------------------------ ad hoc notes
     noteAdd(n) {
-        this.driver.run("INSERT INTO ad_hoc_notes(id, filename, kind, content, created_at, applied) VALUES (?,?,?,?,?,?)", [n.id, n.filename, n.kind, n.content, n.createdAt, n.applied ? 1 : 0]);
+        this.driver.run("INSERT INTO ad_hoc_notes(id, filename, kind, content, created_at, applied, session_id, origin) VALUES (?,?,?,?,?,?,?,?)", [n.id, n.filename, n.kind, n.content, n.createdAt, n.applied ? 1 : 0, n.sessionId ?? null, n.origin ?? null]);
     }
     noteList() {
         return this.driver
             .all("SELECT * FROM ad_hoc_notes ORDER BY created_at ASC")
             .map(rowToNote);
+    }
+    noteGet(id) {
+        // bun:sqlite's get() returns null (not undefined) for a missing row; the
+        // driver type only promises T | undefined, so normalize both.
+        const row = this.driver.get("SELECT * FROM ad_hoc_notes WHERE id = ?", [id]);
+        return row === undefined || row === null ? undefined : rowToNote(row);
+    }
+    /** Tombstone one note (B7). Only a NEVER-APPLIED note is revocable: an
+     *  applied note has already been merged into the summary, so "revoking" it
+     *  would silently rewrite committed memory — the caller must use the
+     *  forget/purge path instead. The row and its file are never deleted; only
+     *  revoked_at is set, and a second revoke is a no-op on the timestamp. */
+    noteRevoke(id, revokedAt) {
+        const row = this.noteGet(id);
+        if (row === undefined) {
+            return "not_found";
+        }
+        if (row.revokedAt !== null) {
+            return "already_revoked";
+        }
+        if (row.applied) {
+            return "applied";
+        }
+        this.driver.run("UPDATE ad_hoc_notes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND applied = 0", [
+            revokedAt,
+            id,
+        ]);
+        return "revoked";
     }
     noteMarkApplied(ids) {
         for (const id of ids) {
@@ -597,6 +701,171 @@ export class Index {
      *  consolidation (codex-style: note edits are diff input). */
     noteSyncContent(id, content) {
         this.driver.run("UPDATE ad_hoc_notes SET content = ? WHERE id = ?", [content, id]);
+    }
+    // ------------------------------------------------------- memory FTS (B5)
+    /** Definition from sqlite_master for the index table. The FTS5 backend
+     *  validates it before writing: a hand-repaired PLAIN table with the same name
+     *  would silently accept the rows and then fail every MATCH. */
+    memoryFtsDefinition() {
+        return this.driver.get("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts'")?.sql ?? undefined;
+    }
+    /** Empty the index body. Callers own the transaction: B5 replaces the whole
+     *  snapshot under one BEGIN IMMEDIATE (DELETE + INSERT), so a concurrent
+     *  reader never sees a half-filled index. */
+    memoryFtsClear() {
+        this.driver.run("DELETE FROM memory_fts");
+    }
+    memoryFtsInsert(rows) {
+        for (const row of rows) {
+            this.driver.run("INSERT INTO memory_fts(rel, line, text, blocked, grams) VALUES (?,?,?,?,?)", [
+                row.rel,
+                row.line,
+                row.text,
+                row.blocked ? 1 : 0,
+                row.grams,
+            ]);
+        }
+    }
+    memoryFtsCount() {
+        return this.driver.get("SELECT count(*) AS c FROM memory_fts")?.c ?? 0;
+    }
+    /** Candidate rows for one MATCH expression, in index order (bounded by the
+     *  caller's ceiling: the shared reranker owns relevance, not SQLite). */
+    memoryFtsSearch(expression, limit) {
+        const rows = this.driver.all("SELECT rel, line, text, blocked FROM memory_fts WHERE memory_fts MATCH ? LIMIT ?", [expression, Math.max(0, Math.floor(limit))]);
+        return rows.map((row) => ({
+            rel: String(row.rel ?? ""),
+            line: Number(row.line ?? 0),
+            text: String(row.text ?? ""),
+            blocked: Number(row.blocked ?? 0) !== 0,
+        }));
+    }
+    /** Rows matching one term expression: the document-frequency input for IDF. */
+    memoryFtsMatchCount(expression) {
+        return this.driver.get("SELECT count(*) AS c FROM memory_fts WHERE memory_fts MATCH ?", [expression])?.c ?? 0;
+    }
+    // ------------------------------------------------------ memory blocks (v12)
+    /** Content token of the handbook the block tables currently mirror (sha256 of
+     *  the raw file, see capacity.memoryBlocksToken). Undefined on a store that
+     *  was never backfilled: the caller must rebuild, not assume "fresh". */
+    memoryBlocksContentHash() {
+        return this.metaGet("memory_blocks_content_hash");
+    }
+    memoryBlocksSyncedAt() {
+        return this.metaGet("memory_blocks_synced_at");
+    }
+    /** Rebuild the block mirror from ONE handbook parse (caller wraps this in
+     *  withTransaction). Idempotent and content-token driven:
+     *  - a block seen for the first time is inserted (first_seen_at = now);
+     *  - an existing block whose content hash changed is "reinforced"
+     *    (last_reinforced_at = now), an unchanged one keeps its timestamp;
+     *  - a block that vanished from the handbook is SOFT-deleted: deleted_at is
+     *    set and its source rows are kept (a pinned block's sources must survive a
+     *    handbook rewrite, and the historical provenance is audit evidence);
+     *  - sources are fully replaced per block so a dropped citation disappears and
+     *    a citation whose stage row now exists picks up its real rollout_key.
+     * Returns the counts for the caller's audit line. */
+    blocksReplace(drafts, opts) {
+        const now = opts.syncedAt;
+        const existing = new Map(this.driver.all("SELECT * FROM memory_blocks").map((row) => [row.block_id, row]));
+        // Resolve every cited artifact filename -> rollout_key in ONE batched pass
+        // (the keep-set bulk lookup pattern): a rowless citation is real evidence
+        // (the file is the only copy) and gets the synthetic key "~<filename>".
+        const resolved = new Map();
+        const uniqueCitations = [...new Set(drafts.flatMap((draft) => draft.citations))];
+        for (let start = 0; start < uniqueCitations.length; start += 400) {
+            const chunk = uniqueCitations.slice(start, start + 400);
+            const rows = this.driver.all(`SELECT artifact_filename, rollout_key FROM stage1_outputs WHERE artifact_filename IN (${chunk.map(() => "?").join(",")})`, chunk);
+            for (const row of rows) {
+                resolved.set(row.artifact_filename, row.rollout_key);
+            }
+        }
+        // A dangling duplicate header (an invalid handbook the validator rejects,
+        // but a hand edit can still produce) would otherwise let the LAST block
+        // overwrite the first one's sources and drop live citations from the
+        // keep-set. Merge duplicates into one draft: first header wins for
+        // identity/flags, citations are unioned.
+        const mergedDrafts = new Map();
+        for (const draft of drafts) {
+            const previousDraft = mergedDrafts.get(draft.blockId);
+            if (previousDraft === undefined) {
+                mergedDrafts.set(draft.blockId, { ...draft, citations: [...draft.citations] });
+                continue;
+            }
+            previousDraft.citations = [...new Set([...previousDraft.citations, ...draft.citations])];
+            previousDraft.pinned = previousDraft.pinned || draft.pinned;
+            previousDraft.stale = previousDraft.stale || draft.stale;
+        }
+        const result = { inserted: 0, updated: 0, reinforced: 0, softDeleted: 0, sources: 0 };
+        const seen = new Set();
+        for (const draft of mergedDrafts.values()) {
+            seen.add(draft.blockId);
+            const previous = existing.get(draft.blockId);
+            const pinned = draft.pinned ? 1 : 0;
+            const stale = draft.stale ? 1 : 0;
+            if (previous === undefined) {
+                this.driver.run("INSERT INTO memory_blocks(block_id, task_group, first_seen_at, last_reinforced_at, pinned, stale, content_hash, deleted_at) VALUES (?,?,?,?,?,?,?,NULL)", [draft.blockId, draft.taskGroup, now, now, pinned, stale, draft.contentHash]);
+                result.inserted += 1;
+            }
+            else {
+                const reinforced = previous.content_hash !== draft.contentHash;
+                this.driver.run("UPDATE memory_blocks SET task_group = ?, last_reinforced_at = ?, pinned = ?, stale = ?, content_hash = ?, deleted_at = NULL WHERE block_id = ?", [draft.taskGroup, reinforced ? now : previous.last_reinforced_at, pinned, stale, draft.contentHash, draft.blockId]);
+                result.updated += 1;
+                if (reinforced)
+                    result.reinforced += 1;
+            }
+            this.driver.run("DELETE FROM memory_block_sources WHERE block_id = ?", [draft.blockId]);
+            for (const filename of draft.citations) {
+                this.driver.run("INSERT OR REPLACE INTO memory_block_sources(block_id, rollout_key, artifact_filename) VALUES (?,?,?)", [draft.blockId, resolved.get(filename) ?? `~${filename}`, filename]);
+                result.sources += 1;
+            }
+        }
+        for (const [blockId, previous] of existing) {
+            if (seen.has(blockId) || previous.deleted_at !== null) {
+                continue;
+            }
+            this.driver.run("UPDATE memory_blocks SET deleted_at = ? WHERE block_id = ?", [now, blockId]);
+            result.softDeleted += 1;
+        }
+        this.metaSet("memory_blocks_content_hash", opts.contentHash);
+        this.metaSet("memory_blocks_synced_at", now);
+        return result;
+    }
+    /** All hydrated blocks (deleted ones included by default: a soft-deleted
+     *  pinned block is still keep evidence). */
+    blocksList(options = {}) {
+        const rows = this.driver.all(options.includeDeleted === false
+            ? "SELECT * FROM memory_blocks WHERE deleted_at IS NULL ORDER BY task_group ASC"
+            : "SELECT * FROM memory_blocks ORDER BY task_group ASC");
+        return rows.map(rowToBlock);
+    }
+    blockSources() {
+        return this.driver
+            .all("SELECT block_id, rollout_key, artifact_filename FROM memory_block_sources ORDER BY artifact_filename ASC")
+            .map((row) => ({ blockId: row.block_id, rolloutKey: row.rollout_key, artifactFilename: row.artifact_filename }));
+    }
+    /** The handbook's citation keep-set as mirrored in the block tables:
+     *  - `cited`: sources of blocks that are LIVE (not soft-deleted) and NOT
+     *    stale. A stale block only ever contributes prune candidates.
+     *  - `pinned`: sources of blocks pinned by the handbook header
+     *    (`pinned: user`), regardless of live/stale state — a pinned source is
+     *    never pruned.
+     *  Callers must first prove the table mirrors the current file (content
+     *  token); this method deliberately has no freshness check of its own. */
+    blockKeepFilenames() {
+        const pinned = this.driver
+            .all(`SELECT DISTINCT s.artifact_filename AS artifact_filename
+           FROM memory_block_sources s JOIN memory_blocks b ON b.block_id = s.block_id
+          WHERE b.pinned = 1 ORDER BY s.artifact_filename ASC`)
+            .map((row) => row.artifact_filename);
+        const pinnedSet = new Set(pinned);
+        const cited = this.driver
+            .all(`SELECT DISTINCT s.artifact_filename AS artifact_filename
+           FROM memory_block_sources s JOIN memory_blocks b ON b.block_id = s.block_id
+          WHERE b.deleted_at IS NULL AND b.stale = 0 ORDER BY s.artifact_filename ASC`)
+            .map((row) => row.artifact_filename)
+            .filter((filename) => !pinnedSet.has(filename));
+        return { cited, pinned };
     }
     // -------------------------------------------------------------- sessions
     /** Close session rows left open by a crashed/terminated process. When `host`
@@ -1165,9 +1434,17 @@ export function addMissingColumns(driver, table, columns) {
         throw err;
     }
 }
-function migrate(driver) {
+function migrate(driver, dbPath) {
     const version = driver.get("SELECT value FROM meta WHERE key = 'schema_version'")?.value;
     const current = typeof version === "string" && /^\d+$/.test(version) ? Number(version) : 1;
+    // v12 (Track B/B3): the pre-v12 snapshot is the FIRST migration step, before
+    // any v12 object is created or ALTERed, so state/snap holds a true
+    // pre-migration database. A failure aborts the open: the store stays at its
+    // previous version instead of migrating without a rollback path. (A fresh
+    // store has no version row and nothing to roll back to.)
+    if (current < 12 && version !== undefined) {
+        backupPreV12Snapshot(driver, dbPath, current);
+    }
     if (current < 5) {
         // v5: the v2 pipeline replaces the §-entry store (entries/fts) and the
         // curate bookkeeping (contradictions) with stage1_outputs + ad_hoc_notes.
@@ -1248,4 +1525,120 @@ function migrate(driver) {
         driver.exec("CREATE INDEX IF NOT EXISTS idx_extraction_jobs_host_session ON extraction_jobs(host, session_id)");
         driver.run("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '11')");
     }
+    // Additive repair for BOTH the migration and an already-v12 store: a v12
+    // database written by an older build (downgrade then re-upgrade) lacks these
+    // objects, and manual drops must self-heal instead of failing every later
+    // read. The note columns are ALTERed before the version gate for the same
+    // reason and stay idempotent through addMissingColumns.
+    addMissingColumns(driver, "ad_hoc_notes", V12_NOTE_COLUMNS);
+    if (current < 12) {
+        driver.exec("BEGIN IMMEDIATE");
+        try {
+            driver.exec(V12);
+            driver.run("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '12')");
+            driver.exec("COMMIT");
+        }
+        catch (err) {
+            try {
+                driver.exec("ROLLBACK");
+            }
+            catch {
+                void 0;
+            }
+            throw err;
+        }
+    }
+    else {
+        driver.exec(V12);
+    }
+}
+/** The v12 note provenance/revoke columns, ALTERed onto legacy stores. */
+const V12_NOTE_COLUMNS = [
+    { name: "session_id", ddl: "ALTER TABLE ad_hoc_notes ADD COLUMN session_id TEXT" },
+    { name: "origin", ddl: "ALTER TABLE ad_hoc_notes ADD COLUMN origin TEXT" },
+    { name: "revoked_at", ddl: "ALTER TABLE ad_hoc_notes ADD COLUMN revoked_at TEXT" },
+];
+/** Free-space floor for a pre-migration snapshot: the database copy itself plus
+ *  headroom for the v12 tables/indexes the migration is about to create. */
+const SNAPSHOT_SPACE_MARGIN_BYTES = 4 * 1024 * 1024;
+/** Filename-safe snapshot stamp (ISO with ':' and '.' folded to '-'). */
+function snapshotStamp(now) {
+    return now.toISOString().replace(/[:.]/g, "-");
+}
+/**
+ * Pre-v12 snapshot (B3): a consistent whole-database copy under
+ * `state/snap/pre-v12-<stamp>.sqlite`, taken BEFORE any v12 object is created or
+ * ALTERed. A failure (space, I/O, integrity, unsafe state layout) ABORTS the
+ * migration: the store keeps its previous version and the old build can still
+ * open it, rather than migrating a database that has no rollback image.
+ *
+ * VACUUM INTO cannot run inside a transaction and takes its own read snapshot,
+ * so a concurrent writer can never produce a torn copy; the v12 DDL itself then
+ * runs under BEGIN IMMEDIATE (writes stopped for the version switch).
+ */
+function backupPreV12Snapshot(driver, dbPath, fromVersion) {
+    const root = dirname(dbPath);
+    // Space precheck: VACUUM INTO needs roughly one database copy.
+    const pageCount = driver.get("PRAGMA page_count")?.page_count ?? 0;
+    const pageSize = driver.get("PRAGMA page_size")?.page_size ?? 0;
+    let bytes = pageCount > 0 && pageSize > 0 ? pageCount * pageSize : 0;
+    try {
+        bytes = Math.max(bytes, statSync(dbPath).size);
+    }
+    catch {
+        // page_count/page_size already sized it
+    }
+    const required = bytes + SNAPSHOT_SPACE_MARGIN_BYTES;
+    try {
+        const space = statfsSync(root);
+        const free = Number(space.bavail) * Number(space.bsize);
+        if (Number.isFinite(free) && free > 0 && free < required) {
+            throw new Error(`pre-v12 migration aborted: not enough free space for the snapshot (free=${String(free)}B, required=${String(required)}B = ${String(bytes)}B database + ${String(SNAPSHOT_SPACE_MARGIN_BYTES)}B margin)`);
+        }
+    }
+    catch (err) {
+        if (err instanceof Error && err.message.startsWith("pre-v12 migration aborted: not enough free space")) {
+            throw err;
+        }
+        // statfs unsupported on this platform: the copy itself reports ENOSPC.
+    }
+    // Never copy (or migrate) a corrupt store: the snapshot would be worthless.
+    const integrity = driver.get("PRAGMA integrity_check");
+    if (integrity?.integrity_check !== "ok") {
+        throw new Error(`pre-v12 migration aborted (from v${String(fromVersion)}): source integrity_check failed (${String(integrity?.integrity_check ?? "no result")}); the store was not modified`);
+    }
+    // Flush the WAL so the snapshot is one settled file. A busy checkpoint (a
+    // concurrent reader) is fine: VACUUM INTO still reads a consistent image.
+    try {
+        driver.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+    catch {
+        // busy: the copy below is still consistent
+    }
+    const snapshotPath = migrationSnapshotPath(root, snapshotStamp(new Date()));
+    driver.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+    // Verify the COPY, not just the source: a snapshot that cannot be opened is
+    // not a rollback image. A bad copy is removed and the migration aborts, so
+    // the next boot retries cleanly.
+    let snapshotDb;
+    try {
+        snapshotDb = openDbSync(snapshotPath, true);
+        const copy = snapshotDb.get("PRAGMA integrity_check");
+        if (copy?.integrity_check !== "ok") {
+            throw new Error(`snapshot integrity_check failed (${String(copy?.integrity_check ?? "no result")})`);
+        }
+    }
+    catch (err) {
+        try {
+            unlinkSync(snapshotPath);
+        }
+        catch {
+            // best effort: the aborted migration is the signal that matters
+        }
+        throw new Error(`pre-v12 migration aborted: snapshot verification failed: ${String(err)}`);
+    }
+    finally {
+        snapshotDb?.close();
+    }
+    return snapshotPath;
 }

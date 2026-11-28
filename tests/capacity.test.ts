@@ -20,8 +20,12 @@ import {
   MEMORY_SOFT_BYTES,
   measureMemoryCapacity,
   measureWriteCapacity,
+  parseBlockHeaderFlags,
   parseCitedRolloutFilenames,
+  parseMemoryBlocks,
   parseMemoryGroups,
+  memoryBlockId,
+  memoryBlocksToken,
   shrinkSummaryIndexToBudget,
 } from "../src/core/capacity.js";
 import {
@@ -667,3 +671,79 @@ describe("one citation grammar (R3-O1)", () => {
     expect(citationLineFilename("- rollout_summaries/valid-name_1.md")).toBe("valid-name_1.md");
   });
 });
+
+/** Track B/B4: the pure block parser that feeds the v12 block tables. */
+describe("MEMORY.md block parser (v12)", () => {
+  function block(header: string, headerLines: string[], bodyLines: string[] = ["- fact"]): string {
+    return [
+      `# Task Group: ${header}`,
+      "scope: test",
+      ...headerLines,
+      "",
+      "## Task 1: work",
+      "",
+      ...bodyLines,
+      "",
+      "### rollout_summary_files",
+      "",
+      "- rollout_summaries/rollout-a.md",
+      "",
+    ].join("\n");
+  }
+
+  function flagsOf(header: string, headerLines: string[], bodyLines: string[] = ["- fact"]) {
+    const parsed = parseMemoryGroups(block(header, headerLines, bodyLines));
+    const group = parsed.groups[0];
+    if (group === undefined) throw new Error("no group parsed");
+    return parseBlockHeaderFlags(group);
+  }
+
+  test("pinned and stale are read from the header paragraph", () => {
+    expect(flagsOf("alpha", ["pinned: user"])).toEqual({ pinned: true, pinnedBy: "user", stale: false });
+    expect(flagsOf("alpha", ["stale: true"])).toEqual({ pinned: false, stale: true });
+    expect(flagsOf("alpha", ["pinned: user", "stale: true"])).toEqual({ pinned: true, pinnedBy: "user", stale: true });
+    // Explicit negatives keep their retention meaning.
+    expect(flagsOf("alpha", ["pinned: false", "stale: false"]).pinned).toBe(false);
+    expect(flagsOf("alpha", ["pinned: false", "stale: false"]).stale).toBe(false);
+    expect(flagsOf("alpha", ["pinned: 0", "stale: no"]).pinned).toBe(false);
+    // A bare "pinned:" defaults to the user as the pinning party.
+    expect(flagsOf("alpha", ["pinned:"])).toEqual({ pinned: true, pinnedBy: "user", stale: false });
+  });
+
+  test("body facts never change retention flags", () => {
+    // The metadata paragraph ends at the first blank line: a pinned:/stale:
+    // looking FACT inside the block body must not protect or degrade it.
+    const flags = flagsOf("alpha", [], ["pinned: user", "stale: true"]);
+    expect(flags).toEqual({ pinned: false, stale: false });
+  });
+
+  test("parseMemoryBlocks derives stable identity, content hashes and citations", () => {
+    const original = `${block("alpha", ["pinned: user"])}\n${block("beta", [])}`;
+    const drafts = parseMemoryBlocks(original);
+    expect(drafts).toHaveLength(2);
+    expect(drafts.map((draft) => draft.taskGroup)).toEqual(["# Task Group: alpha", "# Task Group: beta"]);
+    expect(drafts[0]?.blockId).toBe(memoryBlockId("# Task Group: alpha"));
+    expect(drafts[1]?.blockId).toBe(memoryBlockId("# Task Group: beta"));
+    // Identity is the header: renaming the block is a different block.
+    expect(memoryBlockId("# Task Group: alpha")).not.toBe(memoryBlockId("# Task Group: alpha-renamed"));
+    expect(drafts[0]?.citations).toEqual(["rollout-a.md"]);
+    expect(drafts[0]?.pinned).toBe(true);
+    expect(drafts[1]?.pinned).toBe(false);
+    // A body edit keeps the identity but changes the content hash (reinforced).
+    const edited = original.replace("- fact", "- edited fact");
+    const editedDrafts = parseMemoryBlocks(edited);
+    expect(editedDrafts[0]?.blockId).toBe(drafts[0]?.blockId);
+    expect(editedDrafts[0]?.contentHash).not.toBe(drafts[0]?.contentHash);
+    // The whole-file content token is what drives the backfill.
+    expect(memoryBlocksToken(original)).not.toBe(memoryBlocksToken(edited));
+    expect(memoryBlocksToken(original)).toBe(memoryBlocksToken(original));
+  });
+
+  test("the ad hoc group is parsed like any other block and carries no citations", () => {
+    const adhoc = "# Task Group: ad hoc (memcurio remember)\nscope: entries added directly via memcurio remember\n\n- remembered fact\n";
+    const drafts = parseMemoryBlocks(adhoc, { adhocHeader: "# Task Group: ad hoc (memcurio remember)" });
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]?.citations).toEqual([]);
+  });
+});
+

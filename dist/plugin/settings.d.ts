@@ -27,6 +27,7 @@
  */
 import type { Context, Volatile } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
+import type { SearchBackendKind } from "../core/search-backend.js";
 import { type WorkspaceOverrides } from "./workspace-policy.js";
 /** Settings namespace: the profile entry id carried by this package's patch. */
 export declare const SETTINGS_NAMESPACE = "memcurio";
@@ -47,7 +48,13 @@ export interface MemcurioSettings {
     writeApproval: WriteApprovalMode;
     /** A11 subagent extraction policy (rendered by the settings panel). */
     subagentExtraction: SubagentExtractionMode;
+    /** B5 retrieval backend: `lexical` is the reference full-scan path (the
+     *  default), `fts5` answers from the derived token index. */
+    searchBackend: SearchBackendMode;
 }
+/** B5 retrieval backend selection; the CLI/MCP tools stay on `lexical` unless
+ *  the operator opts into the index. */
+export type SearchBackendMode = SearchBackendKind;
 /** A10 write-approval cadence for memory notes. */
 export type WriteApprovalMode = "off" | "once-per-window" | "always";
 /** A11 extraction policy for subagent sessions. */
@@ -97,6 +104,9 @@ export interface Config {
      *  never become rollout summaries. Static injection and the memory tools are
      *  unaffected. */
     subagentExtraction?: Volatile<SubagentExtractionMode> | SubagentExtractionMode;
+    /** B5 retrieval backend. Volatile like the other behavior switches: a
+     *  committed settings write applies to the next search without a remount. */
+    searchBackend?: Volatile<SearchBackendMode> | SearchBackendMode;
 }
 /** The one settings schema: the Loader validates every write with it and the
  *  settings service projects the volatile fields into the configuration form.
@@ -120,6 +130,9 @@ export declare function settingsView(config: Config): MemcurioSettings;
 export declare function writeApprovalMode(config: Config): WriteApprovalMode;
 /** Live A11 subagent extraction policy (default keep). */
 export declare function subagentExtractionMode(config: Config): SubagentExtractionMode;
+/** Live B5 retrieval backend (default lexical). A malformed/stale value falls
+ *  back to the reference backend instead of failing every search. */
+export declare function searchBackendMode(config: Config): SearchBackendMode;
 /** Cross-field rule the schema cannot express: a fixed worker route needs BOTH
  *  halves, and each present half must be non-empty (an empty provider would
  *  block the session-route fallback and dead-end the worker). Runs on every

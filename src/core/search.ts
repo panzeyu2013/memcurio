@@ -1,11 +1,16 @@
 import { citationLineFilename, parseMemoryGroups } from "./capacity.js";
 import { Index } from "./db.js";
 import { auditRecoveryDegrade, isRecoveryPending } from "./generation.js";
-import { lenientFileStat, readLenientText } from "./lenient.js";
+import { readLenientText } from "./lenient.js";
 import { indexDb } from "./paths.js";
-import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
-import { utf8ByteLength } from "./utf8.js";
-import { listWorkspaceFiles, readWorkspaceText } from "./workspace.js";
+import { redactSecrets } from "./sanitize.js";
+import {
+  collectCandidates,
+  normalizeSearchBackend,
+  type SearchBackendKind,
+  type SearchBudgets,
+} from "./search-backend.js";
+import { CJK_CHAR } from "./search-index.js";
 
 export interface MemoryHit {
   rel: string;
@@ -365,19 +370,37 @@ async function auditSearchSkips(root: string, skipped: readonly string[]): Promi
   }
 }
 
-/** Line-oriented search over the memory workspace. Two passes make the
- *  ranking skilled rather than merely literal: the first collects candidate
- *  lines plus the document frequency of every query term, the second scores
- *  with inverse document frequency (a rare, specific term outweighs a
- *  ubiquitous one) and a phrase bonus for multi-word queries, de-duplicates
- *  identical lines across the WHOLE workspace (one hit with a multi-file
- *  locator list, not N hits of the same boilerplate), then caps hits per entry
- *  so one verbose file cannot fill the window. Files above the workspace size
- *  limit are skipped with one audit row instead of failing the search. Hits
- *  are injection-filtered and re-redacted at read time. Matches against
- *  rollout summary files bump the corresponding stage-1 usage stats, and a
- *  MEMORY.md hit bumps the provenance of the block it lands in, so the
- *  selection window tracks real reuse (A4/A6). */
+/** Best-effort audit for a backend fallback (B5): a degraded accelerator is an
+ *  event, not a silent slowdown. A store that cannot be opened must not fail the
+ *  search itself. */
+async function auditSearchFallback(root: string, attempted: string, reason: string): Promise<void> {
+  try {
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.audit("search.backend_fallback", "-", `${attempted} -> lexical: ${reason}`.slice(0, 500));
+    } finally {
+      idx.close();
+    }
+  } catch {
+    void 0;
+  }
+}
+
+/** Line-oriented search over the memory workspace. Candidate collection is
+ *  delegated to a {@link ./search-backend.ts SearchBackend} (B5): the lexical
+ *  backend keeps the original full-workspace scan, while the fts5 backend answers
+ *  from the derived token index (two-character CJK recall) and falls back to
+ *  lexical on any failure. The second pass is shared by both: it scores with
+ *  inverse document frequency (a rare, specific term outweighs a ubiquitous
+ *  one) plus a phrase bonus for multi-word queries, de-duplicates identical
+ *  lines across the WHOLE workspace (one hit with a multi-file locator list, not
+ *  N hits of the same boilerplate), then caps hits per entry so one verbose file
+ *  cannot fill the window. Files above the workspace size limit are skipped with
+ *  one audit row instead of failing the search. Hits are injection-filtered by
+ *  the backend and re-redacted at read time. Matches against rollout summary
+ *  files bump the corresponding stage-1 usage stats, and a MEMORY.md hit bumps
+ *  the provenance of the block it lands in, so the selection window tracks real
+ *  reuse (A4/A6). */
 export async function searchMemory(
   root: string,
   query: string,
@@ -391,6 +414,10 @@ export async function searchMemory(
     maxScanLines?: number;
     /** Internal/testing override of the per-call wall-clock budget. */
     maxScanMs?: number;
+    /** B5 retrieval backend: `lexical` (default; the previous behavior) or
+     *  `fts5` (index-backed candidate superset). An fts5 failure falls back to
+     *  lexical and audits `search.backend_fallback`. */
+    backend?: SearchBackendKind;
   } = {},
 ): Promise<{ hits: MemoryHit[]; blocked: number; truncated?: boolean; degraded?: boolean }> {
   const limit = clampSearchTopK(topK);
@@ -417,135 +444,20 @@ export async function searchMemory(
   if (!words.length) {
     return { hits, blocked };
   }
-  const lowerWords = queryTerms(words);
-  if (!lowerWords.length) {
+  const terms = queryTerms(words);
+  if (!terms.length) {
     return { hits, blocked };
   }
   const phrase = words.length > 1 ? words.map((w) => w.toLowerCase()).join(" ") : "";
-
-  type Candidate = { rel: string; line: number; text: string; pending: boolean; counts: Map<string, number> };
-  const candidates: Candidate[] = [];
-  const documentFrequency = new Map<string, number>();
-  let lineCount = 0;
-  let scannedBytes = 0;
-  const skipped: string[] = [];
-  const maxScanBytes = opts.maxScanBytes ?? MAX_SEARCH_SCAN_BYTES;
-  const maxScanLines = opts.maxScanLines ?? MAX_SEARCH_SCAN_LINES;
-  const maxScanMs = opts.maxScanMs ?? MAX_SEARCH_SCAN_MS;
-  const scanStartedAt = Date.now();
-  let scanCapped = false;
-  let capReason = "";
-  const timeBudgetExhausted = (): boolean => Date.now() - scanStartedAt > maxScanMs;
-  /** Scan one text; returns false when a second budget (lines/wall clock) ran
-   *  out, in which case the caller stops and surfaces `truncated`. */
-  const scan = (rel: string, text: string, pending: boolean): boolean => {
-    const lines = text.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i] ?? "";
-      lineCount += 1;
-      if (lineCount > maxScanLines) {
-        capReason = `line budget ${String(maxScanLines)} lines`;
-        return false;
-      }
-      // Wall clock is sampled, not per line: a coarse check every 2048 lines
-      // bounds the blocked loop without turning the scan into a timer loop.
-      if ((lineCount & 0x7ff) === 0 && timeBudgetExhausted()) {
-        capReason = `time budget ${String(maxScanMs)}ms`;
-        return false;
-      }
-      const lower = line.toLowerCase();
-      const counts = new Map<string, number>();
-      for (const w of lowerWords) {
-        const n = countOccurrences(lower, w);
-        if (n > 0) {
-          counts.set(w, n);
-          documentFrequency.set(w, (documentFrequency.get(w) ?? 0) + 1);
-        }
-      }
-      if (counts.size === 0) {
-        continue;
-      }
-      if (!sanitizeForInjection(line).safe) {
-        blocked += 1;
-        continue;
-      }
-      candidates.push({ rel, line: i + 1, text: line, pending, counts });
-    }
-    return true;
+  const backend = normalizeSearchBackend(opts.backend);
+  const budgets: SearchBudgets = {
+    maxScanBytes: opts.maxScanBytes ?? MAX_SEARCH_SCAN_BYTES,
+    maxScanLines: opts.maxScanLines ?? MAX_SEARCH_SCAN_LINES,
+    maxScanMs: opts.maxScanMs ?? MAX_SEARCH_SCAN_MS,
   };
-  for (const rel of searchableRels(listWorkspaceFiles(root))) {
-    if (scanCapped) break;
-    // A6: one hand-edited >1 MiB file must not wedge the whole search. Skip it
-    // with an audit row; the remaining files still answer.
-    const stat = lenientFileStat(root, rel);
-    if (!stat.exists) continue;
-    if (!stat.isFile) {
-      skipped.push(`${rel} (not a file)`);
-      continue;
-    }
-    if (stat.oversize) {
-      skipped.push(`${rel} (${String(stat.bytes)}B)`);
-      continue;
-    }
-    let text: string;
-    try {
-      text = readWorkspaceText(root, rel);
-    } catch {
-      // A file that cannot be read (permission, race, encoding) is skipped
-      // like an oversize one instead of failing the entire search.
-      skipped.push(`${rel} (unreadable)`);
-      continue;
-    }
-    // Charge real UTF-8 bytes (round-3 O7): text.length is UTF-16 code units,
-    // which under-charged CJK by up to 3x and let ~96 MiB of text through a
-    // nominal 32 MiB budget.
-    const fileBytes = utf8ByteLength(text);
-    if (scannedBytes + fileBytes > maxScanBytes) {
-      // The per-call scan budget is exhausted. Stop BEFORE scanning this file
-      // and record it in the same audit row as the skipped/unreadable entries,
-      // so a truncated answer is visible instead of silently partial.
-      skipped.push(`${rel} (scan budget ${String(scannedBytes)}B of ${String(maxScanBytes)}B)`);
-      scanCapped = true;
-      break;
-    }
-    if (timeBudgetExhausted()) {
-      skipped.push(`${rel} (time budget ${String(maxScanMs)}ms)`);
-      scanCapped = true;
-      break;
-    }
-    scannedBytes += fileBytes;
-    if (!scan(rel, text, false)) {
-      skipped.push(`${rel} (${capReason})`);
-      scanCapped = true;
-      break;
-    }
-  }
-  // Unapplied ad-hoc notes are searchable too: a note the agent just wrote
-  // must be findable before the next consolidation folds it into MEMORY.md
-  // (the workspace scan cannot see it — notes live outside searchableRels).
-  // Applied notes are skipped: consolidation already put them in the handbook,
-  // and reporting both would double-count. They share the same per-call
-  // budgets, so a poisoned store cannot bypass the byte/line/time caps here.
-  for (const note of scanCapped ? [] : await pendingNotes(root)) {
-    const noteRel = `extensions/ad_hoc/notes/${note.filename}`;
-    const noteBytes = utf8ByteLength(note.content);
-    if (scannedBytes + noteBytes > maxScanBytes) {
-      skipped.push(`${noteRel} (scan budget ${String(scannedBytes)}B of ${String(maxScanBytes)}B)`);
-      scanCapped = true;
-      break;
-    }
-    if (timeBudgetExhausted()) {
-      skipped.push(`${noteRel} (time budget ${String(maxScanMs)}ms)`);
-      scanCapped = true;
-      break;
-    }
-    scannedBytes += noteBytes;
-    if (!scan(noteRel, note.content, true)) {
-      skipped.push(`${noteRel} (${capReason})`);
-      scanCapped = true;
-      break;
-    }
-  }
+  const collection = await collectCandidates(root, { terms, phrase }, budgets, backend);
+  blocked = collection.blocked;
+  const { candidates, documentFrequency, lineCount } = collection;
 
   // Score every candidate line, then de-duplicate by exact text across the
   // whole workspace: identical boilerplate lines collapse into one hit with a
@@ -639,20 +551,22 @@ export async function searchMemory(
       }
     }
   }
-  if (skipped.length > 0) {
-    await auditSearchSkips(root, skipped);
+  if (collection.fallback !== undefined) {
+    await auditSearchFallback(root, backend, collection.fallback.reason);
   }
-  return { hits, blocked, ...(scanCapped ? { truncated: true } : {}) };
+  if (collection.skipped.length > 0) {
+    await auditSearchSkips(root, collection.skipped);
+  }
+  return { hits, blocked, ...(collection.truncated ? { truncated: true } : {}) };
 }
 
-/** Unicode ranges whose scripts have no word separators (Han, kana, Hangul).
- *  The scanner is substring-based, so a Chinese sentence arrives as one long
- *  token that can never match the corpus; expanding CJK-bearing terms into
- *  adjacent two-character grams gives those queries the same recall English
- *  gets from whitespace tokens. Whole terms stay in the list, so the exact
- *  phrase bonus still applies when the source wording repeats verbatim. */
-const CJK_CHAR = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
-
+/** Query terms: every word lowercased plus, for CJK-bearing words, its adjacent
+ *  two-character grams (the shared CJK_CHAR definition lives in search-index.ts so
+ *  query expansion and index grams can never disagree). The scanner is
+ *  substring-based, so a Chinese sentence arrives as one long token that can
+ *  never match the corpus; the grams give those queries the same recall English
+ *  gets from whitespace tokens. Whole terms stay in the list, so the exact phrase
+ *  bonus still applies when the source wording repeats verbatim. */
 function queryTerms(words: readonly string[]): string[] {
   const terms: string[] = [];
   const seen = new Set<string>();
@@ -681,47 +595,4 @@ function queryTerms(words: readonly string[]): string[] {
   // Bound the expanded set: scanning is terms × lines, and a long CJK sentence
   // would otherwise multiply into hundreds of grams.
   return terms.slice(0, MAX_SEARCH_QUERY_WORDS * 4);
-}
-
-/** Occurrences of one term in an already lowercased line (non-overlapping
- *  steps so a term cannot count itself). */
-function countOccurrences(lower: string, word: string): number {
-  if (word === "") {
-    return 0;
-  }
-  let count = 0;
-  let idx = lower.indexOf(word);
-  while (idx >= 0) {
-    count += 1;
-    idx = lower.indexOf(word, idx + Math.max(1, word.length));
-  }
-  return count;
-}
-
-/** Unapplied ad-hoc notes from the state DB. A bare or unreadable store simply
- *  has none — search must keep working on a workspace with no index. */
-async function pendingNotes(root: string): Promise<{ filename: string; content: string }[]> {
-  try {
-    const idx = await Index.create(indexDb(root));
-    try {
-      return idx
-        .noteList()
-        .filter((note) => !note.applied)
-        .map((note) => ({ filename: note.filename, content: note.content }));
-    } finally {
-      idx.close();
-    }
-  } catch {
-    return [];
-  }
-}
-
-function searchableRels(rels: string[]): string[] {
-  return rels.filter(
-    (rel) =>
-      rel === "MEMORY.md" ||
-      rel === "memory_summary.md" ||
-      rel.startsWith(ROLLOUT_REL_PREFIX) ||
-      rel.startsWith("skills/"),
-  );
 }

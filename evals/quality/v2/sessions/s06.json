@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s06",
+  "topic": "retention-prune-root-cause",
+  "source": {
+    "sha256": "b81655601122eed493bd85fd42e022244860ddd16275c4b1a315074ea2bf5e6d",
+    "bytes": 736677,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-27T14:27:56.040Z"
+  },
+  "stats": {
+    "userTurns": 6,
+    "assistantTurns": 1,
+    "injectedTurnsDropped": 4,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 71
+  },
+  "lines": [
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "仓库：<workspace>（@memcurio/dsh-plugin v0.0.14，DSH 原生记忆插件，TypeScript + node:sqlite）。",
+      "redacted": true
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "当前是工作树评审，git status 有 21 个进入前已存在的修改文件；行号以工作树为准。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "硬约束：只读 tracked 文件；不修改 src/tests/docs/package.json/dist/lib；不 git commit/checkout/stash；不 build；不重启 30800/30801；不写 <home>/.dsh-chamber；实验/笔记只写 .scratch/team/fix-plan/<你的区域>/。",
+      "redacted": true
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "不要跑全量测试；可跑单文件或最小探针，必须在 scratch 隔离。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "注入“每上下文窗口至多一次”在 compaction 竞态下可能漏注入；每个 subagent 是新窗口，2500 token 摘要会重复注入。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "“失败零提交”对 MEMORY.md/SQLite 成立，但 syncArtifacts 与 pruneExtensionResources 在 provider 前改盘/删文件，失败不回滚。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "“Markdown 真源可恢复”只到 .baseline 备份；recoverPendingGenerations 只在整合/purge 调用，插件 adoption/sweep 不调用；没有 restore API。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "用量遥测与主消费路径脱钩：注入不计 usage，memory_read MEMORY.md 不计；只有 rollout 读/cite/search 命中计；30 天窗口可能删在用块，无引用块反而永久保留。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "纯词法检索零字面重合=0 命中，无 backend 接缝；memory_search 默认 topK=200 与“4-6 lookups”矛盾。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "无条目上限；MEMORY.md 模型单次写 256KB、校验 1MiB；到顶硬失败→3 次自暂停；rule 路径 ad-hoc 组只增不减。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "memory_remember 是软门；注入扫描是正则黑名单；无逐条来源/删除 UI。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "18.9k LOC、schema v11、GC/gate/generation/client；host peer 0.2.2-rc.3+；Windows/non-web 未测。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "输出要求：中文、结论先行、≤140 行；每条结论带 file:line 或命令输出；计划必须能被执行者直接照做（文件、步骤、测试、验收、风险、人日、依赖）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "列出所有 usage 记账入口（search/read/cite/宿主工具/shell）与不记账入口（注入、memory_read MEMORY.md、memory_summary），确认“主消费路径零信号”是否成立；给出 2 个具体反例（什么形态的块会被误删/误留）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "读 stageSelect/stageOutsideWindow/stagePruneRetention、consolidate 的块级删除、rule provider 的 ad-hoc 追加。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "确认“无引用块永久保留”“已整合行不回收”“ad-hoc 只增”是否成立。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "给分阶段计划：MVP（1 周内可交付）、Full、明确不做；每步文件/测试/验收/风险/人日/依赖。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "关键问题：注入的 summary 按契约不能带 rollout 路径，块级命中如何映射回 stage1？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "注入只读 memory_summary.md（src/core/inject.ts:42-83），按契约 summary 不带 rollout 路径（budget.ts:283 的 violation \"must not carry rollout paths\"）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "因此“注入命中 -> 反推 stage1 rollout”在现有契约下不可行，除非 summary 带块级 ID/标题映射，或改用量语义。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "请明确比较：A) 在 MEMORY.md 块头加稳定 block id + summary 的 \"What's in Memory\" 行带 id（改 summary 契约）是否值得；B) 直接让 MEMORY.md 块生命周期不依赖 stage1 TTL（stage1 只做 provenance）；C) 其他不改 summary 契约的方案。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "结论要能回答：修完以后，“只被注入、从未被 cite/read rollout”的知识块在 30/90/365 天后是否还在？",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "P0-2 成立，但根因比“stagePruneRetention 30 天删行”更深：planConsolidation 把窗口外的 selected 行也列入 pruned，删除其 rollout summary，规则 provider 随即删 MEMORY.md 块；stagePruneRetention 只保留 DB 行，不保护内容。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "探针实锤：usage=0 → 块/artifact 全删；usage=1 → 全保留。",
+      "redacted": false
+    }
+  ]
+}

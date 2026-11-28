@@ -256,3 +256,18 @@ export function ensureStateDir(root, rel) {
 export function assertStateLayout(root) {
     return ensureStateDir(root, "state");
 }
+// --------------------------------------------------- migration snapshots
+/** Store-relative directory holding pre-migration database snapshots. */
+export const MIGRATION_SNAPSHOT_DIR = "state/snap";
+/** Absolute, fenced path of one pre-migration snapshot file. The `state/snap`
+ *  directory is created (and re-validated) first: a symlinked state/ tree
+ *  aborts the caller instead of redirecting a whole-database copy outside the
+ *  store. The stamp is reduced to filename-safe characters so a timestamp can
+ *  never smuggle a path component in. */
+export function migrationSnapshotPath(root, stamp) {
+    // Only [0-9A-Za-z_-] survives: dots are folded because a run of them can
+    // spell ".." even though the fence would still resolve it inside the store.
+    const safe = stamp.replace(/[^0-9A-Za-z_-]+/g, "-").replace(/^-+|-+$/g, "") || "unknown";
+    ensureStateDir(root, MIGRATION_SNAPSHOT_DIR);
+    return assertStatePath(root, `${MIGRATION_SNAPSHOT_DIR}/pre-v12-${safe}.sqlite`);
+}

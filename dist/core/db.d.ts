@@ -1,3 +1,4 @@
+import type { MemoryBlockDraft } from "./capacity.js";
 import type { DbDriver, SqlRow } from "./sqlite.js";
 export interface Stage1OutputRow {
     rolloutKey: string;
@@ -38,6 +39,61 @@ export interface AdHocNoteRow {
     content: string;
     createdAt: string;
     applied: boolean;
+    /** v12 provenance: session that wrote the note (null for legacy rows). */
+    sessionId: string | null;
+    /** v12 provenance: origin channel (e.g. host tool name, "adoption"). */
+    origin: string | null;
+    /** v12 revoke tombstone: revoked notes are never merged and are never
+     *  re-adopted, but the row and its file are kept (B7). */
+    revokedAt: string | null;
+}
+/** One MEMORY.md Task Group block mirrored into the v12 block table. */
+export interface MemoryBlockRow {
+    blockId: string;
+    /** Trimmed `# Task Group:` header line (the block's identity source). */
+    taskGroup: string;
+    firstSeenAt: string;
+    lastReinforcedAt: string;
+    lastExposedAt: string | null;
+    pinned: boolean;
+    importance: number;
+    stale: boolean;
+    contentHash: string;
+    deletedAt: string | null;
+}
+/** One (block, rollout) provenance edge: the block cites
+ *  rollout_summaries/<artifactFilename>. rolloutKey is the stage-1 key when the
+ *  row still exists, otherwise the synthetic `~` + filename used so a rowless
+ *  citation (the file is the only evidence) can still be recorded. */
+export interface MemoryBlockSourceRow {
+    blockId: string;
+    rolloutKey: string;
+    artifactFilename: string;
+}
+/** Result of one block-table rebuild. */
+export interface MemoryBlocksSync {
+    inserted: number;
+    updated: number;
+    reinforced: number;
+    softDeleted: number;
+    sources: number;
+}
+/** One line of the derived FTS index (B5). `grams` is the pre-tokenized column
+ *  (word tokens + adjacent CJK bigrams); a blocked line carries grams only, its
+ *  `text` must stay empty so promptware is not recoverable from the index. */
+export interface MemoryFtsInsertRow {
+    rel: string;
+    line: number;
+    text: string;
+    blocked: boolean;
+    grams: string;
+}
+/** One stored FTS index row as the query path reads it back. */
+export interface MemoryFtsRow {
+    rel: string;
+    line: number;
+    text: string;
+    blocked: boolean;
 }
 export type ExtractionJobStatus = "pending" | "processing" | "blocked" | "completed" | "dead";
 export interface ExtractionJobRow {
@@ -201,13 +257,76 @@ export declare class Index {
         content: string;
         createdAt: string;
         applied?: boolean;
+        /** v12 provenance (B7): session/origin that wrote the note. */
+        sessionId?: string | null;
+        origin?: string | null;
     }): void;
     noteList(): AdHocNoteRow[];
+    noteGet(id: string): AdHocNoteRow | undefined;
+    /** Tombstone one note (B7). Only a NEVER-APPLIED note is revocable: an
+     *  applied note has already been merged into the summary, so "revoking" it
+     *  would silently rewrite committed memory — the caller must use the
+     *  forget/purge path instead. The row and its file are never deleted; only
+     *  revoked_at is set, and a second revoke is a no-op on the timestamp. */
+    noteRevoke(id: string, revokedAt: string): "revoked" | "already_revoked" | "applied" | "not_found";
     noteMarkApplied(ids: string[]): void;
     /** Record the file's current content after a note was merged, so an
      *  in-place edit of the note file is detected as new work on the next
      *  consolidation (codex-style: note edits are diff input). */
     noteSyncContent(id: string, content: string): void;
+    /** Definition from sqlite_master for the index table. The FTS5 backend
+     *  validates it before writing: a hand-repaired PLAIN table with the same name
+     *  would silently accept the rows and then fail every MATCH. */
+    memoryFtsDefinition(): string | undefined;
+    /** Empty the index body. Callers own the transaction: B5 replaces the whole
+     *  snapshot under one BEGIN IMMEDIATE (DELETE + INSERT), so a concurrent
+     *  reader never sees a half-filled index. */
+    memoryFtsClear(): void;
+    memoryFtsInsert(rows: readonly MemoryFtsInsertRow[]): void;
+    memoryFtsCount(): number;
+    /** Candidate rows for one MATCH expression, in index order (bounded by the
+     *  caller's ceiling: the shared reranker owns relevance, not SQLite). */
+    memoryFtsSearch(expression: string, limit: number): MemoryFtsRow[];
+    /** Rows matching one term expression: the document-frequency input for IDF. */
+    memoryFtsMatchCount(expression: string): number;
+    /** Content token of the handbook the block tables currently mirror (sha256 of
+     *  the raw file, see capacity.memoryBlocksToken). Undefined on a store that
+     *  was never backfilled: the caller must rebuild, not assume "fresh". */
+    memoryBlocksContentHash(): string | undefined;
+    memoryBlocksSyncedAt(): string | undefined;
+    /** Rebuild the block mirror from ONE handbook parse (caller wraps this in
+     *  withTransaction). Idempotent and content-token driven:
+     *  - a block seen for the first time is inserted (first_seen_at = now);
+     *  - an existing block whose content hash changed is "reinforced"
+     *    (last_reinforced_at = now), an unchanged one keeps its timestamp;
+     *  - a block that vanished from the handbook is SOFT-deleted: deleted_at is
+     *    set and its source rows are kept (a pinned block's sources must survive a
+     *    handbook rewrite, and the historical provenance is audit evidence);
+     *  - sources are fully replaced per block so a dropped citation disappears and
+     *    a citation whose stage row now exists picks up its real rollout_key.
+     * Returns the counts for the caller's audit line. */
+    blocksReplace(drafts: readonly MemoryBlockDraft[], opts: {
+        syncedAt: string;
+        contentHash: string;
+    }): MemoryBlocksSync;
+    /** All hydrated blocks (deleted ones included by default: a soft-deleted
+     *  pinned block is still keep evidence). */
+    blocksList(options?: {
+        includeDeleted?: boolean;
+    }): MemoryBlockRow[];
+    blockSources(): MemoryBlockSourceRow[];
+    /** The handbook's citation keep-set as mirrored in the block tables:
+     *  - `cited`: sources of blocks that are LIVE (not soft-deleted) and NOT
+     *    stale. A stale block only ever contributes prune candidates.
+     *  - `pinned`: sources of blocks pinned by the handbook header
+     *    (`pinned: user`), regardless of live/stale state — a pinned source is
+     *    never pruned.
+     *  Callers must first prove the table mirrors the current file (content
+     *  token); this method deliberately has no freshness check of its own. */
+    blockKeepFilenames(): {
+        cited: string[];
+        pinned: string[];
+    };
     /** Close session rows left open by a crashed/terminated process. When `host`
      *  is given, only that host's sessions are closed, so one adapter never
      *  marks another adapter's live sessions as ended. A misspelled host would

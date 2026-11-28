@@ -4,7 +4,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { integrationContext, integrationRequeueDeadExtractions } from "../src/api.js";
+import { addAdHocNote } from "../src/core/adhoc.js";
+import { integrationContext, integrationRequeueDeadExtractions, integrationRevokeNote, integrationStatus, isPendingNote } from "../src/api.js";
+import { listSecurityEvents, recordSecurityEvent, verifySecurityLedger } from "../src/core/security-ledger.js";
 import { Index } from "../src/core/db.js";
 import { LlmExtractProvider, processExtractionQueue, queueExtraction } from "../src/core/extract.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
@@ -535,3 +537,119 @@ describe("review regressions (telemetry opt-out, audit object, global store, int
     expect(draft({ kind: "remember", ref: { rolloutKey: "key-1" } })).toBe("请记住（来源：rollout key-1）");
   });
 });
+
+describe("read-only / degraded store surface (R2-P5, task3b)", () => {
+  test("status reports the notes quota and the access probe on a healthy store", async () => {
+    const root = makeStore("quota");
+    ensureLayout(root);
+    await addAdHocNote(root, "first remembered fact", "remember", { sessionId: "s-1", origin: "memory_remember" });
+    await addAdHocNote(root, "second remembered fact");
+    const state = await memoryStatus(root);
+    expect(state.degraded).toBe(false);
+    expect(state.store).toMatchObject({ exists: true, readable: true, writable: true, readOnly: false, degraded: false });
+    expect(state.notesQuota).toMatchObject({
+      files: 2,
+      maxFiles: 512,
+      maxBytes: 8 * 1024 * 1024,
+      overQuota: false,
+    });
+    expect(state.notesQuota.bytes).toBeGreaterThan(0);
+    expect(state.notes.pending).toBe(2);
+  });
+
+  test("status fails soft when the store database cannot be opened", async () => {
+    const root = makeStore("garbage-db");
+    ensureLayout(root);
+    writeFileSync(join(root, "index.sqlite"), "not a sqlite database");
+    const state = await memoryStatus(root);
+    expect(state.degraded).toBe(true);
+    expect(state.store.degraded).toBe(true);
+    expect(state.store.reason).toContain("store database is unavailable");
+    // The SQLite half is zeroed; the filesystem-measurable half still answers.
+    expect(state.stage1).toEqual({ pending: 0, selected: 0, deleted: 0 });
+    expect(state.auditCount).toBe(0);
+    expect(state.notesQuota.maxFiles).toBe(512);
+  });
+
+  test("status fails soft when the store root is a plain file", async () => {
+    const root = join(dir, "root-is-a-file");
+    writeFileSync(root, "not a store");
+    const state = await memoryStatus(root);
+    expect(state.degraded).toBe(true);
+    expect(state.store).toMatchObject({ exists: true, readable: false, readOnly: true, degraded: true });
+    expect(state.store.reason).toContain("not a directory");
+    expect(state.notesQuota.files).toBe(0);
+  });
+
+  test("integrationStatus exposes store access and the security ledger summary", async () => {
+    const root = makeStore("status-face");
+    ensureLayout(root);
+    const empty = await integrationStatus(root);
+    expect(empty.store).toMatchObject({ readable: true, writable: true, readOnly: false, degraded: false });
+    expect(empty.securityLedger).toEqual({ count: 0, last: null, chainOk: true, files: 0 });
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "task3b" });
+    const after = await integrationStatus(root);
+    expect(after.securityLedger).toMatchObject({ count: 1, chainOk: true, last: { action: "restore.applied" } });
+    expect(verifySecurityLedger(root).ok).toBe(true);
+  });
+
+  test("integrationStatus degrades instead of throwing on an unusable store", async () => {
+    const garbled = makeStore("status-garbage");
+    ensureLayout(garbled);
+    writeFileSync(join(garbled, "index.sqlite"), "not a sqlite database");
+    const degraded = await integrationStatus(garbled);
+    expect(degraded.store.degraded).toBe(true);
+    expect(degraded.store.reason).toContain("store database is unavailable");
+    expect(degraded.stage1).toEqual({ pending: 0, selected: 0, deleted: 0 });
+    expect(degraded.auditCount).toBe(0);
+    // The ledger lives on the filesystem, so an unopenable DB does not hide it.
+    recordSecurityEvent(garbled, { action: "purge.hard", ns: "-", detail: "counts" });
+    const withLedger = await integrationStatus(garbled);
+    expect(withLedger.securityLedger).toMatchObject({ count: 1, chainOk: true });
+
+    const fileRoot = join(dir, "status-file-root");
+    writeFileSync(fileRoot, "x");
+    const unreadable = await integrationStatus(fileRoot);
+    expect(unreadable.store.readable).toBe(false);
+    expect(unreadable.securityLedger.chainOk).toBe(false);
+  });
+
+  test("one pending-note predicate: revoked notes are not pending on any face", async () => {
+    const root = makeStore("pending-notes");
+    ensureLayout(root);
+    await addAdHocNote(root, "keep this fact");
+    const revoke = await addAdHocNote(root, "revoke this fact");
+    const revoked = await integrationRevokeNote(root, revoke.id, { reason: "operator tombstone", actor: "ops-test" });
+    expect(revoked).toMatchObject({ revoked: true, id: revoke.id });
+    expect(isPendingNote({ applied: false, revokedAt: null })).toBe(true);
+    expect(isPendingNote({ applied: false, revokedAt: new Date().toISOString() })).toBe(false);
+    expect(isPendingNote({ applied: true, revokedAt: null })).toBe(false);
+
+    const state = await memoryStatus(root);
+    expect(state.notes.total).toBe(2);
+    expect(state.notes.pending).toBe(1);
+    const status = await integrationStatus(root);
+    expect(status.notes).toMatchObject({ total: 2, pending: 1 });
+
+    const revokedEvents = listSecurityEvents(root, { action: "notes.revoked" });
+    expect(revokedEvents).toHaveLength(1);
+    expect(revokedEvents[0]?.detail).toContain(`id=${revoke.id}`);
+    expect(revokedEvents[0]?.detail).toContain("actor=ops-test");
+    expect(verifySecurityLedger(root).ok).toBe(true);
+
+    // An applied note is already merged memory: revocation is refused and the
+    // refusal is security evidence pointing at the destructives.
+    const applied = await addAdHocNote(root, "applied fact");
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.noteMarkApplied([applied.id]);
+    } finally {
+      idx.close();
+    }
+    const refused = await integrationRevokeNote(root, applied.id, { reason: "no" });
+    expect(refused).toMatchObject({ revoked: false, reason: "applied", suggestedActions: ["forget", "purge"] });
+    expect(listSecurityEvents(root, { action: "notes.revoke_rejected" })).toHaveLength(1);
+    expect(verifySecurityLedger(root).ok).toBe(true);
+  });
+});
+

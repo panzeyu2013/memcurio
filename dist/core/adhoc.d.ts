@@ -6,6 +6,24 @@ export interface AdHocNote {
     content: string;
     createdAt: string;
     applied: boolean;
+    /** v12 provenance (B7): the session that wrote the note; null for legacy
+     *  rows, adopted orphan files and notes written without a session. */
+    sessionId: string | null;
+    /** v12 provenance: the channel/tool that wrote the note (e.g.
+     *  "memory_remember", "adoption"); null when unknown. */
+    origin: string | null;
+    /** v12 revoke tombstone: a revoked note is never merged and never re-adopted,
+     *  but its row and file are kept for audit. */
+    revokedAt: string | null;
+}
+/** Options for {@link addAdHocNote}. Provenance is OPTIONAL: a caller without a
+ *  session must still be able to write a note, it just records null. */
+export interface AddAdHocNoteOptions {
+    isPaused?: () => boolean;
+    /** Host session id the note belongs to (recorded, never trusted as input). */
+    sessionId?: string;
+    /** Channel/tool that wrote the note ("memory_remember", "integration", …). */
+    origin?: string;
 }
 /** Seed the ad-hoc instructions file once (codex's create_new(true) →
  *  AlreadyExists → Ok): an existing file — user edits included — is
@@ -39,9 +57,7 @@ export interface AdHocNotesUsage {
 /** Current notes-directory usage against the hard quota. Best effort: a file
  *  that vanishes between readdir and lstat is simply not counted. */
 export declare function adHocNotesUsage(root: string): AdHocNotesUsage;
-export declare function addAdHocNote(root: string, content: string, kind?: AdHocKind, options?: {
-    isPaused?: () => boolean;
-}): Promise<AdHocNote>;
+export declare function addAdHocNote(root: string, content: string, kind?: AdHocKind, options?: AddAdHocNoteOptions): Promise<AdHocNote>;
 export declare function listAdHocNotes(root: string): Promise<AdHocNote[]>;
 export interface PendingAdHocNotesOptions {
     /** Adopt orphan note files as pending remember notes. The execute path
@@ -65,3 +81,44 @@ export interface PendingAdHocNotesOptions {
  *  (adopt=false keeps plan mode read-only). */
 export declare function pendingAdHocNotes(root: string, opts?: PendingAdHocNotesOptions): Promise<AdHocNote[]>;
 export declare function markAdHocNotesApplied(root: string, ids: string[]): Promise<void>;
+/** Why a revoke was refused. "applied" is the important one: the note has
+ *  already been merged into memory, so revoking the ROW would silently rewrite
+ *  committed memory — the caller must use the forget/purge path instead. */
+export type NoteRevokeReason = "applied" | "already_revoked" | "not_found";
+export interface NoteRevokeResult {
+    id: string;
+    /** True only when THIS call tombstoned a never-applied note. */
+    revoked: boolean;
+    reason?: NoteRevokeReason;
+    /** The note's file name (present whenever the row exists). */
+    filename?: string;
+    /** For an applied note: the only legal removal paths (a forget note rewrites
+     *  derived memory through consolidation; purge is the operator deletion). */
+    suggestedActions?: Array<"forget" | "purge">;
+}
+export interface RevokeNoteOptions {
+    /** Free-text operator reason recorded in the audit row. */
+    reason?: string;
+    isPaused?: () => boolean;
+}
+/**
+ * Revoke ONE ad-hoc note (B7). Revocation is a tombstone, never a deletion:
+ *  - only a NEVER-APPLIED note is revocable (an applied note is already part of
+ *    the summary; its removal goes through the forget/purge path);
+ *  - the note file and the row are kept (the append-only note contract and the
+ *    audit trail both depend on them), only revoked_at is set;
+ *  - the tombstone is audited as `notes.revoked` (a refusal as
+ *    `notes.revoke_rejected`), so a silent revocation is impossible.
+ */
+export declare function revokeNote(root: string, id: string, options?: RevokeNoteOptions): Promise<NoteRevokeResult>;
+/** A note plus its on-disk state, for the operator/UI provenance surface. */
+export interface AdHocNoteExtended extends AdHocNote {
+    /** The file still exists on disk (revocation never deletes it). */
+    fileExists: boolean;
+    /** File size in bytes; null when the file is gone or not a regular file. */
+    fileBytes: number | null;
+}
+/** Every note row INCLUDING revoked and applied ones, with provenance and the
+ *  file state. The read face of B7: listAdHocNotes (the merge-pipeline read)
+ *  and this extended view never disagree because they share the rows table. */
+export declare function listNotesExtended(root: string): Promise<AdHocNoteExtended[]>;

@@ -67,6 +67,47 @@ export declare function citationLineFilename(line: string): string | undefined;
 export declare function parseMemoryGroups(content: string, opts?: MemoryParseOptions): MemoryParse;
 /** Filenames of every rollout summary cited by a MEMORY.md handbook. */
 export declare function parseCitedRolloutFilenames(content: string): string[];
+/** Stable identity of one Task Group block: sha256 of its trimmed header,
+ *  truncated to 16 hex chars. The header is the block's identity in the
+ *  handbook: renaming a block creates a new block (the old one is soft-deleted
+ *  with its sources intact), while edits INSIDE the block keep the identity and
+ *  only change its content hash (last_reinforced_at). */
+export declare function memoryBlockId(header: string): string;
+/** Header-level flags a block carries as metadata lines directly under its Task
+ *  Group header: `pinned: user` (never prune this block's sources) and
+ *  `stale: true` (only a prune candidate, no protection). The paragraph ends at
+ *  the first blank line, so a `pinned:`-looking fact inside the body never
+ *  changes retention semantics. */
+export interface MemoryBlockFlags {
+    pinned: boolean;
+    /** Attribution after `pinned:` (e.g. "user"); undefined when not pinned. */
+    pinnedBy?: string;
+    stale: boolean;
+}
+/** Parse the header paragraph flags of ONE block (see {@link MemoryBlockFlags}). */
+export declare function parseBlockHeaderFlags(group: MemoryGroup): MemoryBlockFlags;
+/** One parsed block, ready for the memory_blocks backfill. */
+export interface MemoryBlockDraft {
+    /** sha256(header)[:16] — see {@link memoryBlockId}. */
+    blockId: string;
+    /** The trimmed `# Task Group:` header line. */
+    taskGroup: string;
+    /** sha256 of the whole block text (header through the last line). */
+    contentHash: string;
+    /** rollout_summaries/<file>.md filenames cited by this block. */
+    citations: string[];
+    pinned: boolean;
+    pinnedBy?: string;
+    stale: boolean;
+}
+/** Parse every Task Group block of a handbook into backfill drafts. The ad-hoc
+ *  group is included like any other block (it simply has no citations and is
+ *  exempt from provenance duty elsewhere). */
+export declare function parseMemoryBlocks(content: string, opts?: MemoryParseOptions): MemoryBlockDraft[];
+/** Content token that drives the block-table backfill: sha256 of the raw
+ *  handbook text. Equal token means memory_blocks/sources already mirror the
+ *  file and no rebuild is needed (meta key `memory_blocks_content_hash`). */
+export declare function memoryBlocksToken(content: string): string;
 export type CapacityCode = "memory-hard" | "group-hard" | "adhoc-hard" | "group-count-hard";
 /** One hard capacity violation. Carries the byte counts the caller must hand
  *  back to the writer (the model can only shrink if it knows the numbers). */

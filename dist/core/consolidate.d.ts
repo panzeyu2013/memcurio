@@ -314,12 +314,25 @@ export interface MemoryKeepSet {
     /** True when MEMORY.md is above the strict workspace limit (a lenient
      *  head+tail read may have missed citations in the omitted middle). */
     oversized: boolean;
+    /** Where the citation set came from (B4): the v12 block mirror when it
+     *  matches the current file content token, otherwise the shared parser.
+     *  "none" means MEMORY.md is missing (nothing is cited). */
+    source?: "blocks" | "parser" | "none";
+    /** Sources protected because their block is pinned (`pinned: user`): a
+     *  pinned source is never pruned, even when the current handbook no longer
+     *  cites it. Always a subset of {@link filenames}. */
+    pinned?: string[];
 }
-/** Read the current handbook with the LENIENT reader and parse its citations.
- *  A strict read made an oversized/unreadable handbook look like "no citations",
- *  which then deleted cited rows and their files. Here the failure is explicit:
- *  `degraded` means "do not prune by citation this round". */
-export declare function currentMemoryKeepSet(root: string): MemoryKeepSet;
+/** Read the current handbook with the LENIENT reader and produce its citation
+ *  keep-set. A strict read made an oversized/unreadable handbook look like "no
+ *  citations", which then deleted cited rows and their files. Here the failure
+ *  is explicit: `degraded` means "do not prune by citation this round".
+ *
+ *  When an Index is passed, the v12 block mirror is preferred (fresh content
+ *  token only); without one (or with a stale/missing mirror) the shared parser
+ *  is the fallback — the same grammar either way, so the keep-set can never
+ *  protect a different citation set than the provenance validator accepts. */
+export declare function currentMemoryKeepSet(root: string, idx?: Index): MemoryKeepSet;
 /** Codex-style extension-resource retention: the ELIGIBILITY SCAN for markdown
  *  resources under extensions/<name>/resources/ that are older than the
  *  retention window.

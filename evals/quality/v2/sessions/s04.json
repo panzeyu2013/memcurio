@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s04",
+  "topic": "memory-market-research",
+  "source": {
+    "sha256": "f2bf79e711e554d421623aa41898ad584eeb5593dbc3db8cdf2a1aaad428d4b2",
+    "bytes": 412712,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-27T14:15:05.514Z"
+  },
+  "stats": {
+    "userTurns": 5,
+    "assistantTurns": 13,
+    "injectedTurnsDropped": 4,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 43
+  },
+  "lines": [
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "任务：调研「AI agent 跨会话记忆」项目的市面格局，为一个 DSH（DeepSeek Harness）原生记忆插件 memcurio 的设计评审提供外部对照。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "用 web_search + web_fetch（至少抓取每个项目的官方 README/docs 或论文页），不要凭记忆编造。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "遗忘/冲突消解的主流做法（TTL、usage、importance decay、LLM 裁决、图时间边）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "对 memcurio 这种「宿主原生、零外部服务、两阶段、Markdown 真源、用量驱动遗忘」的定位，市场上是否已有直接竞品？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "输出中文，≤160 行；结论先行；每条事实带 URL；不确定的明确标「未证实」。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "web_search 所用的后端 API key 已失效，我先测试一下 web_fetch 是否可用。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "因为 /tmp 在每次 bash 调用之间不会保留，所以我先确认一个持久化暂存目录，然后再进行一次性抓取。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "$HOME 是只读的，只有 workspace 可写。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "mneme 有一份 11 行对比表 docs/COMPARISON.md，对综述很有价值，我先获取它；同时试探各处官方文档站的可达性。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "46 个仓库里，只要以「记忆服务/引擎」自我定位（mem0、Zep/Graphiti、MemOS、cognee、supermemory、Memobase、Hindsight），全部把「写入时 LLM 抽取 + 向量/图库 + 每轮检索」当架构核心",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "对 memcurio：直接竞品已存在且很近——hr98w/dsh-memory 几乎同构（DSH 原生、Markdown 权威、索引+渐进披露、Codex 式整理、无向量库）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "「Markdown 真源 + 零外部服务」不构成独占差异；仍成立的差异是 SQLite 仅为派生物 + 事务化 generation manifest、用量驱动的块级外科删除、每窗口至多一次注入的显式预算。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "但 mneme 已用 BM25+图+RRF 四路融合，纯词法在 multi-hop/时序题上的差距是最大未证风险。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "dsh-memory 自评：LoCoMo-10 单次运行 baseline 2.60% / 在线记忆 73.05% / 加整理 77.60%，README 明确写「非多次平均、非横向对比」——这是目前看到最诚实的自我表述。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "[repo](https://github.com/snap-research/locomo) 样本小、方差大，是各厂商分数漂移的根源之一。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "LongMemEval：ICLR 2025，500 题，五能力（信息抽取、多会话推理、知识更新、时序、abstention）；2025-09 清洗历史以「防止干扰答案正确性」，2026-05 出 V2 面向 agentic 场景。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "分数现状（均为厂商自跑，配置不同，不可横比）：mem0 README 报 LoCoMo 92.5 / LongMemEval 94.4（并自认「托管平台含 OSS 没有的专有优化」）；MemOS 报 88.83 / 89.20（走自建 OmniMemEval）",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "[mem0](https://github.com/mem0ai/mem0) · [MemOS](https://github.com/MemTensor/MemOS) · [supermemory](https://github.com/supermemoryai/supermemory)",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "公开争议（可引）：第三方以「替代 judge prompt 重算 mem0 已公开 LoCoMo 答案」立项，论文名《The Judge Is the Benchmark》，并追问「92.5% 是哪个 judge 配置跑出来的」[mem0#7235](https://github.com/mem0ai/mem0/issues/7235)",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "Zep 自己的基准页给出可复现说明（gpt-5.4 reader/judge、1540 题 LoCoMo + 500 题 LongMemEval、0 failed tests）[Zep](https://www.getzep.com/research/memory-benchmarks/)。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "「记忆」通常怎么被测：检索层 recall@k；问答层 LLM-as-judge 准确率（judge 选择本身就是最大变量）；成本层 token 数与 p50/p95 延迟；安全层弃答率、过期事实重放率。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "[From Storage to Experience: A Survey on the Evolution of LLM Agent Memory Mechanisms](https://arxiv.org/abs/2605.06716)（2026-05）——提出 Storage→Reflection→Experience 三阶段演化框架。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "[A Survey of Agent Memory in the Second Half](https://arxiv.org/abs/2602.06052)（2026-01）——2025 年数百篇论文后，焦点转向长程、自演化与真实效用。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "[From Long Context to Selective Memory: A Survey of Memory-Centric Compression](https://arxiv.org/abs/2610.21165)（2026-10）——把长上下文压缩重构为「推理期资源分配」问题，区分 compute-active memory。",
+      "redacted": false
+    }
+  ]
+}

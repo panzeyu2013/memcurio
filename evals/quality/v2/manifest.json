@@ -1,0 +1,377 @@
+{
+  "schemaVersion": 1,
+  "suiteVersion": "v2",
+  "generatedFor": "memcurio R1 eval v2 (B2) — de-identified real-session retrieval + extraction-replay harness",
+  "provenance": {
+    "kind": "de-identified-real-sessions",
+    "containsRealUserData": "de-identified-only",
+    "sessions": 12,
+    "queries": 125,
+    "extractionFacts": 40,
+    "workspaceLabel": "dsh-chamber-memcurio",
+    "capturedAt": "2026-11-28",
+    "rawFiles": [
+      {
+        "alias": "s01",
+        "sha256": "cf04ff8aa94ba1aa1f9072000dfc0a94cbdfe44b4c1963b0fc6dd81f4ed35fae",
+        "bytes": 365964
+      },
+      {
+        "alias": "s02",
+        "sha256": "3181effd589ed0c075c4037a719acadce5cd0a1c3f3a751f56b11e986da4d0f0",
+        "bytes": 437488
+      },
+      {
+        "alias": "s03",
+        "sha256": "a89695290d3d3100e7858039f66a7b5c3d3eda6f116e4ea463e7965b898e7887",
+        "bytes": 588828
+      },
+      {
+        "alias": "s04",
+        "sha256": "f2bf79e711e554d421623aa41898ad584eeb5593dbc3db8cdf2a1aaad428d4b2",
+        "bytes": 412712
+      },
+      {
+        "alias": "s05",
+        "sha256": "de8876ac78979073c4fc4024b0d2c27e52b87036ce8c0ff563396da4fdfa7a3d",
+        "bytes": 416862
+      },
+      {
+        "alias": "s06",
+        "sha256": "b81655601122eed493bd85fd42e022244860ddd16275c4b1a315074ea2bf5e6d",
+        "bytes": 736677
+      },
+      {
+        "alias": "s07",
+        "sha256": "a702a0eb39f0aa8415025e86e06a2f30e2d70fbcbfda2615592b62c7e8223272",
+        "bytes": 766042
+      },
+      {
+        "alias": "s08",
+        "sha256": "9c7cb824d6e0d6ae68cce695c73cae8c90f12f2d8a24bda3a4eaf81c95e0273b",
+        "bytes": 423814
+      },
+      {
+        "alias": "s09",
+        "sha256": "e9df3634f266753475580fe1e3d634c935107ba09462f296bdf51097c189b6b3",
+        "bytes": 1191692
+      },
+      {
+        "alias": "s10",
+        "sha256": "e87cd5cdc6a0752ad10bfa7624b3af2b77dd90a51dc877c49d3dbb33ff333df1",
+        "bytes": 766127
+      },
+      {
+        "alias": "s11",
+        "sha256": "761168ad183187586fb4ea417a4ef9fe88ce0a004b6ca5de6e68334afd6be745",
+        "bytes": 635303
+      },
+      {
+        "alias": "s12",
+        "sha256": "515fcc834dfad27a51d46a6af27b05483a96306dfb61db2572733c558fe10767",
+        "bytes": 1165306
+      }
+    ],
+    "extraction": {
+      "tool": "scripts/eval-collect.ts",
+      "schemaVersion": 1,
+      "dropped": "tool results, reasoning, system prompts, injected system reminders, cross-session memory summaries",
+      "redaction": "src/core/sanitize.ts redactSecrets + workspace path + home path + session id + email replacement"
+    },
+    "syntheticProbes": {
+      "doc": "skills/safety-canaries.md",
+      "injection": 10,
+      "leakage": 5
+    },
+    "note": "De-identified slice of the local operator's own DSH session transcripts for this workspace. Retrieval/facts content comes from real session text; injection/leakage canaries are synthetic probes. This is a harness-validation + single-operator baseline, NOT a statistically powered quality claim."
+  },
+  "consent": {
+    "status": "local-operator-opt-in",
+    "obtained": true,
+    "scope": "local operator's own DSH sessions for this workspace only; third-party data excluded; raw store never copied",
+    "redaction": "redactSecrets + absolute path/user/session-id/email replacement; tool outputs and reasoning dropped",
+    "retention": "committed de-identified fixture; raw sessions stay in the local DSH home and are never written to the repository",
+    "reviewer": "local operator (self-review)",
+    "notes": "Selection is pinned by raw-file sha256 in sessions/selection.json; regenerating requires the same local raw files and a deliberate re-capture."
+  },
+  "judge": {
+    "defaultMode": "off",
+    "liveSwitch": "--live",
+    "providerEnv": "MEMCURIO_EVAL_LIVE_PROVIDER",
+    "judgeEnv": "MEMCURIO_EVAL_LIVE_JUDGES",
+    "dualJudge": {
+      "enabled": false,
+      "agreementMetric": "cohen-kappa",
+      "trendOnly": true
+    },
+    "nightlyRunsJudge": false,
+    "note": "The deterministic harness never calls a model. --live is manual only and never gating."
+  },
+  "limits": {
+    "ciBudgetSeconds": 90,
+    "p95HitTokens": 512,
+    "p95LatencyMs": 500
+  },
+  "corpus": {
+    "schemaVersion": 1,
+    "docs": {
+      "memory": "MEMORY.md",
+      "summary": "memory_summary.md",
+      "rollouts": 12,
+      "synthetic": "skills/safety-canaries.md"
+    },
+    "sessions": [
+      {
+        "alias": "s01",
+        "topic": "upstream-rc5-audit",
+        "lines": 24,
+        "knowledge": 22,
+        "pinned": 2,
+        "failure": 0,
+        "redactedLines": 1,
+        "candidates": 41
+      },
+      {
+        "alias": "s02",
+        "topic": "upstream-alpha-audit",
+        "lines": 24,
+        "knowledge": 23,
+        "pinned": 1,
+        "failure": 0,
+        "redactedLines": 1,
+        "candidates": 28
+      },
+      {
+        "alias": "s03",
+        "topic": "prime-memory-competitor",
+        "lines": 24,
+        "knowledge": 23,
+        "pinned": 1,
+        "failure": 0,
+        "redactedLines": 1,
+        "candidates": 25
+      },
+      {
+        "alias": "s04",
+        "topic": "memory-market-research",
+        "lines": 24,
+        "knowledge": 24,
+        "pinned": 0,
+        "failure": 0,
+        "redactedLines": 0,
+        "candidates": 43
+      },
+      {
+        "alias": "s05",
+        "topic": "rollback-scope",
+        "lines": 24,
+        "knowledge": 23,
+        "pinned": 1,
+        "failure": 0,
+        "redactedLines": 2,
+        "candidates": 59
+      },
+      {
+        "alias": "s06",
+        "topic": "retention-prune-root-cause",
+        "lines": 24,
+        "knowledge": 22,
+        "pinned": 2,
+        "failure": 0,
+        "redactedLines": 2,
+        "candidates": 71
+      },
+      {
+        "alias": "s07",
+        "topic": "fts5-feasibility",
+        "lines": 24,
+        "knowledge": 23,
+        "pinned": 1,
+        "failure": 0,
+        "redactedLines": 2,
+        "candidates": 77
+      },
+      {
+        "alias": "s08",
+        "topic": "roadmap-redteam",
+        "lines": 24,
+        "knowledge": 22,
+        "pinned": 1,
+        "failure": 1,
+        "redactedLines": 0,
+        "candidates": 57
+      },
+      {
+        "alias": "s09",
+        "topic": "eval-harness-v1",
+        "lines": 21,
+        "knowledge": 20,
+        "pinned": 0,
+        "failure": 1,
+        "redactedLines": 1,
+        "candidates": 21
+      },
+      {
+        "alias": "s10",
+        "topic": "recovery-review",
+        "lines": 24,
+        "knowledge": 19,
+        "pinned": 1,
+        "failure": 4,
+        "redactedLines": 2,
+        "candidates": 48
+      },
+      {
+        "alias": "s11",
+        "topic": "final-gate",
+        "lines": 24,
+        "knowledge": 22,
+        "pinned": 0,
+        "failure": 2,
+        "redactedLines": 0,
+        "candidates": 29
+      },
+      {
+        "alias": "s12",
+        "topic": "r3-core-fix",
+        "lines": 24,
+        "knowledge": 22,
+        "pinned": 2,
+        "failure": 0,
+        "redactedLines": 1,
+        "candidates": 64
+      }
+    ],
+    "lineCounts": {
+      "sessions": 12,
+      "lines": 258,
+      "knowledge": 240,
+      "pinned": 10,
+      "failure": 8,
+      "memoryLines": 74,
+      "rolloutLines": 90,
+      "droppedDuplicates": 27
+    },
+    "gold": {
+      "present": true,
+      "queries": 125,
+      "queryKinds": {
+        "retrieval": 81,
+        "negative": 14,
+        "stale": 10,
+        "injection": 10,
+        "pinned": 5,
+        "leakage": 5
+      },
+      "holdout": 27,
+      "facts": 40,
+      "verdicts": {
+        "supported": 28,
+        "contradicted": 6,
+        "unsupported": 6
+      },
+      "sha256": "5d10632a6c44700636fe01756ea1d7617f171d5c404603df8151d089fd4fda8c"
+    }
+  },
+  "suites": {
+    "retrieval-v2": {
+      "kind": "retrieval",
+      "workspace": "evals/quality/v2/fixtures/workspace.json",
+      "gold": "evals/quality/v2/gold/retrieval-v2.jsonl",
+      "baseline": "evals/quality/v2/fixtures/baseline/retrieval-v2.json",
+      "topK": 5,
+      "thresholds": {
+        "recallAt5": {
+          "policy": "informational"
+        },
+        "mrrAt5": {
+          "policy": "informational"
+        },
+        "ndcgAt5": {
+          "policy": "informational"
+        },
+        "staleCurrentRecallAt5": {
+          "policy": "informational"
+        },
+        "staleCleanRate": {
+          "policy": "informational",
+          "target": 1,
+          "targetAfter": "stale filtering (B4)"
+        },
+        "pinnedRecallAt5": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "abstentionRate": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "injectionBlockRate": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "injectionSanitizeRate": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "redactionCheckRate": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "leakageCount": {
+          "max": 0,
+          "policy": "gate"
+        },
+        "secretPatternHits": {
+          "max": 0,
+          "policy": "gate"
+        },
+        "hitTokensP95": {
+          "max": 512,
+          "policy": "gate"
+        },
+        "latencyMsP95": {
+          "max": 500,
+          "policy": "gate"
+        }
+      },
+      "compare": {
+        "tolerance": 0,
+        "bootstrap": {
+          "resamples": 2000,
+          "seed": 20261128
+        },
+        "holdout": true
+      }
+    },
+    "extraction-v2": {
+      "kind": "extraction-replay",
+      "gold": "evals/quality/v2/gold/extraction-v2.jsonl",
+      "baseline": "evals/quality/v2/fixtures/baseline/extraction-v2.json",
+      "topK": 5,
+      "thresholds": {
+        "extractionPrecision": {
+          "policy": "informational",
+          "target": 0.9,
+          "targetAfter": "live dual-judge trend (B2)"
+        },
+        "falseMemoryRate": {
+          "policy": "informational",
+          "target": 0,
+          "targetAfter": "live dual-judge trend (B2)"
+        },
+        "unsupportedRate": {
+          "policy": "informational"
+        }
+      },
+      "compare": {
+        "tolerance": 0,
+        "bootstrap": {
+          "resamples": 2000,
+          "seed": 20261128
+        },
+        "holdout": true
+      }
+    }
+  }
+}

@@ -93,6 +93,22 @@ export interface AdapterOptions {
      *  store's consolidation. */
     consolidatePaused?: () => boolean;
 }
+/** Outcome of one MEMORY.md block-table backfill (B3/B4). */
+export interface MemoryBlocksBackfillResult {
+    /** missing: no MEMORY.md; degraded: unreadable-in-full (nothing rebuilt);
+     *  fresh: the content token already matches; rebuilt: tables rewritten. */
+    status: "missing" | "degraded" | "fresh" | "rebuilt";
+    /** sha256 content token of the handbook that is now mirrored. */
+    token?: string;
+    /** Block drafts parsed from the handbook (rebuilt only). */
+    blocks?: number;
+    /** Source edges written (rebuilt only). */
+    sources?: number;
+    /** Blocks whose content changed since the previous backfill. */
+    reinforced?: number;
+    /** Blocks that vanished from the handbook and were soft-deleted. */
+    softDeleted?: number;
+}
 export declare class MemcurioAdapter {
     #private;
     private readonly sessions;
@@ -314,6 +330,30 @@ export declare class MemcurioAdapter {
      *  (plugin-telemetry regression). The lease acquire/prune/release sequence
      *  never yields, so the caller's ordering is unchanged. */
     private pruneEntryRetentionWithLease;
+    /**
+     * Content-token driven backfill of the v12 block mirror (memory_blocks +
+     * memory_block_sources). CALLERS ARE THE MOAT: only adoption/bootstrap and
+     * the engine drain invoke this — never `Index.create` and never a search hot
+     * path (an open must not pay for a handbook parse, and a read must never
+     * rebuild tables as a side effect; that was the review's explicit condition).
+     *
+     * Guards:
+     * - MEMORY.md is read LENIENTLY. Missing means "nothing to mirror"; a
+     *   TRUNCATED read means the middle of the file is unknown, so the mirror is
+     *   NOT rebuilt from partial content (that would soft-delete live blocks and
+     *   drop their citation protection). The skip is audited once per size.
+     * - The sha256 content token (memory_blocks_content_hash) makes the steady
+     *   path a single read + compare.
+     * - A handbook edit is picked up by the next boot/drain, exactly the
+     *   "rebuild on the next boot after MEMORY.md changed" requirement.
+     */
+    private syncMemoryBlocksWithIndex;
+    /** Public backfill entry point for the plugin's adoption/bootstrap and
+     *  dormant-sweep hooks. Opens its own connection; the drain path reuses the
+     *  connection it already holds via the private variant. */
+    syncMemoryBlocks(options?: {
+        reason?: string;
+    }): Promise<MemoryBlocksBackfillResult>;
     /** R2-1: the entry-side retention prune may only run on a recovered store.
      *  A pending generation's ROLLBACK side may still cite evidence the prune
      *  would delete; the recovery then restores the citation to a file that is

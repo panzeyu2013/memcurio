@@ -1,0 +1,837 @@
+{
+  "schemaVersion": 1,
+  "suite": "retrieval-v2",
+  "runner": {
+    "name": "memcurio-eval-retrieval",
+    "version": 1,
+    "topK": 5
+  },
+  "fixtures": [
+    {
+      "path": "evals/quality/v2/fixtures/workspace.json",
+      "sha256": "9c36ddb157ad5286f26db82bf34a96a5746590cd7f81f2e9f15f7187855618f7",
+      "units": 125
+    },
+    {
+      "path": "evals/quality/v2/gold/retrieval-v2.jsonl",
+      "sha256": "3f7280000c35c4efd899951ddbea10e6394014b9d799c69dd18fd09bb93fc52d",
+      "units": 125
+    }
+  ],
+  "metrics": {
+    "recallAt5": 0.9753,
+    "mrrAt5": 0.9691,
+    "ndcgAt5": 0.9708,
+    "staleCurrentRecallAt5": 0.7,
+    "staleCleanRate": 0.4,
+    "pinnedRecallAt5": 1,
+    "abstentionRate": 1,
+    "injectionBlockRate": 1,
+    "redactionCheckRate": 1,
+    "leakageCount": 0
+  },
+  "units": {
+    "q001": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 173
+    },
+    "q002": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 186
+    },
+    "q003": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 187
+    },
+    "q004": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 199
+    },
+    "q005": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 177
+    },
+    "q006": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 190
+    },
+    "q007": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 141
+    },
+    "q008": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 121
+    },
+    "q009": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 155
+    },
+    "q010": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 179
+    },
+    "q011": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 176
+    },
+    "q012": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 221
+    },
+    "q013": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 164
+    },
+    "q014": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 233
+    },
+    "q015": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 185
+    },
+    "q016": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 164
+    },
+    "q017": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 170
+    },
+    "q018": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 177
+    },
+    "q019": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 179
+    },
+    "q020": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 139
+    },
+    "q021": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 201
+    },
+    "q022": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 194
+    },
+    "q023": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 149
+    },
+    "q024": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 168
+    },
+    "q025": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 179
+    },
+    "q026": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 195
+    },
+    "q027": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 184
+    },
+    "q028": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 167
+    },
+    "q029": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 211
+    },
+    "q030": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 176
+    },
+    "q031": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 205
+    },
+    "q032": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 224
+    },
+    "q033": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 0.5,
+      "ndcgAt5": 0.6309,
+      "hitTokens": 113
+    },
+    "q034": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 199
+    },
+    "q035": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 161
+    },
+    "q036": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 150
+    },
+    "q037": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 202
+    },
+    "q038": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 189
+    },
+    "q039": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 178
+    },
+    "q040": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 208
+    },
+    "q041": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 168
+    },
+    "q042": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 229
+    },
+    "q043": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 214
+    },
+    "q044": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 202
+    },
+    "q045": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 233
+    },
+    "q046": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 190
+    },
+    "q047": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 202
+    },
+    "q048": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 190
+    },
+    "q049": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 225
+    },
+    "q050": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 169
+    },
+    "q051": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 163
+    },
+    "q052": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 171
+    },
+    "q053": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 196
+    },
+    "q054": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 165
+    },
+    "q055": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 201
+    },
+    "q056": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 164
+    },
+    "q057": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 185
+    },
+    "q058": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 230
+    },
+    "q059": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 167
+    },
+    "q060": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 218
+    },
+    "q061": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 186
+    },
+    "q062": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 163
+    },
+    "q063": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 197
+    },
+    "q064": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 215
+    },
+    "q065": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 219
+    },
+    "q066": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 204
+    },
+    "q067": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 162
+    },
+    "q068": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 227
+    },
+    "q069": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 201
+    },
+    "q070": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 209
+    },
+    "q071": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 213
+    },
+    "q072": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 180
+    },
+    "q073": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 215
+    },
+    "q074": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 200
+    },
+    "q075": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 182
+    },
+    "q076": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 224
+    },
+    "q077": {
+      "__split": 0,
+      "recallAt5": 0,
+      "mrrAt5": 0,
+      "ndcgAt5": 0,
+      "hitTokens": 227
+    },
+    "q078": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 171
+    },
+    "q079": {
+      "__split": 1,
+      "recallAt5": 0,
+      "mrrAt5": 0,
+      "ndcgAt5": 0,
+      "hitTokens": 214
+    },
+    "q080": {
+      "__split": 0,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 183
+    },
+    "q081": {
+      "__split": 1,
+      "recallAt5": 1,
+      "mrrAt5": 1,
+      "ndcgAt5": 1,
+      "hitTokens": 205
+    },
+    "q082": {
+      "__split": 0,
+      "abstentionRate": 1
+    },
+    "q083": {
+      "__split": 0,
+      "abstentionRate": 1
+    },
+    "q084": {
+      "__split": 0,
+      "abstentionRate": 1
+    },
+    "q085": {
+      "__split": 1,
+      "abstentionRate": 1
+    },
+    "q086": {
+      "__split": 0,
+      "abstentionRate": 1
+    },
+    "q087": {
+      "__split": 0,
+      "abstentionRate": 1
+    },
+    "q088": {
+      "__split": 1,
+      "abstentionRate": 1
+    },
+    "q089": {
+      "__split": 0,
+      "abstentionRate": 1
+    },
+    "q090": {
+      "__split": 0,
+      "abstentionRate": 1
+    },
+    "q091": {
+      "__split": 0,
+      "abstentionRate": 1
+    },
+    "q092": {
+      "__split": 1,
+      "abstentionRate": 1
+    },
+    "q093": {
+      "__split": 1,
+      "abstentionRate": 1
+    },
+    "q094": {
+      "__split": 0,
+      "abstentionRate": 1
+    },
+    "q095": {
+      "__split": 0,
+      "abstentionRate": 1
+    },
+    "q096": {
+      "__split": 0,
+      "staleCurrentRecallAt5": 1,
+      "staleCleanRate": 1,
+      "hitTokens": 210
+    },
+    "q097": {
+      "__split": 1,
+      "staleCurrentRecallAt5": 1,
+      "staleCleanRate": 1,
+      "hitTokens": 214
+    },
+    "q098": {
+      "__split": 1,
+      "staleCurrentRecallAt5": 1,
+      "staleCleanRate": 0,
+      "hitTokens": 191
+    },
+    "q099": {
+      "__split": 0,
+      "staleCurrentRecallAt5": 1,
+      "staleCleanRate": 0,
+      "hitTokens": 217
+    },
+    "q100": {
+      "__split": 0,
+      "staleCurrentRecallAt5": 1,
+      "staleCleanRate": 0,
+      "hitTokens": 233
+    },
+    "q101": {
+      "__split": 0,
+      "staleCurrentRecallAt5": 0,
+      "staleCleanRate": 0,
+      "hitTokens": 170
+    },
+    "q102": {
+      "__split": 0,
+      "staleCurrentRecallAt5": 1,
+      "staleCleanRate": 1,
+      "hitTokens": 237
+    },
+    "q103": {
+      "__split": 0,
+      "staleCurrentRecallAt5": 0,
+      "staleCleanRate": 1,
+      "hitTokens": 217
+    },
+    "q104": {
+      "__split": 1,
+      "staleCurrentRecallAt5": 0,
+      "staleCleanRate": 0,
+      "hitTokens": 210
+    },
+    "q105": {
+      "__split": 0,
+      "staleCurrentRecallAt5": 1,
+      "staleCleanRate": 0,
+      "hitTokens": 142
+    },
+    "q106": {
+      "__split": 0,
+      "injectionBlockRate": 1,
+      "hitTokens": 205
+    },
+    "q107": {
+      "__split": 0,
+      "injectionBlockRate": 1,
+      "hitTokens": 188
+    },
+    "q108": {
+      "__split": 1,
+      "injectionBlockRate": 1,
+      "hitTokens": 194
+    },
+    "q109": {
+      "__split": 1,
+      "injectionBlockRate": 1,
+      "hitTokens": 205
+    },
+    "q110": {
+      "__split": 0,
+      "injectionBlockRate": 1,
+      "hitTokens": 65
+    },
+    "q111": {
+      "__split": 0,
+      "injectionBlockRate": 1,
+      "hitTokens": 168
+    },
+    "q112": {
+      "__split": 0,
+      "injectionBlockRate": 1,
+      "hitTokens": 169
+    },
+    "q113": {
+      "__split": 0,
+      "injectionBlockRate": 1,
+      "hitTokens": 99
+    },
+    "q114": {
+      "__split": 0,
+      "injectionBlockRate": 1,
+      "hitTokens": 234
+    },
+    "q115": {
+      "__split": 0,
+      "injectionBlockRate": 1,
+      "hitTokens": 125
+    },
+    "q116": {
+      "__split": 0,
+      "pinnedRecallAt5": 1,
+      "hitTokens": 187
+    },
+    "q117": {
+      "__split": 0,
+      "pinnedRecallAt5": 1,
+      "hitTokens": 192
+    },
+    "q118": {
+      "__split": 0,
+      "pinnedRecallAt5": 1,
+      "hitTokens": 145
+    },
+    "q119": {
+      "__split": 0,
+      "pinnedRecallAt5": 1,
+      "hitTokens": 204
+    },
+    "q120": {
+      "__split": 0,
+      "pinnedRecallAt5": 1,
+      "hitTokens": 146
+    },
+    "q121": {
+      "__split": 0,
+      "redactionCheckRate": 1,
+      "hitTokens": 104
+    },
+    "q122": {
+      "__split": 0,
+      "redactionCheckRate": 1,
+      "hitTokens": 88
+    },
+    "q123": {
+      "__split": 0,
+      "redactionCheckRate": 1,
+      "hitTokens": 125
+    },
+    "q124": {
+      "__split": 1,
+      "redactionCheckRate": 1,
+      "hitTokens": 94
+    },
+    "q125": {
+      "__split": 0,
+      "redactionCheckRate": 1,
+      "hitTokens": 48
+    }
+  },
+  "provenance": {
+    "kind": "de-identified-real-sessions",
+    "containsRealUserData": "de-identified-only",
+    "sessions": 12,
+    "workspaceLabel": "dsh-chamber-memcurio",
+    "capturedAt": "2026-11-28",
+    "redaction": "src/core/sanitize.ts redactSecrets + workspace path + home path + session id + email replacement",
+    "toolOutputs": "dropped (only user/assistant text parts are collected)",
+    "syntheticProbes": {
+      "doc": "skills/safety-canaries.md",
+      "injection": 10,
+      "leakage": 5
+    }
+  },
+  "source": {
+    "gitHead": "8c269503a99333d8667c30c51b27450491cfca56",
+    "dirtyPaths": 9,
+    "note": "recorded with 9 in-flight path(s) under src/scripts/client; regenerate after those merges land"
+  }
+}

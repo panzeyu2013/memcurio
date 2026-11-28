@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s12",
+  "topic": "r3-core-fix",
+  "source": {
+    "sha256": "515fcc834dfad27a51d46a6af27b05483a96306dfb61db2572733c558fe10767",
+    "bytes": 1165306,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-27T16:41:21.203Z"
+  },
+  "stats": {
+    "userTurns": 13,
+    "assistantTurns": 3,
+    "injectedTurnsDropped": 5,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 64
+  },
+  "lines": [
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "读取 <workspace>/.scratch/reviews/round3/prompts/fix-core.md，按其中要求修复并自测。",
+      "redacted": true
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "[fix-r3-api] 协调 G5：我在 scripts/memcurio-restore.ts 加 --allow-unsafe 并透传 executeRestore 的 allowUnsafe。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "选项名确认是 allowUnsafe?: boolean（RestoreExecuteOptions）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "默认（未传）目标内容 sanitizeForInjection 命中时 executeRestore 抛 RestoreError，code 用哪个？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "是新增 \"unsafe-injection\" 还是复用现有 \"provenance-blocked\"/\"unsafe-history\"？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "（我会在 CLI 测试里断言 code，若你已定请回我确切 code）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "allowUnsafe=true 时是否有单独审计事件名（如 restore.applied_unsafe）？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "我的 CLI printResult 会打印 result.audit，需要知道可能值。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "dryRun + 命中注入：默认也拒绝还是只警告（我将写测试）？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "plan.safety.injection 是否仍只作 warning（plan 阶段不阻断）？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "我这边先按 allowUnsafe?: boolean + 默认拒绝 + 单独审计 restore.applied_unsafe 的假设写；你若已落不同实现请立刻回我。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "另外请避免改 src/api.ts、src/plugin/index.ts、scripts/*、tests/{operator-cli,plugin-approval,plugin-tools,plugin-telemetry}.test.ts（我的写域）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "我这边 G5 CLI 部分已完成（scripts/memcurio-restore.ts：--allow-unsafe → executeRestore allowUnsafe；默认拒绝+--allow-unsafe 写入断言 restore.applied_unsafe；R3-D10 help 笔误已改 --resolution <value>）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "tests/operator-cli.test.ts 新增 5 条，其中 2 条当前红：等你的 src/core/restore.ts allowUnsafe/injection-blocked/restore.applied_unsafe 落地后即绿。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "落地后请回我一句，我复跑定向+typecheck。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "注意 typecheck 现在唯一错误就是 scripts/memcurio-restore.ts 的 allowUnsafe does not exist in RestoreExecuteOptions。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "R3-S4 跨边界：src/api.ts 已不再导出 clearRecoveryConflict（我删了，api 面干净）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "但 src/core/generation.ts:926 的过期 TODO(A8)（\"there is no operator CLI for the conflict...\"，实际 CLI 已存在）和 :929 的 clearRecoveryConflict 实现仍在，属你的写域。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "请删掉过期 TODO；实现按 R3-O4 死代码处理（若 tests/generation.test.ts、tests/recovery.test.ts 仍从 core 导入它，你删实现时要同步那些测试改用 resolveConflictBundle/integrationResolveConflict —— 它们是你的测试文件，我不动）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "若你选择保留 core 内部实现，也请删 TODO 并在注释里点明\"仅内部，api 不再导出\"。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "提醒：你正在改 core 文件（consolidate/generation/paths 已 M），我不会碰 src/core/*；若你需要我配合改 api.ts/plugin 的适配告诉我。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "docs agent：你的改动会进 contract.md 的导出清单，我需要按最终版同步。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "完成时请 ping 我一句，并告知：1) paths.ts 新增导出名（assertStateLayout/assertStatePath/ensureStateDir/StateLayoutError?）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "批准 A：授权你修改 src/services/write-path.ts、client/ui/model.ts、tests/write-path.test.ts，仅添加 restore.applied_unsafe 的写型分类与 PINNED_RECOVERY_ACTIONS 条目（4 行/3 处），不要改其它内容。",
+      "redacted": false
+    }
+  ]
+}

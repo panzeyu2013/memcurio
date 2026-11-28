@@ -19,6 +19,43 @@ export interface AdHocNote {
   content: string;
   createdAt: string;
   applied: boolean;
+  /** v12 provenance (B7): the session that wrote the note; null for legacy
+   *  rows, adopted orphan files and notes written without a session. */
+  sessionId: string | null;
+  /** v12 provenance: the channel/tool that wrote the note (e.g.
+   *  "memory_remember", "adoption"); null when unknown. */
+  origin: string | null;
+  /** v12 revoke tombstone: a revoked note is never merged and never re-adopted,
+   *  but its row and file are kept for audit. */
+  revokedAt: string | null;
+}
+
+/** Options for {@link addAdHocNote}. Provenance is OPTIONAL: a caller without a
+ *  session must still be able to write a note, it just records null. */
+export interface AddAdHocNoteOptions {
+  isPaused?: () => boolean;
+  /** Host session id the note belongs to (recorded, never trusted as input). */
+  sessionId?: string;
+  /** Channel/tool that wrote the note ("memory_remember", "integration", …). */
+  origin?: string;
+}
+
+/** Longest provenance value recorded: session ids and origin labels are short
+ *  identifiers, and an unbounded host string must not bloat the notes table. */
+const MAX_PROVENANCE_CHARS = 200;
+
+/** Normalize an untrusted provenance value: flatten control characters (audit
+ *  and status rendering split lines on them), redact secrets, cap the length
+ *  and treat blank as absent. */
+function normalizeProvenance(value: string | undefined): string | null {
+  if (value === undefined) {
+    return null;
+  }
+  const flattened = value.trim().replace(/[\t\n\r\u2028\u2029\u0085]+/g, " ");
+  if (!flattened) {
+    return null;
+  }
+  return redactSecrets(flattened).text.slice(0, MAX_PROVENANCE_CHARS);
 }
 
 /** Codex seeds extensions/ad_hoc/instructions.md at every startup with
@@ -165,7 +202,7 @@ export async function addAdHocNote(
   root: string,
   content: string,
   kind: AdHocKind = "remember",
-  options: { isPaused?: () => boolean } = {},
+  options: AddAdHocNoteOptions = {},
 ): Promise<AdHocNote> {
   if (options.isPaused?.()) throw new Error("memcurio: memory is disabled for this workspace");
   const cleaned = content.trim();
@@ -215,6 +252,9 @@ export async function addAdHocNote(
   const now = new Date();
   ensureLayout(root);
   const id = newEntryId();
+  // v12 provenance (B7): recorded with the row, never used as an authority.
+  const sessionId = normalizeProvenance(options.sessionId);
+  const origin = normalizeProvenance(options.origin);
   // The random entry-id suffix removes the same-second filename TOCTOU race
   // between concurrent writers while keeping the slug segment within the
   // workspace filename allowlist.
@@ -226,6 +266,9 @@ export async function addAdHocNote(
     content: redacted.text,
     createdAt: now.toISOString(),
     applied: false,
+    sessionId,
+    origin,
+    revokedAt: null,
   };
   writeAdHocNoteFile(root, filename, redacted.text);
   if (options.isPaused?.()) {
@@ -384,6 +427,13 @@ export async function pendingAdHocNotes(root: string, opts?: PendingAdHocNotesOp
   const remergeRejects: { filename: string; flag: string; hash: string; stage: "pending" | "remerge" }[] = [];
   for (const row of rows) {
     seen.add(row.filename);
+    // A revoked note (B7) is permanently out of the merge pipeline: its file is
+    // kept, but it is never reported as pending and never settled. Adding its
+    // filename to `seen` above is what keeps adoption from re-importing the
+    // still-present file as a brand-new note.
+    if (row.revokedAt !== null) {
+      continue;
+    }
     const path = noteFilePathLenient(root, row.filename);
     if (path === null || !existsSync(path)) {
       // Note file deleted or unresolvable: nothing to merge. Skipping is the
@@ -577,6 +627,11 @@ export async function pendingAdHocNotes(root: string, opts?: PendingAdHocNotesOp
           content: redacted,
           createdAt: new Date().toISOString(),
           applied: false,
+          // An adopted orphan has no host session; the origin records that the
+          // note entered through adoption rather than a remember call (B7).
+          sessionId: null,
+          origin: "adoption",
+          revokedAt: null,
         };
         idx.withTransaction(() => {
           idx.noteAdd(note);
@@ -601,4 +656,120 @@ export async function markAdHocNotesApplied(root: string, ids: string[]): Promis
   } finally {
     idx.close();
   }
+}
+
+// ------------------------------------------------ note provenance / revoke (B7)
+
+/** Why a revoke was refused. "applied" is the important one: the note has
+ *  already been merged into memory, so revoking the ROW would silently rewrite
+ *  committed memory — the caller must use the forget/purge path instead. */
+export type NoteRevokeReason = "applied" | "already_revoked" | "not_found";
+
+export interface NoteRevokeResult {
+  id: string;
+  /** True only when THIS call tombstoned a never-applied note. */
+  revoked: boolean;
+  reason?: NoteRevokeReason;
+  /** The note's file name (present whenever the row exists). */
+  filename?: string;
+  /** For an applied note: the only legal removal paths (a forget note rewrites
+   *  derived memory through consolidation; purge is the operator deletion). */
+  suggestedActions?: Array<"forget" | "purge">;
+}
+
+export interface RevokeNoteOptions {
+  /** Free-text operator reason recorded in the audit row. */
+  reason?: string;
+  isPaused?: () => boolean;
+}
+
+/**
+ * Revoke ONE ad-hoc note (B7). Revocation is a tombstone, never a deletion:
+ *  - only a NEVER-APPLIED note is revocable (an applied note is already part of
+ *    the summary; its removal goes through the forget/purge path);
+ *  - the note file and the row are kept (the append-only note contract and the
+ *    audit trail both depend on them), only revoked_at is set;
+ *  - the tombstone is audited as `notes.revoked` (a refusal as
+ *    `notes.revoke_rejected`), so a silent revocation is impossible.
+ */
+export async function revokeNote(
+  root: string,
+  id: string,
+  options: RevokeNoteOptions = {},
+): Promise<NoteRevokeResult> {
+  if (options.isPaused?.()) throw new Error("memcurio: memory is disabled for this workspace");
+  const normalizedId = id.trim();
+  if (!normalizedId) {
+    throw new Error("note id must not be empty");
+  }
+  const reason = normalizeProvenance(options.reason);
+  const idx = await Index.create(indexDb(root));
+  try {
+    let result: NoteRevokeResult = { id: normalizedId, revoked: false, reason: "not_found" };
+    idx.withTransaction(() => {
+      const note = idx.noteGet(normalizedId);
+      if (note === undefined) {
+        result = { id: normalizedId, revoked: false, reason: "not_found" };
+        return;
+      }
+      const outcome = idx.noteRevoke(normalizedId, new Date().toISOString());
+      const detail = (suffix: string): string =>
+        `${note.filename} id=${normalizedId} session=${note.sessionId ?? "-"} origin=${note.origin ?? "-"}${suffix}`.slice(0, 300);
+      if (outcome === "revoked") {
+        result = { id: normalizedId, revoked: true, filename: note.filename };
+        idx.audit("notes.revoked", note.kind, detail(reason === null ? "" : ` reason=${reason}`));
+        return;
+      }
+      if (outcome === "applied") {
+        // Already merged: point at the destructive paths instead of pretending
+        // the note can be un-merged.
+        result = {
+          id: normalizedId,
+          revoked: false,
+          reason: "applied",
+          filename: note.filename,
+          suggestedActions: ["forget", "purge"],
+        };
+        idx.audit(
+          "notes.revoke_rejected",
+          note.kind,
+          detail(" reason=already_applied; use forget/purge to remove the merged fact"),
+        );
+        return;
+      }
+      result = { id: normalizedId, revoked: false, reason: outcome, filename: note.filename };
+    });
+    return result;
+  } finally {
+    idx.close();
+  }
+}
+
+/** A note plus its on-disk state, for the operator/UI provenance surface. */
+export interface AdHocNoteExtended extends AdHocNote {
+  /** The file still exists on disk (revocation never deletes it). */
+  fileExists: boolean;
+  /** File size in bytes; null when the file is gone or not a regular file. */
+  fileBytes: number | null;
+}
+
+/** Every note row INCLUDING revoked and applied ones, with provenance and the
+ *  file state. The read face of B7: listAdHocNotes (the merge-pipeline read)
+ *  and this extended view never disagree because they share the rows table. */
+export async function listNotesExtended(root: string): Promise<AdHocNoteExtended[]> {
+  const notes = await listAdHocNotes(root);
+  return notes.map((note) => {
+    const path = noteFilePathLenient(root, note.filename);
+    if (path === null) {
+      return { ...note, fileExists: false, fileBytes: null };
+    }
+    try {
+      const stat = lstatSync(path);
+      return stat.isFile()
+        ? { ...note, fileExists: true, fileBytes: stat.size }
+        : { ...note, fileExists: false, fileBytes: null };
+    } catch {
+      return { ...note, fileExists: false, fileBytes: null };
+    }
+  });
 }

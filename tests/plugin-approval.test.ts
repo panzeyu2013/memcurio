@@ -23,6 +23,7 @@ import ApprovalService from "@deepseek-ai/dsh-user-approval";
 
 import { Index } from "../src/core/db.js";
 import { indexDb } from "../src/core/paths.js";
+import { listSecurityEvents, verifySecurityLedger } from "../src/core/security-ledger.js";
 
 import { createTestHost, executeOne } from "./support/host.js";
 import { createTempRoots } from "./support/temp.js";
@@ -492,3 +493,78 @@ describe("R3-S5 write.approval evidence", () => {
     await h.dispose();
   });
 });
+
+describe("task3b security evidence (ledger mirror, note provenance)", () => {
+  test("memory_remember records the host session and channel on the note row", async () => {
+    const h = await setup("approval-provenance", { mountApproval: false });
+    h.openTurn();
+    expect((await h.exec("remember")).isError).toBe(false);
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      const notes = idx.noteList();
+      expect(notes).toHaveLength(1);
+      // B7/v12 provenance: recorded evidence for later revoke/traceability,
+      // never an authority input.
+      expect(notes[0]).toMatchObject({
+        kind: "remember",
+        sessionId: String(h.session.id),
+        origin: "memory_remember",
+        applied: false,
+        revokedAt: null,
+      });
+    } finally {
+      idx.close();
+    }
+    await h.dispose();
+  });
+
+  test("write.approval is mirrored into the hash-chained security ledger", async () => {
+    const h = await setup("approval-ledger", { mountApproval: false });
+    h.openTurn();
+    expect((await h.exec("remember")).isError).toBe(false);
+    expect((await h.exec("forget")).isError).toBe(true);
+
+    const events = listSecurityEvents(h.root, { action: "write.approval" });
+    expect(events).toHaveLength(2);
+    // Newest first: the refused destructive write and the additive allow.
+    expect(events[0]?.ns).toBe("forget");
+    expect(events[0]?.detail.startsWith("reject:forget")).toBe(true);
+    expect(events[0]?.detail).toContain(`session=${String(h.session.id)}`);
+    expect(events[0]?.detail).toContain("tool=memory_remember");
+    expect(events[0]?.detail).toContain("call=");
+    expect(events[1]?.ns).toBe("remember");
+    expect(events[1]?.detail.startsWith("allow:additive:no-channel")).toBe(true);
+    expect(verifySecurityLedger(h.root).ok).toBe(true);
+    await h.dispose();
+  });
+
+  test("the ledger keeps the approval evidence when the audit INSERT fails", async () => {
+    const h = await setup("approval-ledger-audit-down", { answer: () => "allowed-once" });
+    // Only the write.approval INSERT fails: a statement-level fault. The write
+    // itself must still land (audit is evidence, not approval) and the
+    // hash-chained ledger must still hold the attributable decision.
+    const writer = await Index.create(indexDb(h.root));
+    try {
+      writer.driver.exec(
+        "CREATE TRIGGER fail_write_approval BEFORE INSERT ON audit WHEN NEW.action = 'write.approval' BEGIN SELECT RAISE(ABORT, 'audit down'); END",
+      );
+    } finally {
+      writer.close();
+    }
+    h.openTurn();
+    expect((await h.exec("forget")).isError).toBe(false);
+    const idx = await Index.create(indexDb(h.root));
+    try {
+      expect(idx.rawAll("SELECT rowid FROM audit WHERE action='write.approval'")).toHaveLength(0);
+    } finally {
+      idx.close();
+    }
+    const events = listSecurityEvents(h.root, { action: "write.approval" });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.detail.startsWith("allow:host-approved")).toBe(true);
+    expect(events[0]?.detail).toContain(`session=${String(h.session.id)}`);
+    expect(verifySecurityLedger(h.root).ok).toBe(true);
+    await h.dispose();
+  });
+});
+

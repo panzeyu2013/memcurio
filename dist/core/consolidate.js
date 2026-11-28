@@ -9,6 +9,7 @@ import { applyGeneration, discardGeneration, GenerationConflictError, generation
 import { WorkerProviderError, WorkerTimeoutError } from "./channel.js";
 import { assertStatePath, ensureLayout, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
+import { recordSecurityEvent } from "./security-ledger.js";
 import { assertWorkspaceRel, deleteRolloutSummary, diffWorkspace, listAdHocNoteFiles, listWorkspaceFiles, loadBaseline, MAX_WORKSPACE_FILE_BYTES, readAdHocNoteFile, readWorkspaceText, rolloutSlugs, rolloutSummaryPath, } from "./workspace.js";
 import { clipUtf8, utf8ByteLength } from "./utf8.js";
 import { DEFAULT_MAX_INJECT_TOKENS, estimateTokens, evaluateSummary, normalizeSummaryStructure, summaryBodyBudget, } from "./budget.js";
@@ -326,7 +327,7 @@ export async function planConsolidation(root, cfg, opts) {
         // R1T-3: an oversized/unreadable handbook degrades to "citations unknown":
         // pruning by citation is skipped entirely for this round (fail-safe) rather
         // than deleting evidence the strict reader merely failed to see.
-        const keepSet = currentMemoryKeepSet(root);
+        const keepSet = currentMemoryKeepSet(root, idx);
         const citedFilenames = new Set(keepSet.filenames);
         const pruned = keepSet.degraded
             ? []
@@ -1623,22 +1624,64 @@ function buildConsolidationSystemPrompt(input, prunedResources = [], promptBudge
 export function parseCitations(content) {
     return parseCitedRolloutFilenames(content);
 }
-/** Read the current handbook with the LENIENT reader and parse its citations.
- *  A strict read made an oversized/unreadable handbook look like "no citations",
- *  which then deleted cited rows and their files. Here the failure is explicit:
- *  `degraded` means "do not prune by citation this round". */
-export function currentMemoryKeepSet(root) {
+/** Content-token fresh block keep-set (B4). The block tables are preferred over
+ *  re-parsing MEMORY.md because they carry classification the parser cannot:
+ *  `stale` blocks only ever contribute prune candidates, while `pinned` blocks
+ *  protect their sources unconditionally.
+ *
+ *  Freshness is the sha256 content token written by the backfill
+ *  (memory_blocks_content_hash). A STALE table never votes on live/stale
+ *  classification — the file is authoritative — but its pinned sources are
+ *  still unioned in: protection can only ever add keep evidence, so a
+ *  conservative extra keep can never delete anything (the pinned guarantee). */
+function blockProtectedSources(idx, content) {
+    const fresh = idx.memoryBlocksContentHash() === createHash("sha256").update(content).digest("hex");
+    const keep = idx.blockKeepFilenames();
+    return { cited: fresh ? keep.cited : [], pinned: keep.pinned, fresh };
+}
+function blockCitationKeepSet(idx, content) {
+    const sources = blockProtectedSources(idx, content);
+    const pinned = sources.pinned;
+    if (!sources.fresh) {
+        return { filenames: [...new Set([...parseCitations(content), ...pinned])], pinned, fresh: false };
+    }
+    return { filenames: [...new Set([...sources.cited, ...pinned])], pinned, fresh: true };
+}
+/** Read the current handbook with the LENIENT reader and produce its citation
+ *  keep-set. A strict read made an oversized/unreadable handbook look like "no
+ *  citations", which then deleted cited rows and their files. Here the failure
+ *  is explicit: `degraded` means "do not prune by citation this round".
+ *
+ *  When an Index is passed, the v12 block mirror is preferred (fresh content
+ *  token only); without one (or with a stale/missing mirror) the shared parser
+ *  is the fallback — the same grammar either way, so the keep-set can never
+ *  protect a different citation set than the provenance validator accepts. */
+export function currentMemoryKeepSet(root, idx) {
     try {
         const read = readLenientText(root, "MEMORY.md");
         if (read.missing) {
             // No handbook at all: nothing is cited, pruning by citation is safe.
-            return { filenames: [], degraded: false, oversized: false };
+            return { filenames: [], degraded: false, oversized: false, source: "none", pinned: [] };
         }
-        return {
-            filenames: parseCitations(read.text),
-            degraded: read.truncated,
-            oversized: read.oversize,
-        };
+        if (read.truncated) {
+            // Partial content: neither the block mirror nor the parser can be
+            // trusted; the destructive paths see `degraded` and skip entirely.
+            return { filenames: parseCitations(read.text), degraded: true, oversized: read.oversize, source: "parser", pinned: [] };
+        }
+        const blocks = idx === undefined ? undefined : blockCitationKeepSet(idx, read.text);
+        if (blocks !== undefined) {
+            return {
+                filenames: blocks.filenames,
+                degraded: false,
+                oversized: read.oversize,
+                // "blocks" only when the mirror matches the current file; a stale
+                // mirror still contributes its pinned sources (union) but the live/
+                // stale classification comes from the parser.
+                source: blocks.fresh ? "blocks" : "parser",
+                pinned: blocks.pinned,
+            };
+        }
+        return { filenames: parseCitations(read.text), degraded: false, oversized: read.oversize, source: "parser", pinned: [] };
     }
     catch {
         // The path exists but no reader can serve it: never treat that as "empty".
@@ -2439,7 +2482,9 @@ export async function recordPreWriteHistory(root, idx, before, after, origin) {
         ({ recordHistoryEntry } = await import("./restore.js"));
     }
     catch (err) {
-        idx.audit("history.failed", origin, `cannot load the history writer: ${String(err)}`.slice(0, 300));
+        const detail = `cannot load the history writer: ${String(err)}`.slice(0, 300);
+        idx.audit("history.failed", origin, detail);
+        recordSecurityEvent(root, { action: "history.failed", ns: origin, detail });
         return [];
     }
     const entries = [];
@@ -2457,7 +2502,9 @@ export async function recordPreWriteHistory(root, idx, before, after, origin) {
         }
     }
     if (failures.length > 0) {
-        idx.audit("history.failed", origin, failures.join("; ").slice(0, 300));
+        const detail = failures.join("; ").slice(0, 300);
+        idx.audit("history.failed", origin, detail);
+        recordSecurityEvent(root, { action: "history.failed", ns: origin, detail });
     }
     return entries;
 }
@@ -2715,7 +2762,24 @@ export async function runConsolidation(root, provider, opts) {
         const memoryAfterProvider = [...providerEdits].reverse().find((edit) => edit.rel === "MEMORY.md")?.content ??
             input.workspace["MEMORY.md"] ??
             "";
+        // B4: the pre-run block mirror also feeds this keep-set. A pinned source is
+        // NEVER pruned, even when the provider drops its block from the handbook:
+        // the pin is an explicit user guarantee, not a property of the new text. The
+        // mirror's live/stale classification only applies when the provider did not
+        // rewrite MEMORY.md (otherwise the new text is authoritative and the mirror
+        // is stale); pinned sources are unioned unconditionally — protection can
+        // only add keep evidence, never delete it.
+        const inputMemory = input.workspace["MEMORY.md"] ?? "";
+        const preMirror = blockProtectedSources(idx, inputMemory);
         const keepFilenames = new Set(parseCitations(memoryAfterProvider));
+        for (const name of preMirror.pinned) {
+            keepFilenames.add(name);
+        }
+        if (memoryAfterProvider === inputMemory) {
+            for (const name of preMirror.cited) {
+                keepFilenames.add(name);
+            }
+        }
         const prunablePlan = freshPlan.pruned.filter((entry) => !keepFilenames.has(entry.artifactFilename));
         // R1T-2: the provenance validator must treat EXACTLY the directories this
         // run still deletes as gone. The plan's artifact sync no longer unlinks

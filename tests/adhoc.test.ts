@@ -7,9 +7,12 @@ import {
   adHocNotesUsage,
   ensureAdHocInstructions,
   listAdHocNotes,
+  listNotesExtended,
   markAdHocNotesApplied,
   pendingAdHocNotes,
+  revokeNote,
 } from "../src/core/adhoc.js";
+import { listNotesExtended as apiListNotesExtended, revokeNote as apiRevokeNote } from "../src/api.js";
 import { adHocNotesDir, ensureLayout, indexDb, memoryWorkspace } from "../src/core/paths.js";
 import { NOTE_FILENAME_RE, deleteAdHocNoteFile, listAdHocNoteFiles, readAdHocNoteFile, readWorkspaceText } from "../src/core/workspace.js";
 import { Index } from "../src/core/db.js";
@@ -571,3 +574,97 @@ describe("pending note injection re-scan (R3-S3)", () => {
     }
   });
 });
+
+describe("note provenance and revoke (v12/B7)", () => {
+  test("addAdHocNote records session/origin provenance and normalizes it", async () => {
+    const note = await addAdHocNote(dir, "provenance fact", "remember", {
+      sessionId: "sess-42\nforged-line",
+      origin: "memory_remember",
+    });
+    expect(note.sessionId).toBe("sess-42 forged-line");
+    expect(note.origin).toBe("memory_remember");
+    expect(note.revokedAt).toBeNull();
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const row = idx.noteList()[0];
+      expect(row?.sessionId).toBe("sess-42 forged-line");
+      expect(row?.origin).toBe("memory_remember");
+      expect(row?.revokedAt).toBeNull();
+    } finally {
+      idx.close();
+    }
+    // A blank / missing provenance is recorded as absent, never as "".
+    const plain = await addAdHocNote(dir, "no provenance fact");
+    expect(plain.sessionId).toBeNull();
+    expect(plain.origin).toBeNull();
+    // Unbounded host strings are capped.
+    const long = await addAdHocNote(dir, "long provenance fact", "remember", { sessionId: "s".repeat(500) });
+    expect(long.sessionId).toHaveLength(200);
+  });
+
+  test("revokeNote tombstones a pending note, keeps its file and audits notes.revoked", async () => {
+    const note = await addAdHocNote(dir, "revocable fact");
+    const result = await revokeNote(dir, note.id);
+    expect(result).toEqual({ id: note.id, revoked: true, filename: note.filename });
+    // The append-only note contract: revocation never deletes evidence.
+    expect(listAdHocNoteFiles(dir)).toContain(note.filename);
+    expect(readAdHocNoteFile(dir, note.filename)).toContain("revocable fact");
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.noteGet(note.id)?.revokedAt).not.toBeNull();
+      expect(idx.auditRecent(10).map((row) => String(row.action))).toContain("notes.revoked");
+    } finally {
+      idx.close();
+    }
+    // Neither pending merge nor orphan adoption re-imports a revoked note.
+    expect(await pendingAdHocNotes(dir)).toEqual([]);
+    expect(await listAdHocNotes(dir)).toHaveLength(1);
+    expect(await listAdHocNotes(dir)).toHaveLength(1);
+    // A second revoke is explicit, not a silent no-op.
+    expect(await revokeNote(dir, note.id)).toEqual({ id: note.id, revoked: false, reason: "already_revoked", filename: note.filename });
+  });
+
+  test("an applied note is not revocable: the result points at forget/purge", async () => {
+    const note = await addAdHocNote(dir, "already merged fact");
+    await markAdHocNotesApplied(dir, [note.id]);
+    const result = await revokeNote(dir, note.id);
+    expect(result.revoked).toBe(false);
+    expect(result.reason).toBe("applied");
+    expect(result.suggestedActions).toEqual(["forget", "purge"]);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      // The applied row is untouched: un-merging goes through the memory write
+      // path, never through a notes tombstone.
+      expect(idx.noteGet(note.id)?.revokedAt).toBeNull();
+      const actions = idx.auditRecent(10).map((row) => String(row.action));
+      expect(actions).toContain("notes.revoke_rejected");
+    } finally {
+      idx.close();
+    }
+    // Unknown id and empty id are rejected explicitly.
+    expect(await revokeNote(dir, "does-not-exist")).toEqual({ id: "does-not-exist", revoked: false, reason: "not_found" });
+    await expect(revokeNote(dir, "   ")).rejects.toThrow(/must not be empty/);
+  });
+
+  test("listNotesExtended reports provenance, revoke state and the on-disk file", async () => {
+    const open = await addAdHocNote(dir, "extended open fact", "remember", { sessionId: "sess-ext", origin: "memory_remember" });
+    const revoked = await addAdHocNote(dir, "extended revoked fact");
+    await revokeNote(dir, revoked.id);
+    const rows = await listNotesExtended(dir);
+    expect(rows).toHaveLength(2);
+    const openRow = rows.find((row) => row.id === open.id);
+    expect(openRow?.sessionId).toBe("sess-ext");
+    expect(openRow?.origin).toBe("memory_remember");
+    expect(openRow?.revokedAt).toBeNull();
+    expect(openRow?.fileExists).toBe(true);
+    expect(openRow?.fileBytes).toBeGreaterThan(0);
+    const revokedRow = rows.find((row) => row.id === revoked.id);
+    expect(revokedRow?.revokedAt).not.toBeNull();
+    expect(revokedRow?.fileExists).toBe(true);
+    // The api.ts surface re-exports the same backend (hosts never import core/).
+    const viaApi = await apiListNotesExtended(dir);
+    expect(viaApi.map((row) => row.id).sort()).toEqual(rows.map((row) => row.id).sort());
+    expect(await apiRevokeNote(dir, "no-such-note")).toEqual({ id: "no-such-note", revoked: false, reason: "not_found" });
+  });
+});
+

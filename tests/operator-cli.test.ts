@@ -13,11 +13,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import * as api from "../src/api.js";
+import { addAdHocNote } from "../src/core/adhoc.js";
 import { Index } from "../src/core/db.js";
 import { applyGeneration, GenerationConflictError, inspectConflictBundles, isRecoveryPending, prepareGeneration } from "../src/core/generation.js";
 import type { GenerationScope } from "../src/core/generation.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { recordHistoryEntry } from "../src/core/restore.js";
+import { listSecurityEvents, verifySecurityLedger } from "../src/core/security-ledger.js";
 import { readWorkspaceText, writeWorkspaceText } from "../src/core/workspace.js";
 
 const CLI = join(import.meta.dir, "..", "scripts", "memcurio-restore.ts");
@@ -119,6 +121,12 @@ describe("api integrationResolveConflict (R2-2)", () => {
     } finally {
       idx.close();
     }
+    // G4: the convergence is also hash-chained security evidence.
+    const converged = listSecurityEvents(root, { action: "recovery.conflict_resolved" });
+    expect(converged).toHaveLength(1);
+    expect(converged[0]?.ns).toBe("rollback-to-before");
+    expect(converged[0]?.detail).toContain(`id=${CONFLICT_ID}`);
+    expect(verifySecurityLedger(root).ok).toBe(true);
   });
 
   test("accept-current is refused for an uncommitted generation and keeps the store blocked", async () => {
@@ -178,6 +186,7 @@ describe("memcurio-restore conflicts CLI (R2-2)", () => {
     expect(result.kept).toContain("workspace/MEMORY.md");
     expect(readWorkspaceText(root, "MEMORY.md")).toBe("hand memory\n");
     expect(isRecoveryPending(root)).toBe(false);
+    expect(listSecurityEvents(root, { action: "recovery.conflict_resolved" })).toHaveLength(1);
   });
 
   test("the illegal direction exits 1 with the marker explanation and writes nothing", async () => {
@@ -280,6 +289,10 @@ describe("restore apply injection gate + help (R3-G5, R3-D10)", () => {
     } finally {
       idx.close();
     }
+    // G4: a fail-closed refusal is security evidence outside the audit window.
+    const securityRefusals = listSecurityEvents(root, { action: "restore.refused" });
+    expect(securityRefusals.some((event) => event.detail.includes("injection-blocked"))).toBe(true);
+    expect(verifySecurityLedger(root).ok).toBe(true);
   });
 
   test("--allow-unsafe writes the bytes and records the separate unsafe audit (R3-G5)", async () => {
@@ -311,6 +324,12 @@ describe("restore apply injection gate + help (R3-G5, R3-D10)", () => {
     } finally {
       idx.close();
     }
+    // The unsafe write is a distinct security action, mirrored in the ledger.
+    const securityApplied = listSecurityEvents(root, { action: "restore.applied_unsafe" });
+    expect(securityApplied).toHaveLength(1);
+    expect(securityApplied[0]?.detail).toContain("unsafe=1");
+    expect(listSecurityEvents(root, { action: "restore.applied" })).toHaveLength(0);
+    expect(verifySecurityLedger(root).ok).toBe(true);
   });
 
   test("--dry-run does not refuse injection bytes because nothing is written (R3-G5)", async () => {
@@ -321,6 +340,8 @@ describe("restore apply injection gate + help (R3-G5, R3-D10)", () => {
     expect(result.status).toBe("dry-run");
     expect(result.audit).toBe("restore.dry_run");
     expect(readWorkspaceText(root, "MEMORY.md")).toBe(CURRENT_CONTENT);
+    // A dry run writes nothing, including security evidence.
+    expect(listSecurityEvents(root, { action: "restore.*" })).toEqual([]);
   });
 
   test("--allow-unsafe is rejected outside apply", async () => {
@@ -341,3 +362,121 @@ describe("restore apply injection gate + help (R3-G5, R3-D10)", () => {
     expect(conflicts.code).toBe(2);
   });
 });
+
+describe("memcurio-restore notes CLI (B7 revoke surface, task3b)", () => {
+  async function seedNote(content: string, provenance = true): Promise<string> {
+    const note = await addAdHocNote(root, content, "remember", provenance
+      ? { sessionId: "cli-session", origin: "memory_remember" }
+      : {});
+    return note.id;
+  }
+
+  test("notes list --json reports provenance and the on-disk file", async () => {
+    await seedNote("first note for CLI");
+    await seedNote("second note for CLI", false);
+    const run = await runCli(["notes", "list", "--root", root, "--json"]);
+    expect(run.code).toBe(0);
+    const notes = JSON.parse(run.stdout) as Array<{
+      id: string;
+      kind: string;
+      applied: boolean;
+      revokedAt: string | null;
+      sessionId: string | null;
+      origin: string | null;
+      fileExists: boolean;
+      fileBytes: number | null;
+    }>;
+    expect(notes).toHaveLength(2);
+    expect(notes.find((note) => note.sessionId === "cli-session")?.origin).toBe("memory_remember");
+    for (const note of notes) {
+      expect(note.fileExists).toBe(true);
+      expect(note.fileBytes).toBeGreaterThan(0);
+      expect(note.revokedAt).toBeNull();
+    }
+  });
+
+  test("notes revoke tombstones an unapplied note and records ledger evidence", async () => {
+    const noteId = await seedNote("note to revoke through the CLI");
+    const run = await runCli([
+      "notes",
+      "revoke",
+      "--root",
+      root,
+      "--id",
+      noteId,
+      "--reason",
+      "operator cleanup",
+      "--actor",
+      "ops-cli",
+      "--json",
+    ]);
+    expect(run.stderr).toBe("");
+    expect(run.code).toBe(0);
+    const result = JSON.parse(run.stdout) as { id: string; revoked: boolean; filename?: string };
+    expect(result).toMatchObject({ id: noteId, revoked: true });
+
+    const idx = await Index.create(indexDb(root));
+    try {
+      expect(idx.noteGet(noteId)?.revokedAt).not.toBeNull();
+      expect(idx.rawAll("SELECT rowid FROM audit WHERE action='notes.revoked'")).toHaveLength(1);
+    } finally {
+      idx.close();
+    }
+    const events = listSecurityEvents(root, { action: "notes.revoked" });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.detail).toContain(`id=${noteId}`);
+    expect(events[0]?.detail).toContain("reason=operator cleanup");
+    expect(events[0]?.detail).toContain("actor=ops-cli");
+    expect(verifySecurityLedger(root).ok).toBe(true);
+  });
+
+  test("notes revoke refuses an applied note and points at forget/purge", async () => {
+    const noteId = await seedNote("note already merged into memory");
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.noteMarkApplied([noteId]);
+    } finally {
+      idx.close();
+    }
+    const run = await runCli(["notes", "revoke", "--root", root, "--id", noteId]);
+    expect(run.code).toBe(1);
+    expect(run.stderr).toContain("already merged");
+    expect(run.stderr).toContain("forget");
+    expect(run.stderr).toContain("purge");
+    const check = await Index.create(indexDb(root));
+    try {
+      // The tombstone never lands on applied memory.
+      expect(check.noteGet(noteId)?.revokedAt).toBeNull();
+    } finally {
+      check.close();
+    }
+    expect(listSecurityEvents(root, { action: "notes.revoke_rejected" })).toHaveLength(1);
+  });
+
+  test("notes revoke usage errors exit 2 and an unknown note exits 1", async () => {
+    const missingId = await runCli(["notes", "revoke", "--root", root]);
+    expect(missingId.code).toBe(2);
+    expect(missingId.stderr).toContain("--id is required for notes revoke");
+
+    const unknownNote = await runCli(["notes", "revoke", "--root", root, "--id", "no-such-note"]);
+    expect(unknownNote.code).toBe(1);
+    expect(unknownNote.stderr).toContain("not_found");
+
+    const badSubcommand = await runCli(["notes", "bogus", "--root", root]);
+    expect(badSubcommand.code).toBe(2);
+    expect(badSubcommand.stderr).toContain("unknown notes subcommand");
+
+    const wrongReason = await runCli(["plan", "--root", root, "--rel", "MEMORY.md", "--reason", "x"]);
+    expect(wrongReason.code).toBe(2);
+    expect(wrongReason.stderr).toContain("--reason is only valid for notes revoke");
+  });
+
+  test("--help documents the notes surface", async () => {
+    const run = await runCli(["--help"]);
+    expect(run.code).toBe(0);
+    expect(run.stdout).toContain("notes list");
+    expect(run.stdout).toContain("notes revoke");
+    expect(run.stdout).toContain("--reason <text>");
+  });
+});
+

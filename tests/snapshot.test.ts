@@ -12,6 +12,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { addAdHocNote } from "../src/core/adhoc.js";
+import { MEMORY_HARD_BYTES, MEMORY_SOFT_BYTES } from "../src/core/capacity.js";
 import { Index } from "../src/core/db.js";
 import { LlmExtractProvider, processExtractionQueue, queueExtraction } from "../src/core/extract.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
@@ -409,6 +411,71 @@ describe("acceptance-round receipt semantics (production audit shapes)", () => {
     // from the staged detail rollout key "host|<session>".
     expect(byAction.get("extract.staged")?.sessionId).toBe("s1");
     expect(byAction.get("extract.staged")?.target).toBe("dsh|s1");
+  });
+});
+
+
+describe("capacity and notesQuota projection (R3-D8 / R3-S2, task3b)", () => {
+  test("snapshot.capacity carries the measured handbook numbers and the caps", async () => {
+    const root = makeStore("capacity-face");
+    ensureLayout(root);
+    const memory = "# Task Group: preferences\nscope: preferences\n\n## Reusable knowledge\n\n- keep summaries short\n";
+    writeWorkspaceText(root, "MEMORY.md", memory);
+    const snapshot = await buildSnapshot({ root });
+    // D8: the field used to be produced but never asserted anywhere.
+    expect(snapshot.capacity).toBeDefined();
+    expect(snapshot.capacity).toMatchObject({
+      bytes: Buffer.byteLength(memory, "utf8"),
+      softBytes: MEMORY_SOFT_BYTES,
+      hardBytes: MEMORY_HARD_BYTES,
+      groupSoftBytes: 8 * 1024,
+      groupHardBytes: 24 * 1024,
+      groupCountSoft: 24,
+      groupCountHard: 32,
+      adhocSoftBytes: 16 * 1024,
+      adhocHardBytes: 32 * 1024,
+      overSoft: false,
+      overHard: false,
+      unreadable: false,
+    });
+    expect(snapshot.capacity?.groups).toBeGreaterThanOrEqual(1);
+    expect(snapshot.capacity?.softWarnings).toEqual([]);
+  });
+
+  test("an over-hard handbook is reported as over the hard cap", async () => {
+    const root = makeStore("capacity-over");
+    ensureLayout(root);
+    writeWorkspaceText(root, "MEMORY.md", "# Memory\n\n" + "x".repeat(MEMORY_HARD_BYTES + 1024));
+    const snapshot = await buildSnapshot({ root });
+    expect(snapshot.capacity?.overHard).toBe(true);
+    expect(snapshot.capacity?.bytes).toBeGreaterThan(MEMORY_HARD_BYTES);
+    expect(snapshot.capacity?.softWarnings.length).toBeGreaterThan(0);
+  });
+
+  test("snapshot.notesQuota projects the notes-directory hard quota", async () => {
+    const root = makeStore("quota-face");
+    ensureLayout(root);
+    await addAdHocNote(root, "first note for the quota");
+    await addAdHocNote(root, "second note for the quota");
+    const snapshot = await buildSnapshot({ root });
+    expect(snapshot.notesQuota).toBeDefined();
+    expect(snapshot.notesQuota).toMatchObject({ files: 2, maxFiles: 512, maxBytes: 8 * 1024 * 1024, overQuota: false });
+    expect(snapshot.notesQuota?.bytes).toBeGreaterThan(0);
+  });
+
+  test("an unopenable store still returns a frame with capacity and notesQuota", async () => {
+    const root = makeStore("db-broken");
+    ensureLayout(root);
+    writeFileSync(join(root, "index.sqlite"), "not a sqlite database");
+    writeWorkspaceText(root, "MEMORY.md", "# Memory\n\n- survives a broken db\n");
+    // buildSnapshot never throws: the state face reports a degraded shape and
+    // the filesystem-measurable projections stay real. The markdown layer is
+    // readable without the database, so MEMORY.md still lists.
+    const snapshot = await buildSnapshot({ root });
+    expect(snapshot.entries.map((entry) => entry.id)).toEqual(["MEMORY.md"]);
+    expect(snapshot.capacity?.bytes).toBeGreaterThan(0);
+    expect(snapshot.notesQuota).toBeDefined();
+    expect(snapshot.notesQuota?.maxFiles).toBe(512);
   });
 });
 

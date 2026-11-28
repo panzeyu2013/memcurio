@@ -1,3 +1,4 @@
+import type { AdHocNotesUsage } from "../core/adhoc.js";
 import { listMemory, readMemory } from "../core/read.js";
 export interface SearchHit {
     rel: string;
@@ -52,6 +53,38 @@ export interface ConsolidationStatus {
     /** Remember notes the rule provider deferred at the ad hoc ceiling. */
     deferredNotes: number;
 }
+/** R2-P5: what the read face can actually do with this store right now.
+ *  A read-only (or structurally broken) store must degrade to an explicit
+ *  marker instead of throwing out of every read surface: the workbench and the
+ *  model-facing `memory_status` tool both need "memory is unavailable because
+ *  the store is not writable" as data. */
+export interface StoreAccess {
+    root: string;
+    /** The store directory exists. A missing store is created by the next write
+     *  path, so it reports readable/writable true and degraded false. */
+    exists: boolean;
+    readable: boolean;
+    /** The store database can be opened read-write (the read face runs DDL and
+     *  migrations on open, so a read-only root cannot serve it either). */
+    writable: boolean;
+    /** Exists and readable but not writable: reads degrade, writes will fail. */
+    readOnly: boolean;
+    /** A structural fault (root not a directory, index.sqlite not a file, open
+     *  failure): the face could not be served at all. */
+    degraded: boolean;
+    reason?: string;
+}
+/** Access probe used by `status` and by `api.integrationStatus`. Never throws:
+ *  an unreadable store is a degraded state, not a reason to break the caller. */
+export declare function probeStoreAccess(root: string): StoreAccess;
+/** One predicate for "this note still needs consolidation" (B7/R3-S2): never
+ *  applied AND not tombstoned. All service faces (status counts, snapshot,
+ *  plugin GC) share this so a revoked note is never counted as pending work by
+ *  one surface and skipped by another. */
+export declare function isPendingNote(note: {
+    applied: boolean;
+    revokedAt?: string | null;
+}): boolean;
 export interface StatusResult {
     root: string;
     stage1: {
@@ -73,6 +106,13 @@ export interface StatusResult {
     auditCount: number;
     capacity: CapacityStatus;
     consolidation: ConsolidationStatus;
+    /** R3-S2: the notes-directory hard quota is part of the state face, so a
+     *  store close to the cap is visible before a remember is refused. */
+    notesQuota: AdHocNotesUsage;
+    /** R2-P5: read/write access probe; `degraded` means the counts above are
+     *  empty placeholders rather than a real measurement. */
+    store: StoreAccess;
+    degraded: boolean;
 }
 /** Search the memory workspace (redacted, injection-filtered, 500-char
  *  truncated hits). Workbench previews opt out of usage telemetry
@@ -90,5 +130,9 @@ export declare function read(root: string, options: {
     maxLines?: number;
     maxTokens?: number;
 }): Promise<ReadResult>;
-/** Status counts for the state face (stage/notes/extraction/audit). */
+/** Status counts for the state face (stage/notes/extraction/audit).
+ *
+ *  Fail-soft (R2-P5): a read-only or structurally broken store must answer
+ *  `degraded: true` with the filesystem-measurable fields intact instead of
+ *  throwing out of the workbench snapshot and the model-facing status tool. */
 export declare function status(root: string): Promise<StatusResult>;

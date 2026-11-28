@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import { addAdHocNote, markAdHocNotesApplied } from "../src/core/adhoc.js";
+import { addAdHocNote, markAdHocNotesApplied, revokeNote } from "../src/core/adhoc.js";
 import {
   DEFAULT_SEARCH_TOP_K,
   MAX_LOCATORS_PER_HIT,
@@ -144,6 +144,17 @@ describe("searchMemory", () => {
     await markAdHocNotesApplied(dir, [note.id]);
     const second = await searchMemory(dir, "trigram", 10);
     expect(second.hits.some((hit) => hit.pending === true)).toBe(false);
+  });
+
+  test("a revoked pending note is never a search candidate", async () => {
+    const note = await addAdHocNote(dir, "revoked-note-token pending fact", "remember");
+    const before = await searchMemory(dir, "revoked-note-token", 10);
+    expect(before.hits.some((hit) => hit.pending === true)).toBe(true);
+    // B7 tombstone: revoked notes are out of the merge pipeline for good, so
+    // search must not keep surfacing their text as a pending candidate.
+    expect((await revokeNote(dir, note.id)).revoked).toBe(true);
+    const after = await searchMemory(dir, "revoked-note-token", 10);
+    expect(after.hits.some((hit) => hit.pending === true)).toBe(false);
   });
 
   test("a repeated bare rollout key in one citation block counts once", async () => {

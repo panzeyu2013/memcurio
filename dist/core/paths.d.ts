@@ -44,3 +44,11 @@ export declare function ensureStateDir(root: string, rel: string): string;
  *  state directory must be a real directory inside the store, never a symlink
  *  or an escaping mount. */
 export declare function assertStateLayout(root: string): string;
+/** Store-relative directory holding pre-migration database snapshots. */
+export declare const MIGRATION_SNAPSHOT_DIR = "state/snap";
+/** Absolute, fenced path of one pre-migration snapshot file. The `state/snap`
+ *  directory is created (and re-validated) first: a symlinked state/ tree
+ *  aborts the caller instead of redirecting a whole-database copy outside the
+ *  store. The stamp is reduced to filename-safe characters so a timestamp can
+ *  never smuggle a path component in. */
+export declare function migrationSnapshotPath(root: string, stamp: string): string;

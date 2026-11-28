@@ -5,6 +5,7 @@ import { atomicWrite, withFileLock } from "./transaction.js";
 import { assertWorkspaceRel, MAX_WORKSPACE_FILE_BYTES } from "./workspace.js";
 import { Index } from "./db.js";
 import { assertStatePath, ensureStateDir, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
+import { recordSecurityEvent } from "./security-ledger.js";
 import { utf8ByteLength } from "./utf8.js";
 /** Thrown when the current on-disk content of a target is neither the
  * `before` nor the `after` side (a hand edit, a symlink, an oversized
@@ -819,12 +820,16 @@ export async function resolveConflictBundle(root, id, resolution, opts = {}) {
         }
         rmSync(assertStatePath(root, relative(resolve(root), bundlePath)), { recursive: true, force: true });
         refreshRecoveryMarker(root);
+        const resolveDetail = `id=${id}; written=${String(result.written.length)}; kept=${String(result.kept.length)}; actor=${opts.actor ?? "operator"}`;
         try {
-            idx.audit("recovery.conflict_resolved", resolution, `id=${id}; written=${String(result.written.length)}; kept=${String(result.kept.length)}; actor=${opts.actor ?? "operator"}`);
+            idx.audit("recovery.conflict_resolved", resolution, resolveDetail);
         }
         catch {
             // Diagnostics must never fail a resolution whose writes already converged.
         }
+        // Convergence of a parked conflict is an operator security decision: keep
+        // it in the hash-chained ledger too, out of reach of the audit window.
+        recordSecurityEvent(root, { action: "recovery.conflict_resolved", ns: resolution, detail: resolveDetail });
         return result;
     }
     finally {

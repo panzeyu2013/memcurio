@@ -1,3 +1,4 @@
+import type { AdHocNotesUsage } from "../core/adhoc.js";
 import type { CapacityStatus } from "./memory.js";
 import { list as queueList, consolidation as consolidationMeta } from "./queue.js";
 /** Store marker shape shared by snapshot + deltas. */
@@ -83,6 +84,10 @@ export interface WorkbenchSnapshot {
      *  memory_status tool reports). Absent when the workspace cannot be
      *  measured; readers never refuse on these numbers (the write gates do). */
     capacity?: CapacityStatus;
+    /** R3-S2/R3-D8: the notes-directory hard quota, projected from the same
+     *  measurement the model-facing status reports (files/bytes/max/overQuota).
+     *  Absent only when the store's state face could not be measured at all. */
+    notesQuota?: AdHocNotesUsage;
     usage: SnapshotUsage;
     receipts: SnapshotReceipt[];
     settings: SnapshotSettings;

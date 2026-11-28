@@ -209,6 +209,7 @@ export async function buildSnapshot(options) {
             }
             : null,
         ...(memoryStatusFace === undefined ? {} : { capacity: memoryStatusFace.capacity }),
+        ...(memoryStatusFace === undefined ? {} : { notesQuota: memoryStatusFace.notesQuota }),
         usage,
         receipts: auditRows.map((row, index) => {
             const failedAction = /(?:^|[._])(failed|rejected|skip)/.test(row.action) || /error|failed/i.test(row.detail);

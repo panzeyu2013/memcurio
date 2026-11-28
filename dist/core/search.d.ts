@@ -1,3 +1,4 @@
+import { type SearchBackendKind } from "./search-backend.js";
 export interface MemoryHit {
     rel: string;
     line: number;
@@ -110,19 +111,21 @@ export declare function resolveCitationUsage(root: string, entries: readonly str
 }): MemoryUsagePlan;
 /** All rollout refs a plan counts (block citations + direct refs). */
 export declare function usageRefsOfPlan(plan: MemoryUsagePlan): string[];
-/** Line-oriented search over the memory workspace. Two passes make the
- *  ranking skilled rather than merely literal: the first collects candidate
- *  lines plus the document frequency of every query term, the second scores
- *  with inverse document frequency (a rare, specific term outweighs a
- *  ubiquitous one) and a phrase bonus for multi-word queries, de-duplicates
- *  identical lines across the WHOLE workspace (one hit with a multi-file
- *  locator list, not N hits of the same boilerplate), then caps hits per entry
- *  so one verbose file cannot fill the window. Files above the workspace size
- *  limit are skipped with one audit row instead of failing the search. Hits
- *  are injection-filtered and re-redacted at read time. Matches against
- *  rollout summary files bump the corresponding stage-1 usage stats, and a
- *  MEMORY.md hit bumps the provenance of the block it lands in, so the
- *  selection window tracks real reuse (A4/A6). */
+/** Line-oriented search over the memory workspace. Candidate collection is
+ *  delegated to a {@link ./search-backend.ts SearchBackend} (B5): the lexical
+ *  backend keeps the original full-workspace scan, while the fts5 backend answers
+ *  from the derived token index (two-character CJK recall) and falls back to
+ *  lexical on any failure. The second pass is shared by both: it scores with
+ *  inverse document frequency (a rare, specific term outweighs a ubiquitous
+ *  one) plus a phrase bonus for multi-word queries, de-duplicates identical
+ *  lines across the WHOLE workspace (one hit with a multi-file locator list, not
+ *  N hits of the same boilerplate), then caps hits per entry so one verbose file
+ *  cannot fill the window. Files above the workspace size limit are skipped with
+ *  one audit row instead of failing the search. Hits are injection-filtered by
+ *  the backend and re-redacted at read time. Matches against rollout summary
+ *  files bump the corresponding stage-1 usage stats, and a MEMORY.md hit bumps
+ *  the provenance of the block it lands in, so the selection window tracks real
+ *  reuse (A4/A6). */
 export declare function searchMemory(root: string, query: string, topK: number, opts?: {
     trackUsage?: boolean;
     isPaused?: () => boolean;
@@ -132,6 +135,10 @@ export declare function searchMemory(root: string, query: string, topK: number, 
     maxScanLines?: number;
     /** Internal/testing override of the per-call wall-clock budget. */
     maxScanMs?: number;
+    /** B5 retrieval backend: `lexical` (default; the previous behavior) or
+     *  `fts5` (index-backed candidate superset). An fts5 failure falls back to
+     *  lexical and audits `search.backend_fallback`. */
+    backend?: SearchBackendKind;
 }): Promise<{
     hits: MemoryHit[];
     blocked: number;

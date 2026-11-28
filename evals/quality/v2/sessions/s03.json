@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s03",
+  "topic": "prime-memory-competitor",
+  "source": {
+    "sha256": "a89695290d3d3100e7858039f66a7b5c3d3eda6f116e4ea463e7965b898e7887",
+    "bytes": 588828,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-23T03:17:39.604Z"
+  },
+  "stats": {
+    "userTurns": 5,
+    "assistantTurns": 2,
+    "injectedTurnsDropped": 4,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 25
+  },
+  "lines": [
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "你在 <workspace> 做一次竞品分析：社区里最近很火的 DSH 记忆插件 dsh-prime-memory 到底做了什么，我们（@memcurio/dsh-plugin）能学到什么。",
+      "redacted": true
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "严格只读仓库源码（不许改 src/client/tests/docs/package.json/dist），只在 .scratch/upstream-audit/c/ 下写笔记。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "它有 README.md / INSTALL.md / CHANGELOG.md（多语言），dist/ 里有 graph/、pipeline/ 等模块，依赖 sqlite-vec（向量）、@node-rs/jieba（中文分词）、undici。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "先读 README.md、docs/architecture.md、docs/contract.md（至少前 100 行 + 目录结构）、src/ 目录结构，弄清我们的能力边界（抓取 extract、整合 consolidate、注入 inject、检索 search、预算 budget、事务 transaction、workspace 隔离、设置页）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "它做了什么：功能清单（用户可见能力 + 内部机制），要具体：数据模型（几层 L0~L3 各是什么）、写入路径（何时抓取、用什么模型、如何抽取）、检索路径（FTS/向量/中文分词/图）、注入路径（注入到 system prompt 还是 session 消息、多少 token、何时触发）、整合/衰减/遗忘机制、治理（人工审核？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "它为什么\"火\"：从工程选择上解释——先看 README 的卖点与 INSTALL 说明的接入成本、兼容策略（它 peer 范围写 >=0.1.0-rc.2 <0.3.0-0，还有一堆 dsh-0.2.1-rc.x 的 dist-tag，按宿主版本发布）、是否零配置、是否本地优先。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "我们能学什么：逐条列\"值得学 / 不值得学 / 我们已有且更好\"，每条要能落到我们仓库的具体模块（给 src/ 里的文件与行号）和预估改动量（小/中/大）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "以 prime/dist/*.d.ts 和 README 为主要依据（.js 只在需要确认行为时读关键函数），用 grep/rg 定位，不要逐行通读 7MB 产物。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "能跑就跑：ls prime/dist、grep -rn \"export declare\" prime/dist --include=*.d.ts | head、看 package.json 的 dsh 字段（bundle/client/slots）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "审计对象：dsh-prime-memory@0.26.72（作者 drscrewdriver），解包于 .scratch/upstream-audit/prime/。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "证据路径除特别注明外均相对该目录；本仓库路径相对仓库根。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "分发成本接近零：npm 发布 + 一行 npx + bundle 自动挂载 + 默认全开。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "宿主兼容做得重：engines.dsh 与全部 peer 写成 >=0.1.0-rc.2 <0.3.0-0；9 个宿主版本 dist-tag 全指 0.26.41；settings 注册三分支、事件读形状双兼容、schema 增量补列。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "本地优先：数据本机、蒸馏复用宿主 ctx.llm、嵌入默认关且可选本地 ONNX。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "叙事包装：MemoryCore 移植、L0-L3、MemBench 95.2%/6.8x、10 语 README、dshfind/dsh.so 徽章。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "部分是营销：自建场景库、对话判卷与被测同源、工作流 A×3/B×1。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "作用域：默认 global 会带来跨项目泄漏风险；workspace 只隔离 work 族，chat 仍全局；repo 围栏默认关。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "L0/事实源：L0 正文已不再写入，历史靠 DRSC；rebuild 只能重蒸到 watermark，水位后的记录原样保留。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "上下文成本：每轮 5 条约占输入 10.3%，长会话 + 缓存敏感场景不划算；22 个工具增加模型选择成本，实际常用就 3 个。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "供应链：dist 4.2MB/178 个 JS、解包 19MB；jieba/sqlite-vec 原生依赖 + 运行时下载 100-200MB + 模型 100-560MB；Windows 更新要先停宿主。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "安全面：静态闭合标签可被记忆正文伪造；74 个 RPC 端点 + 本地 HTTP 面。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "治理：冲突冻结默认关；开启后 30 天自动了结且 resolution=auto，可能“机器悄悄判”；人工队列是注意力成本，默认全开会压垮人。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "这不是“社区热”，是“装机热”；star/fork/watcher 都是小项目量级。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "133 个版本一周内都有下载，分布更像“按版本固定安装 + 镜像或扫描器全量拉取”，不能推出 7.2 万独立用户；npm 下载数不去重。",
+      "redacted": false
+    }
+  ]
+}

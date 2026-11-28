@@ -4,8 +4,8 @@ import { ConsolidationSummaryError } from "./core/consolidate.js";
 import { resolve } from "node:path";
 import { loadConfig } from "./core/config.js";
 import { pipelineConfig } from "./core/config.js";
-import { ConsolidationContentionError, currentMemoryKeepSet, drainPruneOutbox, LlmLoopConsolidateProvider, recoverWorkspaceState, RuleConsolidateProvider, runConsolidation, WORKSPACE_WRITE_LEASE_KEY, WORKSPACE_WRITE_LEASE_MS, WorkspaceOversizedError } from "./core/consolidate.js";
-import { CAPACITY_BACKOFF_MS, CapacityError, MEMORY_HARD_BYTES } from "./core/capacity.js";
+import { ADHOC_GROUP, ConsolidationContentionError, currentMemoryKeepSet, drainPruneOutbox, LlmLoopConsolidateProvider, recoverWorkspaceState, RuleConsolidateProvider, runConsolidation, WORKSPACE_WRITE_LEASE_KEY, WORKSPACE_WRITE_LEASE_MS, WorkspaceOversizedError } from "./core/consolidate.js";
+import { CAPACITY_BACKOFF_MS, CapacityError, MEMORY_HARD_BYTES, memoryBlocksToken, parseMemoryBlocks } from "./core/capacity.js";
 import { Index } from "./core/db.js";
 import { createEvidenceSnapshot, enqueueExtractionJob, LlmExtractProvider, policyRepairAuditor, processExtractionQueue, ProviderNotConfiguredError, stageSession } from "./core/extract.js";
 import { renderHitBlock, renderStaticContext } from "./core/inject.js";
@@ -1208,7 +1208,7 @@ export class MemcurioAdapter {
         // citations are UNKNOWN, not empty: every destructive retention step
         // is skipped for this round and the skip is audited, instead of
         // deleting the very rows/files the strict reader failed to see.
-        const keepSet = currentMemoryKeepSet(this.root);
+        const keepSet = currentMemoryKeepSet(this.root, idx);
         if (keepSet.degraded) {
             if (idx.metaGet("retention_skipped_degraded") !== "1") {
                 idx.audit("prune.failed", "MEMORY.md", `retention skipped: handbook exists but is not fully readable${keepSet.oversized ? " (oversized)" : ""}; keep-set unknown, nothing deleted`);
@@ -1322,6 +1322,82 @@ export class MemcurioAdapter {
             }
         }
     }
+    // ------------------------------------------------- memory block mirror (B3/B4)
+    /**
+     * Content-token driven backfill of the v12 block mirror (memory_blocks +
+     * memory_block_sources). CALLERS ARE THE MOAT: only adoption/bootstrap and
+     * the engine drain invoke this — never `Index.create` and never a search hot
+     * path (an open must not pay for a handbook parse, and a read must never
+     * rebuild tables as a side effect; that was the review's explicit condition).
+     *
+     * Guards:
+     * - MEMORY.md is read LENIENTLY. Missing means "nothing to mirror"; a
+     *   TRUNCATED read means the middle of the file is unknown, so the mirror is
+     *   NOT rebuilt from partial content (that would soft-delete live blocks and
+     *   drop their citation protection). The skip is audited once per size.
+     * - The sha256 content token (memory_blocks_content_hash) makes the steady
+     *   path a single read + compare.
+     * - A handbook edit is picked up by the next boot/drain, exactly the
+     *   "rebuild on the next boot after MEMORY.md changed" requirement.
+     */
+    syncMemoryBlocksWithIndex(idx, reason) {
+        let read;
+        try {
+            read = readLenientText(this.root, "MEMORY.md");
+        }
+        catch {
+            // Unreadable path (directory, permission error): nothing safe to mirror.
+            return { status: "degraded" };
+        }
+        if (read.missing) {
+            return { status: "missing" };
+        }
+        if (read.truncated) {
+            const marker = `${String(read.bytes)}:${String(read.oversize)}`;
+            if (idx.metaGet("memory_blocks_skipped_degraded") !== marker) {
+                idx.metaSet("memory_blocks_skipped_degraded", marker);
+                idx.audit("blocks.skipped_degraded", "MEMORY.md", `block mirror not rebuilt: handbook is not readable in full (bytes=${String(read.bytes)}, oversize=${String(read.oversize)}); keep-set falls back to the parser`);
+            }
+            return { status: "degraded" };
+        }
+        // Clear a stale skip marker only when one exists: the steady path must stay
+        // read-only (one read + token compare, no WAL write on every drain).
+        if (idx.metaGet("memory_blocks_skipped_degraded") !== undefined) {
+            idx.metaDelete("memory_blocks_skipped_degraded");
+        }
+        const token = memoryBlocksToken(read.text);
+        if (idx.memoryBlocksContentHash() === token) {
+            return { status: "fresh", token };
+        }
+        const drafts = parseMemoryBlocks(read.text, { adhocHeader: ADHOC_GROUP });
+        let sync;
+        idx.withTransaction(() => {
+            sync = idx.blocksReplace(drafts, { syncedAt: new Date().toISOString(), contentHash: token });
+        });
+        idx.audit("blocks.backfill", "MEMORY.md", `reason=${reason}, blocks=${String(drafts.length)}, sources=${String(sync?.sources ?? 0)}, new=${String(sync?.inserted ?? 0)}, updated=${String(sync?.updated ?? 0)}, reinforced=${String(sync?.reinforced ?? 0)}, soft_deleted=${String(sync?.softDeleted ?? 0)}`);
+        return {
+            status: "rebuilt",
+            token,
+            blocks: drafts.length,
+            ...(sync === undefined
+                ? {}
+                : { sources: sync.sources, reinforced: sync.reinforced, softDeleted: sync.softDeleted }),
+        };
+    }
+    /** Public backfill entry point for the plugin's adoption/bootstrap and
+     *  dormant-sweep hooks. Opens its own connection; the drain path reuses the
+     *  connection it already holds via the private variant. */
+    async syncMemoryBlocks(options = {}) {
+        const reason = options.reason ?? "drain";
+        ensureLayout(this.root);
+        const idx = await Index.create(indexDb(this.root));
+        try {
+            return this.syncMemoryBlocksWithIndex(idx, reason);
+        }
+        finally {
+            idx.close();
+        }
+    }
     /** R2-1: the entry-side retention prune may only run on a recovered store.
      *  A pending generation's ROLLBACK side may still cite evidence the prune
      *  would delete; the recovery then restores the citation to a file that is
@@ -1368,7 +1444,9 @@ export class MemcurioAdapter {
         // a channel exists.
         const modelChannel = this.modelChannel();
         const usableChannel = modelChannel && typeof modelChannel.agent === "function" ? modelChannel : undefined;
-        const actionableNote = (note) => !note.applied && (usableChannel !== undefined || note.kind === "remember");
+        // A revoked note (B7) is never mergeable: counting it as work would keep the
+        // automatic trigger running no-op batches forever.
+        const actionableNote = (note) => !note.applied && (note.revokedAt ?? null) === null && (usableChannel !== undefined || note.kind === "remember");
         // R2-1: crash recovery must run BEFORE the destructive entry-side retention
         // prune. A pending generation's rollback side can still cite evidence this
         // prune would delete; the rollback then restores a dangling citation and
@@ -1385,6 +1463,18 @@ export class MemcurioAdapter {
             let cooldownMs;
             let exhausted = false;
             try {
+                // B3/B4 drain hook: refresh the MEMORY.md block mirror BEFORE the
+                // entry-side retention reads its keep-set (a fresh mirror is the
+                // preferred keep-set source and carries pinned/stale classification).
+                // Content-token gated, so a steady store pays one lenient handbook read
+                // per trigger and never re-parses; a backfill failure must not block the
+                // drain — the shared parser is the fallback and stays correct.
+                try {
+                    this.syncMemoryBlocksWithIndex(idx, "drain");
+                }
+                catch {
+                    // best effort: protection layer, not a drain precondition
+                }
                 // A1-extra: retention cleanup must not depend on a successful
                 // consolidation commit. Pruned-but-never-selected stage-1 rows are
                 // dead weight; without this, a consolidation that never succeeds (or

@@ -1,6 +1,16 @@
 /** Stable host-integration surface. Harness packages should import only here. */
 
-import { addAdHocNote, adHocNotesUsage, type AdHocNote } from "./core/adhoc.js";
+import {
+  addAdHocNote,
+  adHocNotesUsage,
+  listNotesExtended,
+  revokeNote as revokeNoteCore,
+  type AdHocNote,
+  type AdHocNotesUsage,
+  type AddAdHocNoteOptions,
+  type NoteRevokeResult,
+  type RevokeNoteOptions,
+} from "./core/adhoc.js";
 import { withWorkspaceWriteLease } from "./core/consolidate.js";
 import { Index } from "./core/db.js";
 import {
@@ -10,7 +20,14 @@ import {
   readRecoveryPending,
   resolveConflictBundle,
 } from "./core/generation.js";
-import type { ConflictResolution, ConflictResolveResult } from "./core/generation.js";
+import type { ConflictBundleInfo, ConflictResolution, ConflictResolveResult, RecoveryPendingState } from "./core/generation.js";
+import {
+  listSecurityEvents,
+  recordSecurityEvent,
+  securityLedgerSummary,
+  verifySecurityLedger,
+} from "./core/security-ledger.js";
+import type { SecurityEvent, SecurityLedgerSummary, SecurityLedgerVerification } from "./core/security-ledger.js";
 import { publishActivitySafely } from "./core/store-meta.js";
 import { appendLifecycleAudit, planStoreGc, readLifecycleAudit, restoreStore } from "./core/store-gc.js";
 import type { StoreGcPolicy } from "./core/store-gc.js";
@@ -19,7 +36,12 @@ import { ensureLayout, indexDb } from "./core/paths.js";
 import { listMemory, readMemory } from "./core/read.js";
 import { redactSecrets } from "./core/sanitize.js";
 import { registerMemoryUsage, resolveCitationUsage, searchMemory, usageRefsOfPlan } from "./core/search.js";
-import { status as memoryServiceStatus } from "./services/memory.js";
+import {
+  isPendingNote,
+  probeStoreAccess,
+  status as memoryServiceStatus,
+} from "./services/memory.js";
+import type { CapacityStatus, StoreAccess } from "./services/memory.js";
 
 /**
  * Crash-recovery surface.
@@ -105,7 +127,7 @@ export async function integrationSearch(
   root: string,
   query: string,
   topK = 10,
-  options: { trackUsage?: boolean; isPaused?: () => boolean } = {},
+  options: { trackUsage?: boolean; isPaused?: () => boolean; backend?: "lexical" | "fts5" } = {},
 ) {
   if (options.isPaused?.()) throw new Error("memcurio: memory is disabled for this workspace");
   return withIndex(root, async (index) => {
@@ -166,13 +188,141 @@ export async function integrationRemember(
   root: string,
   content: string,
   kind: AdHocNote["kind"] = "remember",
-  options: { isPaused?: () => boolean } = {},
+  options: AddAdHocNoteOptions = {},
 ) {
   if (options.isPaused?.()) throw new Error("memcurio: memory is disabled for this workspace");
   return withIndex(root, async () => addAdHocNote(root, content, kind, options));
 }
 
-export async function integrationStatus(root: string) {
+// B7 note provenance/revoke surface. Revocation is a tombstone (the note row and
+// its file are kept, only revoked_at is set) and is allowed for never-applied
+// notes only: an applied note is already part of derived memory and must be
+// removed through the forget/purge path, which the result's suggestedActions
+// points at. Both functions are re-exported here so hosts never import core/.
+export { listNotesExtended };
+export type {
+  AdHocNoteExtended,
+  NoteRevokeReason,
+  NoteRevokeResult,
+  RevokeNoteOptions,
+} from "./core/adhoc.js";
+
+/** Host-facing note revocation (B7) with security-ledger evidence.
+ *
+ * Thin wrapper over the core tombstone writer: the core already audits
+ * `notes.revoked` / `notes.revoke_rejected` in the bounded audit table, this
+ * wrapper mirrors the decision into the hash-chained ledger (G4) so the record
+ * of a revocation — or of a refused attempt to un-merge applied memory — is not
+ * erasable by read-traffic audit pruning. An applied note is never revoked:
+ * the result points the operator at the forget/purge path instead. */
+export async function revokeNote(
+  root: string,
+  id: string,
+  options: RevokeNoteOptions & { actor?: string } = {},
+): Promise<NoteRevokeResult> {
+  const result = await revokeNoteCore(root, id, { reason: options.reason, isPaused: options.isPaused });
+  const actor = typeof options.actor === "string" && options.actor.trim() !== "" ? options.actor.trim() : "operator";
+  const evidence = `reason=${options.reason ?? "-"}; actor=${actor}`;
+  if (result.revoked) {
+    recordSecurityEvent(root, {
+      action: "notes.revoked",
+      ns: result.filename ?? result.id,
+      detail: `id=${result.id}; ${evidence}`,
+    });
+  } else if (result.reason === "applied") {
+    // Un-merging committed memory through a note tombstone is not a legal
+    // operation; a refused attempt is security-relevant evidence.
+    recordSecurityEvent(root, {
+      action: "notes.revoke_rejected",
+      ns: result.filename ?? result.id,
+      detail: `id=${result.id}; code=applied; ${evidence}`,
+    });
+  }
+  return result;
+}
+
+/** Alias with the integration-prefix naming used by the other host surfaces. */
+export const integrationRevokeNote = revokeNote;
+
+// Security ledger (G4): append-only, hash-chained evidence for restore/purge/
+// recovery/approval decisions. Exported on the stable host surface so an
+// operator tool never has to import core/.
+export { listSecurityEvents, recordSecurityEvent, securityLedgerSummary, verifySecurityLedger };
+export type { SecurityEvent, SecurityLedgerSummary, SecurityLedgerVerification };
+/** Pending-note predicate shared by every face (never applied AND not revoked). */
+export { isPendingNote };
+/** Store read/write access probe used by `integrationStatus`. */
+export { probeStoreAccess };
+export type { StoreAccess };
+
+/** Shape shared by the healthy and the degraded status answer: every field a
+ *  consumer may touch is always present, so a store problem degrades VALUES
+ *  instead of changing the schema (R2-P5). */
+interface IntegrationStatusResult {
+  root: string;
+  stage1: { pending: number; selected: number; deleted: number };
+  notes: { total: number; pending: number; deferred: number };
+  notesQuota: AdHocNotesUsage;
+  extraction: { pending: number; processing: number; blocked: number; dead: number };
+  consolidation: {
+    last: string | null;
+    failed: string | null;
+    attempts: number;
+    retryAt: string | null;
+    lastErrorKind: string | null;
+    paused: boolean;
+    blocked: boolean;
+    deferredNotes: number;
+    repairHint?: string;
+  };
+  recovery: {
+    pending: RecoveryPendingState | { stage: "unknown" } | null;
+    degraded: boolean;
+    generation: { id?: string; seq: number };
+    conflicts: ConflictBundleInfo[];
+  };
+  capacity?: CapacityStatus;
+  auditCount: number;
+  /** R2-P5: read/write access of the store this status was measured from. */
+  store: StoreAccess;
+  /** G4: hash-chained security ledger summary (count / last / chainOk). */
+  securityLedger: SecurityLedgerSummary;
+}
+
+/** Degraded answer: the SQLite half reports zeroes, the filesystem-measured
+ *  half (notes quota, capacity) and the ledger summary stay real. */
+function emptyIntegrationStatus(
+  root: string,
+  store: StoreAccess,
+  notesQuota: AdHocNotesUsage,
+  securityLedger: SecurityLedgerSummary,
+  capacity: CapacityStatus | undefined,
+): IntegrationStatusResult {
+  return {
+    root,
+    stage1: { pending: 0, selected: 0, deleted: 0 },
+    notes: { total: 0, pending: 0, deferred: 0 },
+    notesQuota,
+    extraction: { pending: 0, processing: 0, blocked: 0, dead: 0 },
+    consolidation: {
+      last: null,
+      failed: null,
+      attempts: 0,
+      retryAt: null,
+      lastErrorKind: null,
+      paused: false,
+      blocked: false,
+      deferredNotes: 0,
+    },
+    recovery: { pending: null, degraded: false, generation: { seq: 0 }, conflicts: [] },
+    ...(capacity === undefined ? {} : { capacity }),
+    auditCount: 0,
+    store,
+    securityLedger,
+  };
+}
+
+export async function integrationStatus(root: string): Promise<IntegrationStatusResult> {
   // A12/A13 + R2-3: capacity and the deferred note count must be visible on
   // the model-facing status tool, not only inside the workbench service the
   // API never called. Read them from the SAME service the workbench uses so
@@ -181,67 +331,100 @@ export async function integrationStatus(root: string) {
   // the tool.
   const serviceFace = await memoryServiceStatus(root).catch(() => undefined);
   const deferredNotes = serviceFace?.notes.deferred ?? 0;
-  return withIndex(root, (index) => {
-    const stage1 = index.stageList();
-    const notes = index.noteList();
-    const jobs = index.extractionList();
-    const lastErrorKind = index.metaGet("consolidation_auto_kind") ?? null;
-    // A parked capacity/recovery attempt means automatic consolidation cannot
-    // converge; surface it next to the deferred counter (R1T-4/R2-3).
-    const blocked = serviceFace?.consolidation.blocked ?? (lastErrorKind === "capacity" || lastErrorKind === "recovery");
-    return {
+  const notesQuota = serviceFace?.notesQuota ?? adHocNotesUsage(root);
+  const securityLedger = securityLedgerSummary(root);
+  const store = serviceFace?.store ?? probeStoreAccess(root);
+  // R2-P5: an unwritable/structurally broken store used to throw out of every
+  // read surface (the model's memory_status call included). Answer with an
+  // explicit marker instead; reads are read-only augmentation, not a reason to
+  // fail the step.
+  if (!store.readable || store.degraded) {
+    return emptyIntegrationStatus(root, store, notesQuota, securityLedger, serviceFace?.capacity);
+  }
+  try {
+    return await withIndex(root, (index) => {
+      const stage1 = index.stageList();
+      const notes = index.noteList();
+      const jobs = index.extractionList();
+      const lastErrorKind = index.metaGet("consolidation_auto_kind") ?? null;
+      // A parked capacity/recovery attempt means automatic consolidation cannot
+      // converge; surface it next to the deferred counter (R1T-4/R2-3).
+      const blocked = serviceFace?.consolidation.blocked ?? (lastErrorKind === "capacity" || lastErrorKind === "recovery");
+      return {
+        root,
+        stage1: {
+          pending: stage1.filter((row) => row.status === "pending").length,
+          selected: stage1.filter((row) => row.status === "selected").length,
+          deleted: stage1.filter((row) => row.status === "deleted").length,
+        },
+        // A revoked note is never mergeable, so it is neither pending nor part
+        // of what the model sees as outstanding work (B7). One predicate is
+        // shared with the workbench service so the two counts cannot drift.
+        notes: {
+          total: notes.length,
+          pending: notes.filter(isPendingNote).length,
+          deferred: deferredNotes,
+        },
+        // R3-S2: the notes-directory hard quota is part of the model-facing
+        // status too, not only of the write path's refusal: a store close to
+        // the cap must be visible before a remember fails (core audits
+        // "adhoc.quota").
+        notesQuota,
+        extraction: {
+          pending: jobs.filter((job) => job.status === "pending").length,
+          processing: jobs.filter((job) => job.status === "processing").length,
+          blocked: jobs.filter((job) => job.status === "blocked").length,
+          dead: jobs.filter((job) => job.status === "dead").length,
+        },
+        consolidation: {
+          last: index.metaGet("consolidation_auto_last") ?? null,
+          failed: index.metaGet("consolidation_auto_failed") ?? null,
+          attempts: (() => {
+            const parsed = Number.parseInt(index.metaGet("consolidation_auto_attempts") ?? "0", 10);
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+          })(),
+          retryAt: index.metaGet("consolidation_auto_retry_at") ?? null,
+          lastErrorKind,
+          paused: index.metaGet("consolidation_auto_exhausted") === "1",
+          blocked,
+          deferredNotes,
+          // R2-P2: when the automatic trigger is parked on an over-hard
+          // handbook the service exposes the one-line repair hint the operator
+          // (or model) needs; forward it without inventing a second source of
+          // truth.
+          ...(serviceFace?.consolidation.repairHint === undefined
+            ? {}
+            : { repairHint: serviceFace.consolidation.repairHint }),
+        },
+        // Crash-recovery surface: while recovery is pending every read path is
+        // degraded, and each parked conflict bundle blocks further generation
+        // commits until an operator resolves it (review P1-1/P1-3).
+        recovery: {
+          pending: isRecoveryPending(root) ? (readRecoveryPending(root) ?? { stage: "unknown" as const }) : null,
+          degraded: hasPendingRecovery(root),
+          generation: index.consolidationGeneration(),
+          conflicts: inspectConflictBundles(root),
+        },
+        // MB numbers, not just a boolean: "over the soft cap" is a warning,
+        // "over the hard cap" is why a remember was deferred. Present only when
+        // the handbook could be measured.
+        ...(serviceFace === undefined ? {} : { capacity: serviceFace.capacity }),
+        auditCount: index.auditCount(),
+        store,
+        securityLedger,
+      };
+    });
+  } catch (err) {
+    // A store whose database cannot be opened (read-only root, corrupt/locked
+    // file, index.sqlite replaced by a directory) still gets a shaped answer.
+    return emptyIntegrationStatus(
       root,
-      stage1: {
-        pending: stage1.filter((row) => row.status === "pending").length,
-        selected: stage1.filter((row) => row.status === "selected").length,
-        deleted: stage1.filter((row) => row.status === "deleted").length,
-      },
-      notes: { total: notes.length, pending: notes.filter((note) => !note.applied).length, deferred: deferredNotes },
-      // R3-S2: the notes-directory hard quota is part of the model-facing
-      // status too, not only of the write path's refusal: a store close to the
-      // cap must be visible before a remember fails (core audits "adhoc.quota").
-      notesQuota: adHocNotesUsage(root),
-      extraction: {
-        pending: jobs.filter((job) => job.status === "pending").length,
-        processing: jobs.filter((job) => job.status === "processing").length,
-        blocked: jobs.filter((job) => job.status === "blocked").length,
-        dead: jobs.filter((job) => job.status === "dead").length,
-      },
-      consolidation: {
-        last: index.metaGet("consolidation_auto_last") ?? null,
-        failed: index.metaGet("consolidation_auto_failed") ?? null,
-        attempts: (() => {
-          const parsed = Number.parseInt(index.metaGet("consolidation_auto_attempts") ?? "0", 10);
-          return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-        })(),
-        retryAt: index.metaGet("consolidation_auto_retry_at") ?? null,
-        lastErrorKind,
-        paused: index.metaGet("consolidation_auto_exhausted") === "1",
-        blocked,
-        deferredNotes,
-        // R2-P2: when the automatic trigger is parked on an over-hard handbook
-        // the service exposes the one-line repair hint the operator (or model)
-        // needs; forward it without inventing a second source of truth.
-        ...(serviceFace?.consolidation.repairHint === undefined
-          ? {}
-          : { repairHint: serviceFace.consolidation.repairHint }),
-      },
-      // Crash-recovery surface: while recovery is pending every read path is
-      // degraded, and each parked conflict bundle blocks further generation
-      // commits until an operator resolves it (review P1-1/P1-3).
-      recovery: {
-        pending: isRecoveryPending(root) ? (readRecoveryPending(root) ?? { stage: "unknown" as const }) : null,
-        degraded: hasPendingRecovery(root),
-        generation: index.consolidationGeneration(),
-        conflicts: inspectConflictBundles(root),
-      },
-      // MB numbers, not just a boolean: "over the soft cap" is a warning, "over
-      // the hard cap" is why a remember was deferred. Present only when the
-      // handbook could be measured.
-      ...(serviceFace === undefined ? {} : { capacity: serviceFace.capacity }),
-      auditCount: index.auditCount(),
-    };
-  });
+      { ...store, degraded: true, reason: `store database is unavailable: ${String(err)}` },
+      notesQuota,
+      securityLedgerSummary(root),
+      serviceFace?.capacity,
+    );
+  }
 }
 
 /** Operator convergence of ONE parked conflict bundle (review R1R-2/R2-2).

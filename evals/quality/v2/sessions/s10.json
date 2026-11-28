@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s10",
+  "topic": "recovery-review",
+  "source": {
+    "sha256": "e87cd5cdc6a0752ad10bfa7624b3af2b77dd90a51dc877c49d3dbb33ff333df1",
+    "bytes": 766127,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-27T15:35:06.043Z"
+  },
+  "stats": {
+    "userTurns": 6,
+    "assistantTurns": 1,
+    "injectedTurnsDropped": 5,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 48
+  },
+  "lines": [
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "读取 <workspace>/.scratch/reviews/round1/prompts/common.md 与 <workspace>/.scratch/reviews/round1/prompts/recovery.md，按其中要求做只读评审并输出报告。",
+      "redacted": true
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "Verdict：PASS WITH CHANGES（无 P0，4 项 P1）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "failure",
+      "text": "S1/S3/S4/S5 主链已闭合，T1–T4/T11/T12 是真实 SIGKILL/跨进程用例；但仍有 1 个未覆盖的 crash 窗口会把 store 永久置为 degraded，冲突泊位无收敛路径，失败路径的“立即回滚”实际是 no-op，restore 会跟随 symlink 写到别的文件。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "复跑指定 6 个测试文件：<home>/.bun/bin/bun test … → 140 pass / 0 fail（log：.scratch/reviews/round1/r1-recovery/test-run.log）。",
+      "redacted": true
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "工作树 git status --short 为空，未改 tracked 文件。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "以 HEAD 源码为准；增量 2 的 prune/retention 只在它与 recovery 交互处核对。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "failure",
+      "text": "seq/owner/marker：stale 代只隔离不写；marker=id 但 seq 不符→隔离；phase=committed 无 DB marker 不 forward；legacy v1 走认证分支；同 seq 异 id 非阻塞隔离（src/core/generation.ts:989-1029",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "content guard：applyTarget 在每 target 文件锁内 lstat+哈希，current∉{before,after} 时原子泊位并把 manifest 移出恢复集；symlink/目录/超大文件一律不跟随（src/core/generation.ts:607-639",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "lease fencing：apply 每 target 前 fence+renew；recovery 对 live owner 一律 skip；lease 过期才可抢占（generation.ts:654,982-988、consolidate.ts:2357-2366、db.ts:1487-1493；T11 覆盖）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "读面降级：marker 存在时 inject 返回空、read 返回占位、search 返回 0 hit 且审计；恢复成功后 marker 自动清除（inject.ts:48、read.ts:162-170、search.ts:374-378；tests/recovery.test.ts:113-134）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "failure",
+      "text": "restore 主干：CAS(store/rel/source/current)+confirm、history 环（5 份/同毫秒进位/保护进行中源条目）、lease 内重算 blockers+provenance、写后回读 sha 失败回滚、审计齐全（src/core/restore.ts:964-1072；restore.test.ts 全绿）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "提交序：先 recovery，DB 事务内发 (generation,seq) 双 marker，apply 先于事务，COMMIT 后才 mark+discard（consolidate.ts:2624-2637,2968-2993、purge.ts:149-160,269-291）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "未认证的 committed manifest 会把 store 永久降级（syncArtifacts 窗口）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "syncArtifacts 无 DB 事务，却在 apply 后调用 markGenerationCommitted（consolidate.ts:686-688）",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "探针 A 复现：抛 RecoveryPendingError，marker 常驻，第二遍仍 pending。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "修法：syncArtifacts 不要 mark committed（apply 后直接 discard，崩溃=prepared→回滚，artifact 可再生），或给 manifest 加“非 DB 认证”字段仅对提交路径生效。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "需新增测试：新增 crash point \"after-mark\" + SIGKILL 覆盖该窗口并断言收敛。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "commit 路径 apply 中途遇手改→quarantineGeneration 只保留 current+staged+manifest（generation.ts:522-575），已写的 after 侧 target 不回滚",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "探针 D：两 target 中第二个被手改后，memory_summary.md 已是未提交新值、before 副本只在 bundle 里；clear 后 marker 清除、summary 仍是新值、无 manifest。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "代码 TODO 承认无 operator CLI（generation.ts:878-882），docs 无解决步骤。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "修法：提供 operator CLI/API（list→rollback-to-before 或 accept-current，落审计），resolution 时用 manifest 补完剩余侧。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "需新增测试：mid-apply 冲突→resolve→两侧收敛（现测试只在“未应用任何 target”时 clear，tests/recovery.test.ts:228-249）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "failure",
+      "text": "失败路径的“立即回滚”是空操作，且测试用非真实 options 掩盖。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "generationRecoveryOptions 的 isLeaseLive 判 consolidationLeaseOwner()===owner（consolidate.ts:2339-2346），catch 内 recovery 时本进程仍持 lease，故自己的 manifest 一律 skip（generation.ts:982-988）",
+      "redacted": false
+    }
+  ]
+}

@@ -15,6 +15,9 @@
  *   bun scripts/memcurio-restore.ts conflicts list --root <store> [--json]
  *   bun scripts/memcurio-restore.ts conflicts resolve --root <store> --id <bundle-id> \
  *       --resolution rollback-to-before|accept-current [--actor ops] [--json]
+ *   bun scripts/memcurio-restore.ts notes list --root <store> [--json]
+ *   bun scripts/memcurio-restore.ts notes revoke --root <store> --id <note-id> \
+ *       [--reason <text>] [--actor ops] [--json]
  *
  * Restored bytes are fail-closed on the injection scan (R3-G5): a history
  * source that matches an injection pattern is refused unless the operator
@@ -30,7 +33,7 @@
  *
  * Exit codes: 0 success, 1 refused/failed, 2 usage error.
  */
-import { integrationResolveConflict, inspectConflictBundles } from "../src/api.js";
+import { integrationResolveConflict, inspectConflictBundles, listNotesExtended, revokeNote } from "../src/api.js";
 import { rootDir } from "../src/core/paths.js";
 import {
   RESTORE_RELS,
@@ -40,7 +43,7 @@ import {
   planRestore,
 } from "../src/core/restore.js";
 import type { RestoreHistoryEntry, RestorePlan, RestoreRel, RestoreResult } from "../src/core/restore.js";
-import type { ConflictBundleInfo, ConflictResolution, ConflictResolveResult } from "../src/api.js";
+import type { AdHocNoteExtended, ConflictBundleInfo, ConflictResolution, ConflictResolveResult, NoteRevokeResult } from "../src/api.js";
 
 const USAGE = [
   "usage: bun scripts/memcurio-restore.ts <command> [options]",
@@ -51,13 +54,18 @@ const USAGE = [
   "  apply   run the plan under the workspace write lease (requires --confirm)",
   "  conflicts list     list parked generation-conflict bundles",
   "  conflicts resolve  converge one bundle to its legal side (--id + --resolution)",
+  "  notes list         list ad-hoc notes with provenance/revoke state",
+  "  notes revoke       tombstone ONE never-applied note (--id); an applied note",
+  "                     is already merged memory and is refused (use forget/purge)",
   "",
   "options:",
   "  --root <dir>        store root (default: $MEMCURIO_ROOT or ~/.memcurio)",
   "  --rel <file>        MEMORY.md | memory_summary.md (required for plan/apply)",
   "  --source <name>     \"latest\" or a state/history entry name (default: latest)",
   "  --confirm <sha12>   current file sha256 prefix printed by plan (required for apply)",
-  "  --id <bundle>       conflict bundle id (required for conflicts resolve)",
+  "  --id <value>        conflict bundle id (conflicts resolve) or note id",
+  "                      (notes revoke)",
+  "  --reason <text>     operator reason recorded with a note revocation",
   "  --resolution <value>",
   "                      rollback-to-before | accept-current (required; the",
   "                      committed SQLite marker decides which one is legal)",
@@ -72,7 +80,14 @@ const USAGE = [
 
 class UsageError extends Error {}
 
-type CliCommand = "list" | "plan" | "apply" | "conflicts.list" | "conflicts.resolve";
+type CliCommand =
+  | "list"
+  | "plan"
+  | "apply"
+  | "conflicts.list"
+  | "conflicts.resolve"
+  | "notes.list"
+  | "notes.revoke";
 
 interface CliArgs {
   command: CliCommand;
@@ -83,6 +98,10 @@ interface CliArgs {
   id?: string;
   resolution?: ConflictResolution;
   actor?: string;
+  /** Note id for `notes revoke` (a bare --id is command-scoped). */
+  noteId?: string;
+  /** Operator reason recorded with a note revocation. */
+  reason?: string;
   dryRun: boolean;
   allowDegraded: boolean;
   /** R3-G5: write history bytes that trip the injection scan (fail-closed by
@@ -117,17 +136,21 @@ function parseCommand(positionals: readonly string[]): CliCommand {
   if (first === undefined) {
     throw new UsageError("missing command");
   }
-  if (first === "conflicts") {
+  if (first === "conflicts" || first === "notes") {
     const second = positionals[1];
-    if (second === "list" || second === "resolve") {
+    if (second === "list" || second === "resolve" || second === "revoke") {
       if (positionals.length > 2) {
         throw new UsageError(`unexpected argument: ${positionals[2] ?? ""}`);
       }
-      return second === "list" ? "conflicts.list" : "conflicts.resolve";
+      const allowed = first === "notes" ? second !== "resolve" : second !== "revoke";
+      if (!allowed) {
+        throw new UsageError(`unknown ${first} subcommand: ${second}`);
+      }
+      return `${first}.${second}` as CliCommand;
     }
     throw new UsageError(second === undefined
-      ? "conflicts requires a subcommand (list or resolve)"
-      : `unknown conflicts subcommand: ${second}`);
+      ? `${first} requires a subcommand (${first === "notes" ? "list or revoke" : "list or resolve"})`
+      : `unknown ${first} subcommand: ${second}`);
   }
   if (first === "list" || first === "plan" || first === "apply") {
     if (positionals.length > 1) {
@@ -157,6 +180,7 @@ function parseArgs(argv: string[]): CliArgs {
   let id: string | undefined;
   let resolution: string | undefined;
   let actor: string | undefined;
+  let reason: string | undefined;
   let dryRun = false;
   let allowDegraded = false;
   let allowUnsafe = false;
@@ -192,6 +216,10 @@ function parseArgs(argv: string[]): CliArgs {
     }
     if (arg === "--actor") {
       actor = takeValue(argv, ++index, "--actor");
+      continue;
+    }
+    if (arg === "--reason") {
+      reason = takeValue(argv, ++index, "--reason");
       continue;
     }
     if (arg === "--dry-run") {
@@ -234,6 +262,12 @@ function parseArgs(argv: string[]): CliArgs {
   if (actor !== undefined) {
     args.actor = actor;
   }
+  if (reason !== undefined) {
+    if (command !== "notes.revoke") {
+      throw new UsageError("--reason is only valid for notes revoke");
+    }
+    args.reason = reason;
+  }
   if ((command === "plan" || command === "apply") && args.rel === undefined) {
     throw new UsageError("--rel is required for plan/apply");
   }
@@ -251,8 +285,16 @@ function parseArgs(argv: string[]): CliArgs {
     }
     args.id = id;
     args.resolution = assertResolution(resolution);
+  } else if (command === "notes.revoke") {
+    if (id === undefined) {
+      throw new UsageError("--id is required for notes revoke");
+    }
+    if (resolution !== undefined) {
+      throw new UsageError("--resolution is only valid for conflicts resolve");
+    }
+    args.noteId = id;
   } else if (id !== undefined || resolution !== undefined) {
-    throw new UsageError("--id/--resolution are only valid for conflicts resolve");
+    throw new UsageError("--id/--resolution are only valid for conflicts resolve or notes revoke");
   }
   return args;
 }
@@ -381,6 +423,43 @@ function printConflictResolve(result: ConflictResolveResult): void {
   console.log(`  unchanged   ${result.unchanged.length ? result.unchanged.join(", ") : "none"}`);
 }
 
+function formatNote(entry: AdHocNoteExtended): string {
+  const applied = entry.applied ? "applied" : "pending";
+  const revoked = entry.revokedAt === null ? "no" : `yes(${entry.revokedAt})`;
+  const file = entry.fileExists
+    ? `${entry.filename} (${String(entry.fileBytes ?? 0)} B)`
+    : `${entry.filename} (file missing)`;
+  return `${entry.id}  ${entry.kind}  ${applied}  revoked=${revoked}  ${file}  session=${entry.sessionId ?? "-"}  origin=${entry.origin ?? "-"}`;
+}
+
+function printNotes(entries: readonly AdHocNoteExtended[]): void {
+  if (!entries.length) {
+    console.log("no ad-hoc notes");
+    return;
+  }
+  console.log(`ad-hoc notes (${String(entries.length)}):`);
+  for (const entry of entries) {
+    console.log(`  ${formatNote(entry)}`);
+  }
+}
+
+function printNoteRevoke(result: NoteRevokeResult): void {
+  if (result.revoked) {
+    console.log("note revoked (tombstone; file and row are kept, consolidation will never merge it)");
+    console.log(`  id          ${result.id}`);
+    console.log(`  file        ${result.filename ?? "-"}`);
+    console.log("  next        the note is excluded from pending work; forget/purge owns derived memory");
+    return;
+  }
+  if (result.reason === "applied") {
+    console.error(`note revocation refused (applied): ${result.id} is already merged into memory`);
+    console.error("  use the memory write path instead: a forget note rewrites derived memory, purge removes the rollout");
+    console.error(`  suggested   ${(result.suggestedActions ?? ["forget", "purge"]).join(" / ")}`);
+    return;
+  }
+  console.error(`note revocation refused (${result.reason ?? "unknown"}): ${result.id}`);
+}
+
 function printError(error: RestoreError, json: boolean): void {
   if (json) {
     console.log(JSON.stringify({ ok: false, code: error.code, message: error.message, details: error.details }, null, 2));
@@ -445,6 +524,45 @@ async function main(argv: string[]): Promise<number> {
         console.error(`conflict resolution failed: ${err instanceof Error ? err.message : String(err)}`);
         return 1;
       }
+    }
+    if (args.command === "notes.list") {
+      let notes: AdHocNoteExtended[];
+      try {
+        notes = await listNotesExtended(args.root);
+      } catch (err) {
+        console.error(`cannot list ad-hoc notes: ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+      if (args.json) {
+        console.log(JSON.stringify(notes, null, 2));
+      } else {
+        printNotes(notes);
+      }
+      return 0;
+    }
+    if (args.command === "notes.revoke") {
+      if (args.noteId === undefined) {
+        throw new UsageError("--id is required for notes revoke");
+      }
+      let result: NoteRevokeResult;
+      try {
+        result = await revokeNote(args.root, args.noteId, {
+          ...(args.reason === undefined ? {} : { reason: args.reason }),
+          // Recorded in the security ledger, not used as an authority.
+          ...(args.actor === undefined ? {} : { actor: args.actor }),
+        });
+      } catch (err) {
+        console.error(`note revocation failed: ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+      if (args.json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        printNoteRevoke(result);
+      }
+      // A refused revocation (applied / not_found / already_revoked) is an
+      // operator error, not a crash: exit 1 so scripts can gate on it.
+      return result.revoked ? 0 : 1;
     }
     if (args.command === "list") {
       const entries = listRestoreHistory(args.root, args.rel);

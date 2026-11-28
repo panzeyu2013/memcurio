@@ -16,6 +16,7 @@ import { basename } from "node:path";
 
 import { DEFAULT_CONFIG, loadConfig, pipelineConfig } from "../core/config.js";
 import { AUTO_CONSOLIDATE_COOLDOWN_MS } from "../engine.js";
+import type { AdHocNotesUsage } from "../core/adhoc.js";
 import type { CapacityStatus, ReadResult } from "./memory.js";
 import { list as memoryList, read as memoryRead, status as memoryStatus } from "./memory.js";
 import { staticParts } from "./inject.js";
@@ -110,6 +111,10 @@ export interface WorkbenchSnapshot {
    *  memory_status tool reports). Absent when the workspace cannot be
    *  measured; readers never refuse on these numbers (the write gates do). */
   capacity?: CapacityStatus;
+  /** R3-S2/R3-D8: the notes-directory hard quota, projected from the same
+   *  measurement the model-facing status reports (files/bytes/max/overQuota).
+   *  Absent only when the store's state face could not be measured at all. */
+  notesQuota?: AdHocNotesUsage;
   usage: SnapshotUsage;
   receipts: SnapshotReceipt[];
   settings: SnapshotSettings;
@@ -325,6 +330,7 @@ export async function buildSnapshot(options: BuildSnapshotOptions): Promise<Work
         }
       : null,
     ...(memoryStatusFace === undefined ? {} : { capacity: memoryStatusFace.capacity }),
+    ...(memoryStatusFace === undefined ? {} : { notesQuota: memoryStatusFace.notesQuota }),
     usage,
     receipts: auditRows.map((row, index) => {
       const failedAction = /(?:^|[._])(failed|rejected|skip)/.test(row.action) || /error|failed/i.test(row.detail);

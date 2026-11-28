@@ -24,6 +24,7 @@
  * implementation would let the keep-set and the validator disagree about
  * which rollouts a block actually cites.
  */
+import { createHash } from "node:crypto";
 import { estimateTokens } from "./budget.js";
 import { utf8ByteLength } from "./utf8.js";
 /** MEMORY.md soft ceiling (advisory). */
@@ -117,6 +118,78 @@ export function parseMemoryGroups(content, opts = {}) {
 /** Filenames of every rollout summary cited by a MEMORY.md handbook. */
 export function parseCitedRolloutFilenames(content) {
     return parseMemoryGroups(content).citedFilenames;
+}
+// ------------------------------------------------- MEMORY.md blocks (schema v12)
+// Track B/B4: the handbook's Task Groups are mirrored into memory_blocks +
+// memory_block_sources so the retention keep-set, the pinned-source guarantee
+// and provenance checks can be answered from a table instead of re-parsing
+// MEMORY.md on every destructive path. The PARSER stays here (pure, same file as
+// the citation grammar); persistence lives in db.ts and the orchestration in
+// engine.ts. Sharing parseMemoryGroups is the point: a second block parser
+// would let the table protect a different set of rollouts than the validator
+// accepts (the R3-O1 drift class).
+/** Stable identity of one Task Group block: sha256 of its trimmed header,
+ *  truncated to 16 hex chars. The header is the block's identity in the
+ *  handbook: renaming a block creates a new block (the old one is soft-deleted
+ *  with its sources intact), while edits INSIDE the block keep the identity and
+ *  only change its content hash (last_reinforced_at). */
+export function memoryBlockId(header) {
+    return createHash("sha256").update(header.trim()).digest("hex").slice(0, 16);
+}
+const BLOCK_PIN_RE = /^\s*pinned:\s*(.*)$/i;
+const BLOCK_STALE_RE = /^\s*stale:\s*(.*)$/i;
+/** Values that mean "not set" for the boolean-looking header flags. */
+const HEADER_FALSE_VALUES = new Set(["false", "0", "no", "off", "none"]);
+/** Parse the header paragraph flags of ONE block (see {@link MemoryBlockFlags}). */
+export function parseBlockHeaderFlags(group) {
+    const lines = group.text.split("\n");
+    let pinnedBy;
+    let stale = false;
+    for (let index = 1; index < lines.length; index += 1) {
+        const line = lines[index] ?? "";
+        // The header paragraph is the run of non-blank lines right under the Task
+        // Group header; body facts live after the first blank line and never set
+        // retention flags.
+        if (line.trim() === "") {
+            break;
+        }
+        const pin = BLOCK_PIN_RE.exec(line);
+        if (pin) {
+            const value = (pin[1] ?? "").trim();
+            if (!HEADER_FALSE_VALUES.has(value.toLowerCase())) {
+                pinnedBy = value || "user";
+            }
+            continue;
+        }
+        const staleMatch = BLOCK_STALE_RE.exec(line);
+        if (staleMatch) {
+            const value = (staleMatch[1] ?? "").trim().toLowerCase();
+            stale = value !== "" && !HEADER_FALSE_VALUES.has(value);
+        }
+    }
+    return {
+        pinned: pinnedBy !== undefined,
+        ...(pinnedBy === undefined ? {} : { pinnedBy }),
+        stale,
+    };
+}
+/** Parse every Task Group block of a handbook into backfill drafts. The ad-hoc
+ *  group is included like any other block (it simply has no citations and is
+ *  exempt from provenance duty elsewhere). */
+export function parseMemoryBlocks(content, opts = {}) {
+    return parseMemoryGroups(content, opts).groups.map((group) => ({
+        blockId: memoryBlockId(group.header),
+        taskGroup: group.header,
+        contentHash: createHash("sha256").update(group.text).digest("hex"),
+        citations: [...group.citations],
+        ...parseBlockHeaderFlags(group),
+    }));
+}
+/** Content token that drives the block-table backfill: sha256 of the raw
+ *  handbook text. Equal token means memory_blocks/sources already mirror the
+ *  file and no rebuild is needed (meta key `memory_blocks_content_hash`). */
+export function memoryBlocksToken(content) {
+    return createHash("sha256").update(content).digest("hex");
 }
 function groupLimits(group) {
     return group.adhoc

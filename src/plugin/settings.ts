@@ -29,6 +29,8 @@ import type { Context, Volatile } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import type {} from "@deepseek-ai/dsh-settings";
 
+import type { SearchBackendKind } from "../core/search-backend.js";
+
 import { normalizeWorkspaceOverrides, type WorkspaceOverrides } from "./workspace-policy.js";
 
 /** Settings namespace: the profile entry id carried by this package's patch. */
@@ -51,7 +53,14 @@ export interface MemcurioSettings {
   writeApproval: WriteApprovalMode;
   /** A11 subagent extraction policy (rendered by the settings panel). */
   subagentExtraction: SubagentExtractionMode;
+  /** B5 retrieval backend: `lexical` is the reference full-scan path (the
+   *  default), `fts5` answers from the derived token index. */
+  searchBackend: SearchBackendMode;
 }
+
+/** B5 retrieval backend selection; the CLI/MCP tools stay on `lexical` unless
+ *  the operator opts into the index. */
+export type SearchBackendMode = SearchBackendKind;
 
 /** A10 write-approval cadence for memory notes. */
 export type WriteApprovalMode = "off" | "once-per-window" | "always";
@@ -103,6 +112,9 @@ export interface Config {
    *  never become rollout summaries. Static injection and the memory tools are
    *  unaffected. */
   subagentExtraction?: Volatile<SubagentExtractionMode> | SubagentExtractionMode;
+  /** B5 retrieval backend. Volatile like the other behavior switches: a
+   *  committed settings write applies to the next search without a remount. */
+  searchBackend?: Volatile<SearchBackendMode> | SearchBackendMode;
 }
 
 const entrySchema = Schema.object({
@@ -128,6 +140,8 @@ const entrySchema = Schema.object({
   // (review R2-6: they were schema-only and therefore uneditable).
   writeApproval: Schema.union(["off", "once-per-window", "always"] as const).default("once-per-window").volatile(),
   subagentExtraction: Schema.union(["keep", "skip"] as const).default("keep").volatile(),
+  // B5: retrieval backend; default lexical keeps the reference behavior.
+  searchBackend: Schema.union(["lexical", "fts5"] as const).default("lexical").volatile(),
 });
 
 /** The one settings schema: the Loader validates every write with it and the
@@ -190,6 +204,7 @@ export function settingsView(config: Config): MemcurioSettings {
     // mirror the schema; a malformed value falls back instead of leaking).
     writeApproval: writeApprovalMode(config),
     subagentExtraction: subagentExtractionMode(config),
+    searchBackend: searchBackendMode(config),
   };
 }
 
@@ -202,6 +217,12 @@ export function writeApprovalMode(config: Config): WriteApprovalMode {
 /** Live A11 subagent extraction policy (default keep). */
 export function subagentExtractionMode(config: Config): SubagentExtractionMode {
   return read(config.subagentExtraction) === "skip" ? "skip" : "keep";
+}
+
+/** Live B5 retrieval backend (default lexical). A malformed/stale value falls
+ *  back to the reference backend instead of failing every search. */
+export function searchBackendMode(config: Config): SearchBackendMode {
+  return read(config.searchBackend) === "fts5" ? "fts5" : "lexical";
 }
 
 /** Non-empty trimmed half of the worker route. */

@@ -25,6 +25,8 @@ const entrySchema = Schema.object({
     // (review R2-6: they were schema-only and therefore uneditable).
     writeApproval: Schema.union(["off", "once-per-window", "always"]).default("once-per-window").volatile(),
     subagentExtraction: Schema.union(["keep", "skip"]).default("keep").volatile(),
+    // B5: retrieval backend; default lexical keeps the reference behavior.
+    searchBackend: Schema.union(["lexical", "fts5"]).default("lexical").volatile(),
 });
 /** The one settings schema: the Loader validates every write with it and the
  *  settings service projects the volatile fields into the configuration form.
@@ -74,6 +76,7 @@ export function settingsView(config) {
         // mirror the schema; a malformed value falls back instead of leaking).
         writeApproval: writeApprovalMode(config),
         subagentExtraction: subagentExtractionMode(config),
+        searchBackend: searchBackendMode(config),
     };
 }
 /** Live A10 write-approval cadence (default once-per-window). */
@@ -84,6 +87,11 @@ export function writeApprovalMode(config) {
 /** Live A11 subagent extraction policy (default keep). */
 export function subagentExtractionMode(config) {
     return read(config.subagentExtraction) === "skip" ? "skip" : "keep";
+}
+/** Live B5 retrieval backend (default lexical). A malformed/stale value falls
+ *  back to the reference backend instead of failing every search. */
+export function searchBackendMode(config) {
+    return read(config.searchBackend) === "fts5" ? "fts5" : "lexical";
 }
 /** Non-empty trimmed half of the worker route. */
 function routeHalf(value) {
