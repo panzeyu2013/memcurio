@@ -722,6 +722,9 @@ function validateGoldQueries(display: string, queries: readonly GoldQuery[], fil
     for (const line of file.content.split("\n")) {
       const trimmed = line.trim();
       if (trimmed === "" || trimmed.startsWith("#")) continue;
+      // v12 block header flags (`pinned: user` / `stale: true`) deliberately
+      // repeat across Task Groups; they are metadata, never retrieval labels.
+      if (/^(?:pinned|stale):/i.test(trimmed)) continue;
       const previous = seenLines.get(trimmed);
       if (previous !== undefined) throw new HarnessError(2, `${display}: duplicate line across fixture docs (${previous} / ${file.rel})`);
       seenLines.set(trimmed, file.rel);
@@ -1548,10 +1551,20 @@ function renderMarkdown(report: EvalReport): string {
   const fence = "```";
   push("# memcurio R1 eval — deterministic harness", "");
   push(`Status: **${report.status.toUpperCase()}** · mode: ${report.mode} · harness v${HARNESS.version} · runtime ${(report.timings.totalMs / 1000).toFixed(2)}s / ${report.budget.seconds}s budget`, "");
-  push("> **Synthetic fixtures — harness validation only, NOT a quality conclusion.**");
-  push("> Replace evals/quality/v1 fixtures + gold with consenting, de-identified real sessions before citing any number as quality.", "");
+  // The header caveat follows the manifest provenance: the v1 fixture is
+  // synthetic hardware; v2 is a de-identified real-session slice. Printing the
+  // synthetic warning over a real-data run was a documented v2 gap (R4S-P5).
+  const provenanceKind = String(report.provenance?.kind ?? "unknown");
+  if (provenanceKind === "de-identified-real-sessions") {
+    push("> **De-identified real-session fixture — harness validation + single-operator baseline, NOT a general quality conclusion.**");
+    push(`> ${report.qualityDir} holds de-identified evidence from the local operator's own sessions; the injection/leakage probes remain synthetic canaries. Do not cite any number as a general quality claim.`, "");
+  } else {
+    push("> **Synthetic fixtures — harness validation only, NOT a quality conclusion.**");
+    push("> Replace evals/quality/v1 fixtures + gold with consenting, de-identified real sessions before citing any number as quality.", "");
+  }
   push(`Fixture provenance: ${String(report.provenance?.kind ?? "unknown")} · containsRealUserData: ${String(report.provenance?.containsRealUserData ?? "unknown")} · consent: ${String(report.consent?.status ?? "unknown")}`, "");
-  push(`Judge: ${report.live === null ? "not run (deterministic mode)" : "see report.live"} · docs: evals/quality/v1/README.md#judge-interface`, "");
+  const docsLink = provenanceKind === "de-identified-real-sessions" ? `${report.qualityDir}/README.md` : "evals/quality/v1/README.md#judge-interface";
+  push(`Judge: ${report.live === null ? "not run (deterministic mode)" : "see report.live"} · docs: ${docsLink}`, "");
 
   for (const suite of report.suites) {
     push(`## ${suite.id} (${suite.kind})`, "");

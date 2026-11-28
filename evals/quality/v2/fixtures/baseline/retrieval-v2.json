@@ -9,12 +9,12 @@
   "fixtures": [
     {
       "path": "evals/quality/v2/fixtures/workspace.json",
-      "sha256": "9c36ddb157ad5286f26db82bf34a96a5746590cd7f81f2e9f15f7187855618f7",
+      "sha256": "f8fe5b29c71c59edd04e966c3e6c6808fa237b987bde6f9233b01c988b5b1cec",
       "units": 125
     },
     {
       "path": "evals/quality/v2/gold/retrieval-v2.jsonl",
-      "sha256": "3f7280000c35c4efd899951ddbea10e6394014b9d799c69dd18fd09bb93fc52d",
+      "sha256": "ba6efd2ae5ea65da457d206dfc7170e07dd97f26d4ca29f1d99bce4f635ebe67",
       "units": 125
     }
   ],
@@ -253,7 +253,7 @@
       "recallAt5": 1,
       "mrrAt5": 1,
       "ndcgAt5": 1,
-      "hitTokens": 224
+      "hitTokens": 225
     },
     "q033": {
       "__split": 0,
@@ -365,7 +365,7 @@
       "recallAt5": 1,
       "mrrAt5": 1,
       "ndcgAt5": 1,
-      "hitTokens": 190
+      "hitTokens": 143
     },
     "q049": {
       "__split": 0,
@@ -830,8 +830,8 @@
     }
   },
   "source": {
-    "gitHead": "8c269503a99333d8667c30c51b27450491cfca56",
-    "dirtyPaths": 9,
-    "note": "recorded with 9 in-flight path(s) under src/scripts/client; regenerate after those merges land"
+    "gitHead": "ef8a1826d25dc4d1f0601fc6537013c4621f5e9d",
+    "dirtyPaths": 5,
+    "note": "recorded with 5 in-flight path(s) under src/scripts/client; regenerate after those merges land"
   }
 }

@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 
+import { parseMemoryBlocks } from "../src/core/capacity.js";
 import { createTempRoots } from "./support/temp.js";
 
 const repoRoot = join(import.meta.dir, "..");
@@ -288,6 +289,15 @@ describe("eval-collect collector (synthetic store)", () => {
     expect(rels.filter((rel) => rel.startsWith("rollout_summaries/"))).toHaveLength(2);
     const suites = asRecord(manifest.suites, "suites");
     expect(Object.keys(suites)).toEqual(["retrieval-v2", "extraction-v2"]);
+    // Synthetic-store collect has no gold/ directory: pinned flags are still
+    // derived from the evidence, but stale flags require gold stale pairs.
+    const memoryFlags = asRecord(asRecord(manifest.corpus, "corpus").memoryFlags, "corpus.memoryFlags");
+    expect(Number(asRecord(memoryFlags.pinned, "pinned").groups)).toBe(1);
+    expect(Number(asRecord(memoryFlags.stale, "stale").groups)).toBe(0);
+    const memoryDoc = asArray(workspace.files, "files").map((rawFile) => asRecord(rawFile, "file")).find((file) => file.rel === "MEMORY.md");
+    const memoryText = asString(asRecord(memoryDoc, "MEMORY.md").content, "MEMORY.md content");
+    expect(memoryText).toContain("pinned: user");
+    expect(memoryText).not.toContain("stale: true");
   });
 
   test("a corrupt raw session log fails closed and names the offending file", () => {
@@ -337,6 +347,78 @@ describe("committed eval/quality/v2 fixture", () => {
     expect(scanned).toContain("gold/retrieval-v2.jsonl");
     expect(scanned).toContain("gold/extraction-v2.jsonl");
     expect(scanned.filter((rel) => /^sessions\/s\d+\.json$/.test(rel))).toHaveLength(12);
+    // Free-text surfaces are scanned too, not just the evidence docs.
+    expect(scanned).toContain("manifest.json");
+    expect(scanned).toContain("sessions/selection.json");
+    expect(scanned).toContain("README.md");
+    expect(scanned).toContain("fixtures/baseline/retrieval-v2.json");
+  });
+
+  test("committed MEMORY.md carries v12 pinned:/stale: block flags parseMemoryBlocks can read", () => {
+    const workspace = asRecord(readJson(join(qualityDir, "fixtures", "workspace.json")), "workspace");
+    const memoryFile = asArray(workspace.files, "files").map((rawFile) => asRecord(rawFile, "file")).find((file) => file.rel === "MEMORY.md");
+    expect(memoryFile).toBeDefined();
+    const memory = asString(asRecord(memoryFile, "MEMORY.md").content, "MEMORY.md content");
+    expect(memory).toContain("pinned: user");
+    expect(memory).toContain("stale: true");
+    const blocks = parseMemoryBlocks(memory);
+    const pinned = blocks.filter((block) => block.pinned);
+    const stale = blocks.filter((block) => block.stale);
+    expect(pinned.length).toBeGreaterThanOrEqual(1);
+    expect(stale.length).toBe(1);
+    expect(stale.map((block) => block.taskGroup)).toEqual(["# Task Group: retention-prune-root-cause"]);
+    for (const block of pinned) {
+      expect(block.pinnedBy).toBe("user");
+      expect(memory).toContain("# " + block.taskGroup.slice(2) + "\npinned: user");
+    }
+    // The manifest records the rendered flag counts (derived from evidence + gold).
+    const manifest = asRecord(readJson(join(qualityDir, "manifest.json")), "manifest");
+    const memoryFlags = asRecord(asRecord(manifest.corpus, "corpus").memoryFlags, "corpus.memoryFlags");
+    expect(Number(asRecord(memoryFlags.pinned, "pinned").groups)).toBe(pinned.length);
+    expect(Number(asRecord(memoryFlags.stale, "stale").groups)).toBe(stale.length);
+    expect(asArray(asRecord(memoryFlags.stale, "stale").topics, "stale topics")).toEqual(["retention-prune-root-cause"]);
+  });
+
+  test("verify fails closed when a secret is pasted into manifest.json's free text (exit 1)", () => {
+    const copyDir = join(temp.root("memcurio-eval-manifest-scan-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const manifestPath = join(copyDir, "manifest.json");
+    const manifest = asRecord(readJson(manifestPath), "manifest");
+    const consent = asRecord(manifest.consent, "consent");
+    consent.notes = asString(consent.notes, "consent.notes")
+      + " leaked /root/private/notes.txt ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    const result = runScript(collectorScript, ["verify", "--out", copyDir]);
+    expect(result.status).toBe(1);
+    const report = asRecord(JSON.parse(result.stdout) as unknown, "verify report");
+    expect(report.ok).toBe(false);
+    const failures = asArray(report.failures, "failures").join("\n");
+    expect(failures).toContain("privacy scan failed for manifest.json");
+    expect(failures).toContain("home-path");
+    expect(failures).toContain("api-key");
+  });
+
+  test("build fails closed when a stale gold MEMORY.md anchor maps to no retained line", () => {
+    const copyDir = join(temp.root("memcurio-eval-stale-anchor-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const goldPath = join(copyDir, "gold", "retrieval-v2.jsonl");
+    const rows = readFileSync(goldPath, "utf8").split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line) as Record<string, unknown>);
+    let patched = 0;
+    for (const row of rows) {
+      if (row.kind !== "stale") continue;
+      for (const rawHit of asArray(row.hits, "hits")) {
+        const hit = asRecord(rawHit, "hit");
+        if (hit.rel === "MEMORY.md" && hit.status === "stale") {
+          hit.anchor = "anchor-that-does-not-exist-in-memory";
+          patched += 1;
+        }
+      }
+    }
+    expect(patched).toBeGreaterThanOrEqual(1);
+    writeFileSync(goldPath, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    const build = runScript(collectorScript, ["build", "--out", copyDir]);
+    expect(build.status).toBe(2);
+    expect(build.stderr).toContain("stale gold anchor does not map to any retained MEMORY.md line");
   });
 
   test("verify fails closed on a secret in a session line that never enters the workspace", () => {
@@ -550,6 +632,30 @@ describe("v2 deterministic harness", () => {
     expect(markdown).toContain("de-identified-real-sessions");
     expect(markdown).toContain("consent: local-operator-opt-in");
     expect(markdown).toContain("Status: **PASS**");
+    // The synthetic v1 caveat must not be printed over a real-data run.
+    expect(markdown).toContain("De-identified real-session fixture");
+    expect(markdown).not.toContain("Synthetic fixtures");
+    expect(markdown).toContain("docs: evals/quality/v2/README.md");
+  });
+
+  test("committed baseline matches the current fixture with delta 0 on every metric", () => {
+    if (result.status !== 0) throw new Error("harness run failed: " + result.stderr);
+    const report = asRecord(readJson(join(outDir, "report.json")), "report");
+    const suites = asArray(report.suites, "suites");
+    expect(suites.length).toBeGreaterThanOrEqual(2);
+    for (const rawSuite of suites) {
+      const suite = asRecord(rawSuite, "suite");
+      expect(asString(suite.status, "suite.status")).toBe("pass");
+      const baseline = asRecord(suite.baseline, "suite.baseline");
+      expect(baseline.fixtureMatch).toBe(true);
+      const comparisons = asArray(suite.comparisons, "suite.comparisons");
+      expect(comparisons.length).toBeGreaterThan(0);
+      for (const rawComparison of comparisons) {
+        const comparison = asRecord(rawComparison, "comparison");
+        expect(Number(comparison.delta)).toBe(0);
+        expect(comparison.regressed).toBe(false);
+      }
+    }
   });
 
   test("retrieval metrics honour the gate set and unit denominators", () => {

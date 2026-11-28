@@ -1,9 +1,10 @@
 /** Stable host-integration surface. Harness packages should import only here. */
 import { listNotesExtended, type AdHocNote, type AdHocNotesUsage, type AddAdHocNoteOptions, type NoteRevokeResult, type RevokeNoteOptions } from "./core/adhoc.js";
 import type { ConflictBundleInfo, ConflictResolution, ConflictResolveResult, RecoveryPendingState } from "./core/generation.js";
-import { listSecurityEvents, recordSecurityEvent, securityLedgerSummary, verifySecurityLedger } from "./core/security-ledger.js";
-import type { SecurityEvent, SecurityLedgerSummary, SecurityLedgerVerification } from "./core/security-ledger.js";
+import { listSecurityEvents, recordSecurityEvent, securityLedgerHead, securityLedgerSummary, verifySecurityLedger } from "./core/security-ledger.js";
+import type { SecurityEvent, SecurityHeadCheckpoint, SecurityLedgerCheckpoint, SecurityLedgerSummary, SecurityLedgerVerification } from "./core/security-ledger.js";
 import type { StoreGcPolicy } from "./core/store-gc.js";
+import type { MemoryListResult, MemoryReadResult } from "./core/read.js";
 import { isPendingNote, probeStoreAccess } from "./services/memory.js";
 import type { CapacityStatus, StoreAccess } from "./services/memory.js";
 /**
@@ -51,7 +52,7 @@ export declare function integrationList(root: string, options?: {
     maxResults?: number;
     cursor?: string;
     isPaused?: () => boolean;
-}): Promise<import("./core/read.js").MemoryListResult>;
+}): Promise<MemoryListResult>;
 export declare function integrationRead(root: string, options: {
     path: string;
     lineOffset?: number;
@@ -59,7 +60,7 @@ export declare function integrationRead(root: string, options: {
     maxTokens?: number;
     trackUsage?: boolean;
     isPaused?: () => boolean;
-}): Promise<import("./core/read.js").MemoryReadResult>;
+}): Promise<MemoryReadResult>;
 export declare function integrationRemember(root: string, content: string, kind?: AdHocNote["kind"], options?: AddAdHocNoteOptions): Promise<AdHocNote>;
 export { listNotesExtended };
 export type { AdHocNoteExtended, NoteRevokeReason, NoteRevokeResult, RevokeNoteOptions, } from "./core/adhoc.js";
@@ -76,8 +77,8 @@ export declare function revokeNote(root: string, id: string, options?: RevokeNot
 }): Promise<NoteRevokeResult>;
 /** Alias with the integration-prefix naming used by the other host surfaces. */
 export declare const integrationRevokeNote: typeof revokeNote;
-export { listSecurityEvents, recordSecurityEvent, securityLedgerSummary, verifySecurityLedger };
-export type { SecurityEvent, SecurityLedgerSummary, SecurityLedgerVerification };
+export { listSecurityEvents, recordSecurityEvent, securityLedgerHead, securityLedgerSummary, verifySecurityLedger };
+export type { SecurityEvent, SecurityHeadCheckpoint, SecurityLedgerCheckpoint, SecurityLedgerSummary, SecurityLedgerVerification, };
 /** Pending-note predicate shared by every face (never applied AND not revoked). */
 export { isPendingNote };
 /** Store read/write access probe used by `integrationStatus`. */
@@ -159,6 +160,7 @@ export declare function integrationRequeueDeadExtractions(root: string, jobId?: 
 export declare function integrationContext(root: string, budgetTokens?: number): Promise<{
     summary: string;
     instructions: string;
+    degraded?: true;
 }>;
 /** Native citation telemetry: register the structured refs a `memory_cite`
  *  tool call carries (memory-file locators and/or bare rollout ids) and audit

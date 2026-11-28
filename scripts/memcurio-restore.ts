@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 /**
- * Operator CLI for the A8 restore surface (MEMORY.md / memory_summary.md) and
- * the R1R-2 conflict convergence surface.
+ * Operator CLI for the A8 restore surface (MEMORY.md / memory_summary.md), the
+ * R1R-2 conflict convergence surface, the B7 note-revocation surface and the G4
+ * security-ledger verification surface.
  *
- * This is deliberately NOT a package bin: both are operator actions on a live
+ * This is deliberately NOT a package bin: these are operator actions on a live
  * store, not model tools. Run it from the repository (or from an installed
  * package's source checkout) with bun:
  *
@@ -18,6 +19,9 @@
  *   bun scripts/memcurio-restore.ts notes list --root <store> [--json]
  *   bun scripts/memcurio-restore.ts notes revoke --root <store> --id <note-id> \
  *       [--reason <text>] [--actor ops] [--json]
+ *   bun scripts/memcurio-restore.ts security verify --root <store> [--json]
+ *   bun scripts/memcurio-restore.ts security list --root <store> \
+ *       [--limit <n>] [--action <action|prefix.*>] [--json]
  *
  * Restored bytes are fail-closed on the injection scan (R3-G5): a history
  * source that matches an injection pattern is refused unless the operator
@@ -31,9 +35,17 @@
  * can write the store can run these commands; the lease/CAS checks are
  * accidental-corruption guards, not an identity boundary.
  *
- * Exit codes: 0 success, 1 refused/failed, 2 usage error.
+ * Exit codes: 0 success, 1 refused/failed (a `security verify` finding is a
+ * failure too), 2 usage error.
  */
-import { integrationResolveConflict, inspectConflictBundles, listNotesExtended, revokeNote } from "../src/api.js";
+import {
+  integrationResolveConflict,
+  inspectConflictBundles,
+  listNotesExtended,
+  listSecurityEvents,
+  revokeNote,
+  verifySecurityLedger,
+} from "../src/api.js";
 import { rootDir } from "../src/core/paths.js";
 import {
   RESTORE_RELS,
@@ -43,7 +55,15 @@ import {
   planRestore,
 } from "../src/core/restore.js";
 import type { RestoreHistoryEntry, RestorePlan, RestoreRel, RestoreResult } from "../src/core/restore.js";
-import type { AdHocNoteExtended, ConflictBundleInfo, ConflictResolution, ConflictResolveResult, NoteRevokeResult } from "../src/api.js";
+import type {
+  AdHocNoteExtended,
+  ConflictBundleInfo,
+  ConflictResolution,
+  ConflictResolveResult,
+  NoteRevokeResult,
+  SecurityEvent,
+  SecurityLedgerVerification,
+} from "../src/api.js";
 
 const USAGE = [
   "usage: bun scripts/memcurio-restore.ts <command> [options]",
@@ -57,6 +77,10 @@ const USAGE = [
   "  notes list         list ad-hoc notes with provenance/revoke state",
   "  notes revoke       tombstone ONE never-applied note (--id); an applied note",
   "                     is already merged memory and is refused (use forget/purge)",
+  "  security verify    recompute the security ledger hash chain and compare it",
+  "                     with state/security-head.json (detects a deleted month",
+  "                     file or trimmed tail lines); exit 1 on any mismatch",
+  "  security list      list recorded security events, newest first",
   "",
   "options:",
   "  --root <dir>        store root (default: $MEMCURIO_ROOT or ~/.memcurio)",
@@ -66,6 +90,8 @@ const USAGE = [
   "  --id <value>        conflict bundle id (conflicts resolve) or note id",
   "                      (notes revoke)",
   "  --reason <text>     operator reason recorded with a note revocation",
+  "  --limit <n>         security list: events to print (default 200)",
+  "  --action <value>    security list: exact action or a \"restore.*\" prefix",
   "  --resolution <value>",
   "                      rollback-to-before | accept-current (required; the",
   "                      committed SQLite marker decides which one is legal)",
@@ -87,7 +113,9 @@ type CliCommand =
   | "conflicts.list"
   | "conflicts.resolve"
   | "notes.list"
-  | "notes.revoke";
+  | "notes.revoke"
+  | "security.verify"
+  | "security.list";
 
 interface CliArgs {
   command: CliCommand;
@@ -102,6 +130,10 @@ interface CliArgs {
   noteId?: string;
   /** Operator reason recorded with a note revocation. */
   reason?: string;
+  /** `security list`: how many events to print (default 200). */
+  limit?: number;
+  /** `security list`: exact action, or a prefix when it ends with ".*". */
+  action?: string;
   dryRun: boolean;
   allowDegraded: boolean;
   /** R3-G5: write history bytes that trip the injection scan (fail-closed by
@@ -128,29 +160,33 @@ function assertRel(value: string | undefined): RestoreRel {
   return value as RestoreRel;
 }
 
-/** One positional command word pair: `conflicts list|resolve` is the only
- *  two-word command; a stray extra word is a usage error instead of being
- *  silently ignored. */
+/** Positional command words. `conflicts`, `notes` and `security` take a
+ *  subcommand; a stray extra word is a usage error instead of being silently
+ *  ignored. */
+const SUBCOMMANDS: Record<string, readonly string[]> = {
+  conflicts: ["list", "resolve"],
+  notes: ["list", "revoke"],
+  security: ["verify", "list"],
+};
+
 function parseCommand(positionals: readonly string[]): CliCommand {
   const first = positionals[0];
   if (first === undefined) {
     throw new UsageError("missing command");
   }
-  if (first === "conflicts" || first === "notes") {
+  const subs = SUBCOMMANDS[first];
+  if (subs !== undefined) {
     const second = positionals[1];
-    if (second === "list" || second === "resolve" || second === "revoke") {
-      if (positionals.length > 2) {
-        throw new UsageError(`unexpected argument: ${positionals[2] ?? ""}`);
-      }
-      const allowed = first === "notes" ? second !== "resolve" : second !== "revoke";
-      if (!allowed) {
-        throw new UsageError(`unknown ${first} subcommand: ${second}`);
-      }
-      return `${first}.${second}` as CliCommand;
+    if (second === undefined) {
+      throw new UsageError(`${first} requires a subcommand (${subs.join(" or ")})`);
     }
-    throw new UsageError(second === undefined
-      ? `${first} requires a subcommand (${first === "notes" ? "list or revoke" : "list or resolve"})`
-      : `unknown ${first} subcommand: ${second}`);
+    if (!subs.includes(second)) {
+      throw new UsageError(`unknown ${first} subcommand: ${second}`);
+    }
+    if (positionals.length > 2) {
+      throw new UsageError(`unexpected argument: ${positionals[2] ?? ""}`);
+    }
+    return `${first}.${second}` as CliCommand;
   }
   if (first === "list" || first === "plan" || first === "apply") {
     if (positionals.length > 1) {
@@ -181,6 +217,8 @@ function parseArgs(argv: string[]): CliArgs {
   let resolution: string | undefined;
   let actor: string | undefined;
   let reason: string | undefined;
+  let limit: string | undefined;
+  let action: string | undefined;
   let dryRun = false;
   let allowDegraded = false;
   let allowUnsafe = false;
@@ -220,6 +258,14 @@ function parseArgs(argv: string[]): CliArgs {
     }
     if (arg === "--reason") {
       reason = takeValue(argv, ++index, "--reason");
+      continue;
+    }
+    if (arg === "--limit") {
+      limit = takeValue(argv, ++index, "--limit");
+      continue;
+    }
+    if (arg === "--action") {
+      action = takeValue(argv, ++index, "--action");
       continue;
     }
     if (arg === "--dry-run") {
@@ -278,6 +324,22 @@ function parseArgs(argv: string[]): CliArgs {
     // A dangerous opt-in must never look like it did something on a read-only
     // command: refuse loudly instead of silently ignoring it.
     throw new UsageError("--allow-unsafe is only valid for apply");
+  }
+  if (limit !== undefined) {
+    if (command !== "security.list") {
+      throw new UsageError("--limit is only valid for security list");
+    }
+    const parsed = /^\d+$/.test(limit.trim()) ? Number.parseInt(limit.trim(), 10) : Number.NaN;
+    if (!Number.isSafeInteger(parsed) || parsed < 1) {
+      throw new UsageError("--limit must be a positive integer");
+    }
+    args.limit = parsed;
+  }
+  if (action !== undefined) {
+    if (command !== "security.list") {
+      throw new UsageError("--action is only valid for security list");
+    }
+    args.action = action;
   }
   if (command === "conflicts.resolve") {
     if (id === undefined) {
@@ -460,6 +522,63 @@ function printNoteRevoke(result: NoteRevokeResult): void {
   console.error(`note revocation refused (${result.reason ?? "unknown"}): ${result.id}`);
 }
 
+function printSecurityEvents(events: readonly SecurityEvent[]): void {
+  if (!events.length) {
+    console.log("no security ledger events");
+    return;
+  }
+  console.log(`security events (${String(events.length)}, newest first):`);
+  for (const event of events) {
+    console.log(`  seq ${String(event.seq)}  ${event.at}  ${event.action}  ns=${event.ns}  ${event.detail}`);
+  }
+}
+
+/** Human-readable `security verify`: the chain result and the head checkpoint
+ *  (the only way a deleted month file / trimmed tail is visible), plus the one
+ *  action that resolves the recoverable states. */
+function printSecurityVerification(verification: SecurityLedgerVerification): void {
+  const checkpoint = verification.checkpoint;
+  console.log(
+    `security ledger verify (${String(verification.count)} event(s) in ${String(verification.files.length)} file(s))`,
+  );
+  console.log(`  chain       ${verification.ok ? "ok" : "FAILED"}`);
+  const last = verification.last;
+  console.log(
+    `  last        ${last === null ? "none" : `seq ${String(last.seq)} ${last.at} ${last.action} ns=${last.ns}`}`,
+  );
+  const checkpointState = checkpoint.present
+    ? (checkpoint.ok ? "ok" : `MISMATCH (${checkpoint.reason ?? "unknown"})`)
+    : (checkpoint.ok ? "absent (empty ledger)" : "MISSING");
+  console.log(`  checkpoint  ${checkpointState}`);
+  if (checkpoint.expected !== null) {
+    console.log(
+      `  expected    seq ${String(checkpoint.expected.seq)} count ${String(checkpoint.expected.count)} hash ${shortHash(checkpoint.expected.hash)}`,
+    );
+  }
+  if (checkpoint.actual !== null) {
+    console.log(
+      `  actual      seq ${String(checkpoint.actual.seq)} count ${String(checkpoint.actual.count)} hash ${shortHash(checkpoint.actual.hash)}`,
+    );
+  }
+  if (checkpoint.error !== undefined) {
+    console.log(`  head error  ${checkpoint.error}`);
+  }
+  for (const error of verification.errors) {
+    console.log(`  error       ${error}`);
+  }
+  if (!verification.ok) {
+    console.log("  next        the ledger files were modified or unreadable; treat the evidence as suspect (the chain is not HMAC-anchored)");
+    return;
+  }
+  if (checkpoint.reason === "head-behind") {
+    console.log("  next        crash window (ledger ahead of the checkpoint): the next security event re-baselines the head");
+  } else if (checkpoint.reason === "head-missing") {
+    console.log("  next        the head checkpoint was deleted: the next security event recreates it from the ledger files");
+  } else if (!checkpoint.ok) {
+    console.log("  next        the ledger tail does not match its checkpoint: a ledger file was deleted or lines were trimmed");
+  }
+}
+
 function printError(error: RestoreError, json: boolean): void {
   if (json) {
     console.log(JSON.stringify({ ok: false, code: error.code, message: error.message, details: error.details }, null, 2));
@@ -563,6 +682,30 @@ async function main(argv: string[]): Promise<number> {
       // A refused revocation (applied / not_found / already_revoked) is an
       // operator error, not a crash: exit 1 so scripts can gate on it.
       return result.revoked ? 0 : 1;
+    }
+    if (args.command === "security.verify") {
+      const verification = verifySecurityLedger(args.root);
+      if (args.json) {
+        console.log(JSON.stringify(verification, null, 2));
+      } else {
+        printSecurityVerification(verification);
+      }
+      // A chain/checkpoint mismatch is a finding, not a crash: exit 1 so a
+      // script or monitor can gate on it. The recoverable head-behind window
+      // also exits 1 (visible) and heals on the next append.
+      return verification.ok && verification.checkpoint.ok ? 0 : 1;
+    }
+    if (args.command === "security.list") {
+      const events = listSecurityEvents(args.root, {
+        ...(args.limit === undefined ? {} : { limit: args.limit }),
+        ...(args.action === undefined ? {} : { action: args.action }),
+      });
+      if (args.json) {
+        console.log(JSON.stringify(events, null, 2));
+      } else {
+        printSecurityEvents(events);
+      }
+      return 0;
     }
     if (args.command === "list") {
       const entries = listRestoreHistory(args.root, args.rel);

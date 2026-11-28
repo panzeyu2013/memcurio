@@ -594,7 +594,7 @@ describe("read-only / degraded store surface (R2-P5, task3b)", () => {
     ensureLayout(root);
     const empty = await integrationStatus(root);
     expect(empty.store).toMatchObject({ readable: true, writable: true, readOnly: false, degraded: false });
-    expect(empty.securityLedger).toEqual({ count: 0, last: null, chainOk: true, files: 0 });
+    expect(empty.securityLedger).toEqual({ count: 0, last: null, chainOk: true, checkpointOk: true, files: 0, bytes: 0 });
     recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "task3b" });
     const after = await integrationStatus(root);
     expect(after.securityLedger).toMatchObject({ count: 1, chainOk: true, last: { action: "restore.applied" } });

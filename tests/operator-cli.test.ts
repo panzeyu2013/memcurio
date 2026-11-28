@@ -8,7 +8,7 @@
  * applyGeneration (a hand edit mid-apply), not a hand-written directory.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,7 +19,7 @@ import { applyGeneration, GenerationConflictError, inspectConflictBundles, isRec
 import type { GenerationScope } from "../src/core/generation.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { recordHistoryEntry } from "../src/core/restore.js";
-import { listSecurityEvents, verifySecurityLedger } from "../src/core/security-ledger.js";
+import { listSecurityEvents, recordSecurityEvent, securityLedgerHead, verifySecurityLedger } from "../src/core/security-ledger.js";
 import { readWorkspaceText, writeWorkspaceText } from "../src/core/workspace.js";
 
 const CLI = join(import.meta.dir, "..", "scripts", "memcurio-restore.ts");
@@ -480,3 +480,188 @@ describe("memcurio-restore notes CLI (B7 revoke surface, task3b)", () => {
   });
 });
 
+/** G4 head checkpoint: the CLI is the operator surface for "did the ledger lose
+ *  a file or its tail?", which chain verification alone cannot answer. Also
+ *  covers the `security list` window/filter flags and their usage errors. */
+describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
+  const ACTIONS = ["restore.applied", "purge.hard", "notes.revoked"] as const;
+
+  function securityDir(): string {
+    return join(root, "state", "security");
+  }
+
+  function ledgerFiles(): string[] {
+    return readdirSync(securityDir()).filter((name) => name.endsWith(".jsonl")).sort();
+  }
+
+  function appendEvents(count: number): void {
+    for (let index = 0; index < count; index += 1) {
+      recordSecurityEvent(root, {
+        action: ACTIONS[index % ACTIONS.length] as string,
+        ns: index % ACTIONS.length === 0 ? "MEMORY.md" : "-",
+        detail: `event-${String(index)}`,
+      });
+    }
+  }
+
+  interface VerifyJson {
+    ok: boolean;
+    count: number;
+    files: string[];
+    errors: string[];
+    checkpoint: {
+      present: boolean;
+      ok: boolean;
+      reason?: string;
+      expected: { seq: number; count: number; hash: string } | null;
+      actual: { seq: number; count: number; hash: string } | null;
+    };
+  }
+
+  test("security verify --json reports a healthy chain and matching checkpoint", async () => {
+    appendEvents(3);
+    const run = await runCli(["security", "verify", "--root", root, "--json"]);
+    expect(run.stderr).toBe("");
+    expect(run.code).toBe(0);
+    const result = JSON.parse(run.stdout) as VerifyJson;
+    expect(result.ok).toBe(true);
+    expect(result.count).toBe(3);
+    expect(result.files).toHaveLength(1);
+    expect(result.errors).toEqual([]);
+    expect(result.checkpoint).toMatchObject({
+      present: true,
+      ok: true,
+      expected: { seq: 3, count: 3 },
+      actual: { seq: 3, count: 3 },
+    });
+    expect(result.checkpoint.expected).toEqual(result.checkpoint.actual);
+  });
+
+  test("a deleted head checkpoint exits 1 and names the recoverable repair", async () => {
+    appendEvents(3);
+    unlinkSync(join(root, "state", "security-head.json"));
+    const json = await runCli(["security", "verify", "--root", root, "--json"]);
+    expect(json.code).toBe(1);
+    const result = JSON.parse(json.stdout) as VerifyJson;
+    // The chain itself is untouched; only the checkpoint is missing.
+    expect(result.ok).toBe(true);
+    expect(result.checkpoint).toMatchObject({ present: false, ok: false, reason: "head-missing", expected: null });
+
+    const human = await runCli(["security", "verify", "--root", root]);
+    expect(human.code).toBe(1);
+    expect(human.stderr).toBe("");
+    expect(human.stdout).toContain("checkpoint  MISSING");
+    expect(human.stdout).toContain("recreates");
+  });
+
+  test("trimmed tail lines exit 1 even though the surviving chain verifies", async () => {
+    appendEvents(3);
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+    writeFileSync(file, `${lines.slice(0, -1).join("\n")}\n`);
+
+    const json = await runCli(["security", "verify", "--root", root, "--json"]);
+    expect(json.code).toBe(1);
+    const result = JSON.parse(json.stdout) as VerifyJson;
+    expect(result.ok).toBe(true); // the two surviving events still form a chain
+    expect(result.checkpoint).toMatchObject({
+      ok: false,
+      reason: "count-mismatch",
+      expected: { count: 3 },
+      actual: { count: 2 },
+    });
+
+    const human = await runCli(["security", "verify", "--root", root]);
+    expect(human.code).toBe(1);
+    expect(human.stdout).toContain("MISMATCH (count-mismatch)");
+    expect(human.stdout).toContain("trimmed");
+  });
+
+  test("a head-behind crash window exits 1 and says the next event heals it", async () => {
+    appendEvents(2);
+    const checkpointAfterTwo = readFileSync(join(root, "state", "security-head.json"), "utf8");
+    appendEvents(1);
+    writeFileSync(join(root, "state", "security-head.json"), checkpointAfterTwo);
+    const run = await runCli(["security", "verify", "--root", root]);
+    expect(run.code).toBe(1);
+    expect(run.stdout).toContain("MISMATCH (head-behind)");
+    expect(run.stdout).toContain("re-baselines");
+
+    // The heal itself is a real append (no separate repair command): the next
+    // security event rewrites the head from the ledger files.
+    recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "heal" });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+    const healed = await runCli(["security", "verify", "--root", root]);
+    expect(healed.code).toBe(0);
+    expect(healed.stdout).toContain("checkpoint  ok");
+  });
+
+  test("security verify detects a rewritten event (chain FAILED, exit 1)", async () => {
+    appendEvents(2);
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    writeFileSync(file, readFileSync(file, "utf8").replace("event-0", "rewritten"));
+    const run = await runCli(["security", "verify", "--root", root]);
+    expect(run.code).toBe(1);
+    expect(run.stdout).toContain("chain       FAILED");
+    expect(run.stdout).toContain("hash mismatch");
+  });
+
+  test("security list is newest-first and honours --limit/--action/--json", async () => {
+    appendEvents(3);
+    const all = await runCli(["security", "list", "--root", root]);
+    expect(all.code).toBe(0);
+    expect(all.stdout).toContain("security events (3, newest first):");
+    expect(all.stdout.indexOf("event-2")).toBeLessThan(all.stdout.indexOf("event-0"));
+
+    const limited = await runCli(["security", "list", "--root", root, "--limit", "1", "--json"]);
+    expect(limited.code).toBe(0);
+    const one = JSON.parse(limited.stdout) as Array<{ seq: number; detail: string }>;
+    expect(one).toHaveLength(1);
+    expect(one[0]).toMatchObject({ seq: 3, detail: "event-2" });
+
+    const filtered = await runCli(["security", "list", "--root", root, "--action", "restore.*", "--json"]);
+    expect(filtered.code).toBe(0);
+    const restores = JSON.parse(filtered.stdout) as Array<{ action: string; detail: string }>;
+    expect(restores.map((event) => event.action)).toEqual(["restore.applied"]);
+    expect(restores.map((event) => event.detail)).toEqual(["event-0"]);
+
+    const empty = await runCli(["security", "list", "--root", root, "--action", "does.not.exist"]);
+    expect(empty.code).toBe(0);
+    expect(empty.stdout).toContain("no security ledger events");
+  });
+
+  test("security usage errors exit 2", async () => {
+    const missingSub = await runCli(["security", "--root", root]);
+    expect(missingSub.code).toBe(2);
+    expect(missingSub.stderr).toContain("security requires a subcommand (verify or list)");
+
+    const badSub = await runCli(["security", "bogus", "--root", root]);
+    expect(badSub.code).toBe(2);
+    expect(badSub.stderr).toContain("unknown security subcommand: bogus");
+
+    const extra = await runCli(["security", "list", "extra", "--root", root]);
+    expect(extra.code).toBe(2);
+    expect(extra.stderr).toContain("unexpected argument: extra");
+
+    const badLimit = await runCli(["security", "list", "--root", root, "--limit", "abc"]);
+    expect(badLimit.code).toBe(2);
+    expect(badLimit.stderr).toContain("--limit must be a positive integer");
+
+    const limitOnVerify = await runCli(["security", "verify", "--root", root, "--limit", "5"]);
+    expect(limitOnVerify.code).toBe(2);
+    expect(limitOnVerify.stderr).toContain("--limit is only valid for security list");
+
+    const actionOnNotes = await runCli(["notes", "list", "--root", root, "--action", "x"]);
+    expect(actionOnNotes.code).toBe(2);
+    expect(actionOnNotes.stderr).toContain("--action is only valid for security list");
+  });
+
+  test("--help documents the security surface", async () => {
+    const run = await runCli(["--help"]);
+    expect(run.code).toBe(0);
+    expect(run.stdout).toContain("security verify");
+    expect(run.stdout).toContain("security list");
+    expect(run.stdout).toContain("--limit <n>");
+    expect(run.stdout).toContain("--action <value>");
+  });
+});

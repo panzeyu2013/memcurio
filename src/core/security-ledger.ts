@@ -16,6 +16,14 @@
  * - The first event links to {@link SECURITY_LEDGER_GENESIS}; later events link
  *   to their predecessor (`prevHash`) and carry a monotonically increasing
  *   `seq`, which also detects a deleted event in the middle.
+ * - The chain alone cannot see a *tail* loss: a deleted month file or trimmed
+ *   trailing lines leave every surviving line linked, so verification of what
+ *   is left still passes. `state/security-head.json` (outside
+ *   `state/security/`, 0600, atomic rename) therefore records the newest
+ *   `seq`/`hash` and the total event `count` after every successful append,
+ *   and `verifySecurityLedger` compares the recomputed tail with it:
+ *   head-behind (crash window, recoverable), count-mismatch (deleted files /
+ *   trimmed lines), hash-mismatch (rewritten tail), or a missing/invalid head.
  * - Files are created 0600 inside a 0700 directory, one append per event with
  *   O_APPEND + fsync. A per-ledger lock file serializes read-head/append across
  *   processes (the append is a read-compute-write, so O_APPEND alone is not
@@ -56,12 +64,18 @@ import { join, resolve } from "node:path";
 
 import { assertStatePath, ensureStateDir } from "./paths.js";
 import { redactSecrets } from "./sanitize.js";
+import { atomicWrite } from "./transaction.js";
 
 /** Store-relative directory holding the ledger files (0700). */
 export const SECURITY_LEDGER_DIR = "state/security";
 export const SECURITY_LEDGER_VERSION = 1;
 /** `prevHash` of the very first event in a store's ledger. */
 export const SECURITY_LEDGER_GENESIS = "0".repeat(64);
+/** Store-relative head checkpoint: newest seq/hash + total event count. Kept
+ *  OUTSIDE `state/security/` so a deleted ledger file cannot also erase the
+ *  record of how long the chain used to be. */
+export const SECURITY_HEAD_REL = "state/security-head.json";
+export const SECURITY_HEAD_VERSION = 1;
 export const SECURITY_LEDGER_MAX_ACTION_CHARS = 120;
 export const SECURITY_LEDGER_MAX_NS_CHARS = 200;
 export const SECURITY_LEDGER_MAX_DETAIL_CHARS = 600;
@@ -111,6 +125,59 @@ export interface SecurityEvent {
   hash: string;
 }
 
+/** Shape of `state/security-head.json`: the chain head as of the last
+ *  successful append, written AFTER the event line is fsynced. */
+export interface SecurityHeadCheckpoint {
+  version: 1;
+  /** `seq` of the newest event (0 when the ledger was never written). */
+  seq: number;
+  /** `hash` of the newest event ({@link SECURITY_LEDGER_GENESIS} at seq 0). */
+  hash: string;
+  /** Total event count across every ledger file at `updatedAt`. */
+  count: number;
+  /** ISO-8601 write time of the checkpoint itself. */
+  updatedAt: string;
+}
+
+export type SecurityLedgerCheckpointReason =
+  /** No checkpoint exists while the ledger is not empty (deleted head). */
+  | "head-missing"
+  /** The checkpoint is unreadable, not JSON, or has an invalid shape. */
+  | "head-invalid"
+  /** The ledger is AHEAD of the checkpoint: a crash between the ledger fsync
+   *  and the head write. Recoverable: the next append re-baselines the head. */
+  | "head-behind"
+  /** The ledger holds fewer / inconsistent events than the checkpoint
+   *  recorded: a monthly file was deleted or trailing lines were trimmed. */
+  | "count-mismatch"
+  /** Same event count, different head hash: the tail was rewritten. */
+  | "hash-mismatch"
+  /** Same event count, different head seq: files were re-chained/merged. */
+  | "seq-mismatch"
+  /** The ledger directory itself could not be read. */
+  | "unreadable";
+
+export interface SecurityLedgerHeadClaim {
+  seq: number;
+  hash: string;
+  count: number;
+}
+
+export interface SecurityLedgerCheckpoint {
+  /** True when `state/security-head.json` exists (even if invalid). */
+  present: boolean;
+  /** False when the checkpoint disagrees with the ledger, is missing while the
+   *  ledger is not empty, or cannot be trusted. */
+  ok: boolean;
+  reason?: SecurityLedgerCheckpointReason;
+  /** What the head checkpoint recorded (null when absent/unparseable). */
+  expected: SecurityLedgerHeadClaim | null;
+  /** What the ledger files actually contain (null when unreadable). */
+  actual: SecurityLedgerHeadClaim | null;
+  /** Parse/fence error when the head exists but cannot be trusted. */
+  error?: string;
+}
+
 export interface SecurityLedgerSummary {
   /** Total number of events across every ledger file. */
   count: number;
@@ -118,18 +185,28 @@ export interface SecurityLedgerSummary {
   last: { seq: number; at: string; action: string; ns: string } | null;
   /** True when the whole chain verifies (hash + link + seq). */
   chainOk: boolean;
+  /** True when the head checkpoint matches the recomputed chain head/count. */
+  checkpointOk: boolean;
   /** Number of monthly ledger files. */
   files: number;
-  /** First verification problem, when the ledger could not be verified. */
+  /** Total size of the monthly ledger files in bytes. */
+  bytes: number;
+  /** First chain verification problem, when the ledger could not be verified. */
   error?: string;
 }
 
 export interface SecurityLedgerVerification {
+  /** Chain-only result: hash + link + contiguous seq of the events on disk. */
   ok: boolean;
   count: number;
   files: string[];
   last: SecurityEvent | null;
   errors: string[];
+  /** Tamper/trim detection against `state/security-head.json`. Kept separate
+   *  from `ok` so a chain that merely lost its tail is distinguishable from a
+   *  broken chain, and the recoverable head-behind crash window is not a
+   *  chain failure. */
+  checkpoint: SecurityLedgerCheckpoint;
 }
 
 export interface RecordSecurityEventInput {
@@ -402,6 +479,158 @@ function readHeadOfFile(file: LedgerFile): SecurityEvent | null {
   return scanTail(file.size);
 }
 
+// --------------------------------------------------------- head checkpoint
+
+/** Raw content of `state/security-head.json`. Never follows a symlink: the
+ *  path is fenced through {@link assertStatePath} like every other state file. */
+function readHeadRaw(root: string): { raw: string | null; present: boolean; error?: string } {
+  let path: string;
+  try {
+    path = assertStatePath(root, SECURITY_HEAD_REL);
+  } catch (err) {
+    // A store root that does not exist has no checkpoint, exactly like its
+    // ledger directory: report it absent (empty store) rather than invalid.
+    try {
+      statSync(resolve(root));
+    } catch {
+      return { raw: null, present: false };
+    }
+    // Otherwise the head file itself (or its state/ parent) is a symlink or
+    // escapes the store: it exists as an unsafe component, so report it.
+    return { raw: null, present: true, error: `security head checkpoint is not a safe state path: ${String(err)}` };
+  }
+  try {
+    return { raw: readFileSync(path, "utf8"), present: true };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { raw: null, present: false };
+    }
+    return { raw: null, present: true, error: `security head checkpoint is unreadable: ${String(err)}` };
+  }
+}
+
+/** Parse the head checkpoint; `head` is null when it is absent or invalid.
+ *  `present` still reports an on-disk file that failed validation, so a
+ *  deleted head is distinguishable from a corrupted one. */
+function readHeadCheckpoint(root: string): {
+  head: SecurityHeadCheckpoint | null;
+  present: boolean;
+  error?: string;
+} {
+  const raw = readHeadRaw(root);
+  if (raw.raw === null) {
+    return raw.error === undefined
+      ? { head: null, present: raw.present }
+      : { head: null, present: raw.present, error: raw.error };
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(raw.raw);
+  } catch {
+    return { head: null, present: true, error: "security head checkpoint is not valid JSON" };
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return { head: null, present: true, error: "security head checkpoint is not a JSON object" };
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    record.version !== SECURITY_HEAD_VERSION
+    || !Number.isSafeInteger(record.seq)
+    || (record.seq as number) < 0
+    || !Number.isSafeInteger(record.count)
+    || (record.count as number) < 0
+    || typeof record.hash !== "string"
+    || !HASH_RE.test(record.hash)
+    || typeof record.updatedAt !== "string"
+    || !AT_RE.test(record.updatedAt)
+  ) {
+    return { head: null, present: true, error: "security head checkpoint has an invalid shape" };
+  }
+  return {
+    head: {
+      version: 1,
+      seq: record.seq as number,
+      hash: record.hash,
+      count: record.count as number,
+      updatedAt: record.updatedAt,
+    },
+    present: true,
+  };
+}
+
+/** Newest head checkpoint, or null when the store has none (never appended, or
+ *  the file is missing/invalid). Exported for the operator face
+ *  (`api.securityLedgerHead` / `memcurio-restore security verify`). */
+export function securityLedgerHead(root: string): SecurityHeadCheckpoint | null {
+  return readHeadCheckpoint(root).head;
+}
+
+/** Atomically replace the head checkpoint (0600). Called under the append lock
+ *  AFTER the ledger lines are fsynced, so a crash in between leaves a
+ *  recoverable head-behind, never a checkpoint that claims an unwritten tail. */
+function writeHeadCheckpoint(root: string, checkpoint: SecurityHeadCheckpoint): void {
+  const path = assertStatePath(root, SECURITY_HEAD_REL);
+  atomicWrite(path, `${JSON.stringify(checkpoint)}\n`);
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    // atomicWrite already created it 0600; filesystems without chmod keep that.
+  }
+}
+
+function headClaimOf(head: SecurityHeadCheckpoint): SecurityLedgerHeadClaim {
+  return { seq: head.seq, hash: head.hash, count: head.count };
+}
+
+/** Compare the head checkpoint with the recomputed chain tail. `hashAtSeq` is
+ *  the chain hash of the event whose seq equals the checkpoint's, which proves
+ *  a head-behind checkpoint is still a prefix of the current chain. */
+function compareHeadCheckpoint(
+  read: { head: SecurityHeadCheckpoint | null; present: boolean; error?: string },
+  actual: SecurityLedgerHeadClaim,
+  hashAtSeq: string | null,
+  ledgerError?: string,
+): SecurityLedgerCheckpoint {
+  const expected = read.head === null ? null : headClaimOf(read.head);
+  if (ledgerError !== undefined) {
+    return { present: read.present, ok: false, reason: "unreadable", expected, actual: null, error: ledgerError };
+  }
+  if (!read.present) {
+    if (actual.count === 0 && actual.seq === 0) {
+      // A never-written ledger has no checkpoint yet; that is the healthy empty
+      // state, not a missing-tamper signal.
+      return { present: false, ok: true, expected: null, actual };
+    }
+    return { present: false, ok: false, reason: "head-missing", expected: null, actual };
+  }
+  if (read.head === null) {
+    return {
+      present: true,
+      ok: false,
+      reason: "head-invalid",
+      expected: null,
+      actual,
+      ...(read.error === undefined ? {} : { error: read.error }),
+    };
+  }
+  if (expected !== null && expected.seq === actual.seq && expected.hash === actual.hash && expected.count === actual.count) {
+    return { present: true, ok: true, expected, actual };
+  }
+  // Crash between the ledger fsync and the head write: every event the
+  // checkpoint knew is still in the chain and the chain has advanced past it.
+  const prefixOk = expected !== null && (expected.seq === 0 ? actual.count >= expected.count : hashAtSeq === expected.hash);
+  if (prefixOk && expected !== null && actual.seq >= expected.seq && actual.count >= expected.count) {
+    return { present: true, ok: false, reason: "head-behind", expected, actual };
+  }
+  if (expected !== null && actual.count !== expected.count) {
+    return { present: true, ok: false, reason: "count-mismatch", expected, actual };
+  }
+  if (expected !== null && actual.seq !== expected.seq) {
+    return { present: true, ok: false, reason: "seq-mismatch", expected, actual };
+  }
+  return { present: true, ok: false, reason: "hash-mismatch", expected, actual };
+}
+
 /**
  * Truncate a torn last line (one that does not end in "\n") and return how many
  * bytes were dropped; `null` means the file already ends with a newline.
@@ -579,6 +808,20 @@ export function recordSecurityEvent(root: string, input: RecordSecurityEventInpu
     }
     const head = readHeadEvent(root);
     const nowAt = new Date().toISOString();
+    // Head checkpoint written by the previous append (may be missing or stale:
+    // the previous writer can have crashed between the ledger fsync and the
+    // head write, or an operator deleted it). A matching checkpoint lets the
+    // new head carry the total count without re-reading every month file; a
+    // missing/stale one re-baselines from the ledger files themselves.
+    const priorHead = readHeadCheckpoint(root);
+    const ledgerHeadSeq = head?.seq ?? 0;
+    const ledgerHeadHash = head?.hash ?? SECURITY_LEDGER_GENESIS;
+    let baseCount: number;
+    if (priorHead.head !== null && priorHead.head.seq === ledgerHeadSeq && priorHead.head.hash === ledgerHeadHash) {
+      baseCount = priorHead.head.count;
+    } else {
+      baseCount = readAllEvents(root).events.length;
+    }
     const appends: Array<{ event: SecurityEvent; stamp: string }> = [];
     let seq = head?.seq ?? 0;
     let prevHash = head?.hash ?? SECURITY_LEDGER_GENESIS;
@@ -630,6 +873,25 @@ export function recordSecurityEvent(root: string, input: RecordSecurityEventInpu
         closeSync(fd);
       }
     }
+    // Head checkpoint LAST: the evidence line is already fsynced, so a crash
+    // here leaves the recoverable head-behind window, never a head that claims
+    // an unwritten event. Fail-soft like the append itself.
+    const finalEvent = appends[appends.length - 1]?.event;
+    if (finalEvent !== undefined) {
+      try {
+        writeHeadCheckpoint(root, {
+          version: SECURITY_HEAD_VERSION,
+          seq: finalEvent.seq,
+          hash: finalEvent.hash,
+          count: baseCount + appends.length,
+          updatedAt: nowAt,
+        });
+      } catch {
+        // The ledger line is the evidence; a stale/missing head is reported by
+        // verifySecurityLedger (head-behind, recoverable) and re-baselined by
+        // the next append.
+      }
+    }
     summaryCache.delete(resolve(root));
     return event;
   } catch {
@@ -659,14 +921,35 @@ export function listSecurityEvents(root: string, options: ListSecurityEventsOpti
 
 /** Recompute the whole chain: per-event hash, prevHash link and contiguous
  *  sequence numbers. Returns every problem instead of stopping at the first, so
- *  an operator sees the full damage. */
+ *  an operator sees the full damage.
+ *
+ *  The chain check alone cannot see a lost TAIL (the surviving lines still
+ *  link), so the result also compares the recomputed head/count with
+ *  `state/security-head.json` ({@link SecurityLedgerCheckpoint}). `ok` stays
+ *  chain-only for compatibility; a head-behind crash window is recoverable and
+ *  is reported only in `checkpoint`. */
 export function verifySecurityLedger(root: string): SecurityLedgerVerification {
   const listed = ledgerFiles(root);
   const files = listed.files.map((file) => file.name);
+  const headCheckpoint = readHeadCheckpoint(root);
   const errors: string[] = [];
   if (listed.error !== undefined) {
-    return { ok: false, count: 0, files, last: null, errors: [listed.error] };
+    return {
+      ok: false,
+      count: 0,
+      files,
+      last: null,
+      errors: [listed.error],
+      checkpoint: compareHeadCheckpoint(
+        headCheckpoint,
+        { seq: 0, hash: SECURITY_LEDGER_GENESIS, count: 0 },
+        null,
+        listed.error,
+      ),
+    };
   }
+  const checkpointSeq = headCheckpoint.head?.seq ?? -1;
+  let hashAtCheckpointSeq: string | null = null;
   let expectedSeq = 1;
   let prevHash = SECURITY_LEDGER_GENESIS;
   let count = 0;
@@ -687,35 +970,57 @@ export function verifySecurityLedger(root: string): SecurityLedgerVerification {
       if (event.hash !== chainHash(event.prevHash, event)) {
         errors.push(`${file.name}: hash mismatch at seq ${String(event.seq)} (event was modified)`);
       }
+      if (event.seq === checkpointSeq && hashAtCheckpointSeq === null) {
+        hashAtCheckpointSeq = event.hash;
+      }
       expectedSeq = event.seq + 1;
       prevHash = event.hash;
       last = event;
     }
   }
-  return { ok: errors.length === 0, count, files, last, errors };
+  const actual: SecurityLedgerHeadClaim = {
+    seq: last?.seq ?? 0,
+    hash: last?.hash ?? SECURITY_LEDGER_GENESIS,
+    count,
+  };
+  return {
+    ok: errors.length === 0,
+    count,
+    files,
+    last,
+    errors,
+    checkpoint: compareHeadCheckpoint(headCheckpoint, actual, hashAtCheckpointSeq),
+  };
 }
 
 const summaryCache = new Map<string, { key: string; value: SecurityLedgerSummary }>();
 
-function cacheKeyOf(files: LedgerFile[]): string {
-  return files.map((file) => `${file.name}:${String(file.size)}:${String(file.mtimeMs)}`).join("|");
+/** Cache identity of a ledger state: the file signatures PLUS the head
+ *  checkpoint content, so deleting/rewriting the head invalidates a cached
+ *  summary even when the monthly files are unchanged. */
+function cacheKeyOf(files: LedgerFile[], headRaw: string | null): string {
+  const head = headRaw === null ? "<missing>" : createHash("sha256").update(headRaw).digest("hex");
+  return `${files.map((file) => `${file.name}:${String(file.size)}:${String(file.mtimeMs)}`).join("|")}#${head}`;
 }
 
-/** Cheap status projection for `api.integrationStatus`: count / last / chainOk.
- *  Verification is cached per (file name, size, mtime) state so a status read
- *  does not re-hash an unchanged ledger; any append invalidates it. */
+/** Cheap status projection for `api.integrationStatus`: count / last / chainOk,
+ *  plus the head-checkpoint result and total bytes. Verification is cached per
+ *  (files + head) state so a status read does not re-hash an unchanged ledger;
+ *  any append or head update invalidates it. */
 export function securityLedgerSummary(root: string): SecurityLedgerSummary {
   const listed = ledgerFiles(root);
+  const headRaw = readHeadRaw(root);
   if (listed.error !== undefined) {
-    return { count: 0, last: null, chainOk: false, files: 0, error: listed.error };
+    return { count: 0, last: null, chainOk: false, checkpointOk: false, files: 0, bytes: 0, error: listed.error };
   }
-  const key = cacheKeyOf(listed.files);
+  const key = cacheKeyOf(listed.files, headRaw.raw);
   const abs = resolve(root);
   const cached = summaryCache.get(abs);
   if (cached !== undefined && cached.key === key) {
     return cached.value;
   }
   const verification = verifySecurityLedger(root);
+  const bytes = listed.files.reduce((total, file) => total + file.size, 0);
   const value: SecurityLedgerSummary = {
     count: verification.count,
     last: verification.last === null
@@ -727,7 +1032,9 @@ export function securityLedgerSummary(root: string): SecurityLedgerSummary {
           ns: verification.last.ns,
         },
     chainOk: verification.ok,
+    checkpointOk: verification.checkpoint.ok,
     files: listed.files.length,
+    bytes,
     ...(verification.errors.length > 0 ? { error: verification.errors[0] as string } : {}),
   };
   if (summaryCache.size >= SUMMARY_CACHE_LIMIT) {

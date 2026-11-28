@@ -6,10 +6,11 @@
  * headline property: a 20k audit prune cannot erase a security event.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import * as api from "../src/api.js";
 import { Index } from "../src/core/db.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { purgeRollout } from "../src/core/purge.js";
@@ -18,12 +19,18 @@ import {
   listSecurityEvents,
   recordSecurityEvent,
   SECURITY_EVENT_ACTIONS,
+  SECURITY_HEAD_REL,
+  SECURITY_HEAD_VERSION,
   SECURITY_LEDGER_DIR,
   SECURITY_LEDGER_GENESIS,
+  securityLedgerHead,
   securityLedgerSummary,
   verifySecurityLedger,
 } from "../src/core/security-ledger.js";
 import type { SecurityEvent } from "../src/core/security-ledger.js";
+
+/** Source module the concurrency test's child processes import directly. */
+const LEDGER_SRC = join(import.meta.dir, "..", "src", "core", "security-ledger.ts");
 
 let root: string;
 
@@ -356,7 +363,7 @@ describe("security ledger fail-soft contract", () => {
   });
 
   test("summary count/last track appended events (cache invalidation)", () => {
-    expect(securityLedgerSummary(root)).toEqual({ count: 0, last: null, chainOk: true, files: 0 });
+    expect(securityLedgerSummary(root)).toEqual({ count: 0, last: null, chainOk: true, checkpointOk: true, files: 0, bytes: 0 });
     recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
     expect(securityLedgerSummary(root)).toMatchObject({
       count: 1,
@@ -367,6 +374,258 @@ describe("security ledger fail-soft contract", () => {
     recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
     expect(securityLedgerSummary(root)).toMatchObject({ count: 2, last: { seq: 2, action: "purge.hard" } });
   });
+});
+
+describe("security ledger head checkpoint (tail-loss detection)", () => {
+  function headPath(): string {
+    return join(root, SECURITY_HEAD_REL);
+  }
+
+  /** Two monthly files: one current-month event, then two future-dated events.
+   *  Appends target the LATER month, so file order stays chain order. */
+  function seedTwoMonths(): string[] {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "current" });
+    const future = new Date(Date.now() + 62 * 24 * 60 * 60 * 1000).toISOString();
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "future", at: future });
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "after future" });
+    return ledgerFiles();
+  }
+
+  test("a 0600 head checkpoint is written after every append and verifies", () => {
+    // A fresh store is healthy without a checkpoint: nothing was appended yet.
+    expect(securityLedgerHead(root)).toBeNull();
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ present: false, ok: true, expected: null });
+    expect(securityLedgerSummary(root)).toMatchObject({ count: 0, chainOk: true, checkpointOk: true, bytes: 0 });
+
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+
+    const events = readEvents();
+    const head = securityLedgerHead(root);
+    expect(head).not.toBeNull();
+    expect(head).toMatchObject({ version: SECURITY_HEAD_VERSION, seq: 2, count: 2 });
+    expect(head?.hash).toBe(events[1]?.hash);
+    expect(head?.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    // The checkpoint lives OUTSIDE state/security/ (a ledger-dir wipe cannot
+    // erase the record of how long the chain used to be), 0600.
+    expect(readdirSync(ledgerDir())).not.toContain("security-head.json");
+    expect(statSync(headPath()).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(headPath(), "utf8"))).toEqual(head);
+
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(true);
+    expect(verification.checkpoint).toMatchObject({
+      present: true,
+      ok: true,
+      expected: { seq: 2, count: 2 },
+      actual: { seq: 2, count: 2 },
+    });
+    expect(verification.checkpoint.expected).toEqual(verification.checkpoint.actual);
+    expect(securityLedgerSummary(root)).toMatchObject({
+      count: 2,
+      chainOk: true,
+      checkpointOk: true,
+      files: 1,
+      bytes: statSync(ledgerFile()).size,
+    });
+  });
+
+  test("a deleted monthly ledger file is detected by the count comparison", () => {
+    const files = seedTwoMonths();
+    expect(files).toHaveLength(2);
+    expect(securityLedgerSummary(root)).toMatchObject({ files: 2, checkpointOk: true });
+    // Delete the OLDER month: the surviving lines still hash-link each other
+    // but no longer start at seq 1, so the chain check catches this one too.
+    rmSync(join(ledgerDir(), files[0] as string));
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(false);
+    expect(verification.checkpoint).toMatchObject({
+      present: true,
+      ok: false,
+      reason: "count-mismatch",
+      expected: { seq: 3, count: 3 },
+      actual: { seq: 3, count: 2 },
+    });
+    expect(securityLedgerSummary(root)).toMatchObject({ chainOk: false, checkpointOk: false });
+  });
+
+  test("a deleted NEWEST month file is the tail loss the chain alone cannot see", () => {
+    const files = seedTwoMonths();
+    // The surviving file is a complete, internally valid chain (seq 1 ...) and
+    // verifySecurityLedger's chain check passes; only the head checkpoint knows
+    // events seq 2/3 ever existed.
+    rmSync(join(ledgerDir(), files[1] as string));
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(true);
+    expect(verification.count).toBe(1);
+    expect(verification.checkpoint).toMatchObject({
+      present: true,
+      ok: false,
+      reason: "count-mismatch",
+      expected: { count: 3 },
+      actual: { count: 1 },
+    });
+    expect(securityLedgerSummary(root)).toMatchObject({ chainOk: true, checkpointOk: false, files: 1 });
+  });
+
+  test("trimmed tail lines are detected even though the remaining chain verifies", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "restore.refused", ns: "MEMORY.md", detail: "two" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "three" });
+    const file = ledgerFile();
+    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+    writeFileSync(file, `${lines.slice(0, -1).join("\n")}\n`);
+
+    const verification = verifySecurityLedger(root);
+    // The two surviving lines are a perfect chain: only the checkpoint sees the
+    // trimmed event. This is the failure mode the whole-file / line-trim risk
+    // was about.
+    expect(verification.ok).toBe(true);
+    expect(verification.count).toBe(2);
+    expect(verification.checkpoint).toMatchObject({
+      present: true,
+      ok: false,
+      reason: "count-mismatch",
+      expected: { seq: 3, count: 3 },
+      actual: { seq: 2, count: 2 },
+    });
+    expect(verification.checkpoint.expected?.hash).not.toBe(verification.checkpoint.actual?.hash);
+    expect(securityLedgerSummary(root)).toMatchObject({ chainOk: true, checkpointOk: false });
+
+    // The next append re-baselines the head from the files, so the recoverable
+    // state does not linger forever.
+    const healed = recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "after trim" });
+    expect(healed?.seq).toBe(3);
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 3, count: 3 } });
+    expect(securityLedgerSummary(root).checkpointOk).toBe(true);
+  });
+
+  test("head deletion is reported and the next append recreates it", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    // Cache the summary first: deleting the head must still invalidate it.
+    expect(securityLedgerSummary(root).checkpointOk).toBe(true);
+    unlinkSync(headPath());
+
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(true);
+    expect(verification.checkpoint).toMatchObject({
+      present: false,
+      ok: false,
+      reason: "head-missing",
+      expected: null,
+      actual: { seq: 2, count: 2 },
+    });
+    expect(securityLedgerSummary(root)).toMatchObject({ chainOk: true, checkpointOk: false });
+
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "three" });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
+    expect(verifySecurityLedger(root).checkpoint.ok).toBe(true);
+    expect(securityLedgerSummary(root).checkpointOk).toBe(true);
+  });
+
+  test("a head-behind checkpoint (crash window) is detected and healed by the next append", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const checkpointAfterTwo = readFileSync(headPath(), "utf8");
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "three" });
+    // Crash between the ledger fsync and the head write: the checkpoint is one
+    // event behind, which is recoverable (the events themselves are durable).
+    writeFileSync(headPath(), checkpointAfterTwo);
+
+    const behind = verifySecurityLedger(root);
+    expect(behind.ok).toBe(true);
+    expect(behind.count).toBe(3);
+    expect(behind.checkpoint).toMatchObject({
+      present: true,
+      ok: false,
+      reason: "head-behind",
+      expected: { seq: 2, count: 2 },
+      actual: { seq: 3, count: 3 },
+    });
+    // Head content is part of the summary cache key, not only the file stats.
+    expect(securityLedgerSummary(root).checkpointOk).toBe(false);
+
+    recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "four" });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 4, count: 4 } });
+  });
+
+  test("a corrupted head checkpoint is reported, then replaced by the next append", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    writeFileSync(headPath(), "{ this is not the checkpoint }");
+
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(true);
+    expect(verification.checkpoint).toMatchObject({ present: true, ok: false, reason: "head-invalid", expected: null });
+    expect(verification.checkpoint.error).toContain("not valid JSON");
+    expect(securityLedgerSummary(root).checkpointOk).toBe(false);
+
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "three" });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
+    expect(verifySecurityLedger(root).checkpoint.ok).toBe(true);
+  });
+
+  test("the head checkpoint follows events across monthly files", () => {
+    const files = seedTwoMonths();
+    expect(files).toHaveLength(2);
+    const head = securityLedgerHead(root);
+    expect(head).toMatchObject({ seq: 3, count: 3 });
+    expect(head?.hash).toBe(readEvents()[2]?.hash);
+    const bytes = files.reduce((total, name) => total + statSync(join(ledgerDir(), name)).size, 0);
+    expect(securityLedgerSummary(root)).toMatchObject({
+      count: 3,
+      files: 2,
+      bytes,
+      chainOk: true,
+      checkpointOk: true,
+    });
+    const verification = verifySecurityLedger(root);
+    expect(verification.files).toEqual(files);
+    expect(verification.checkpoint).toMatchObject({ ok: true, expected: { count: 3 }, actual: { count: 3 } });
+  });
+
+  test("the api surface exposes verify/list/summary/head", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "api" });
+    expect(typeof api.verifySecurityLedger).toBe("function");
+    expect(typeof api.listSecurityEvents).toBe("function");
+    expect(typeof api.securityLedgerSummary).toBe("function");
+    expect(typeof api.securityLedgerHead).toBe("function");
+    expect(api.securityLedgerHead(root)).toMatchObject({ seq: 1, count: 1 });
+    expect(api.verifySecurityLedger(root).checkpoint.ok).toBe(true);
+    expect(api.securityLedgerSummary(root).checkpointOk).toBe(true);
+  });
+
+  test("concurrent appends from two processes keep one chain and a matching head", async () => {
+    const appendAll = (count: number) => {
+      const script = [
+        `import { recordSecurityEvent } from ${JSON.stringify(LEDGER_SRC)};`,
+        `const root = ${JSON.stringify(root)};`,
+        `for (let i = 0; i < ${String(count)}; i += 1) {`,
+        "  const event = recordSecurityEvent(root, { action: 'restore.applied', ns: 'MEMORY.md', detail: 'child-' + i });",
+        "  if (event === undefined) { console.error('append failed at ' + i); process.exit(3); }",
+        "}",
+      ].join("\n");
+      return Bun.spawn({ cmd: [process.execPath, "-e", script], stdout: "pipe", stderr: "pipe" });
+    };
+    const children = [appendAll(8), appendAll(8)];
+    const codes = await Promise.all(children.map((child) => child.exited));
+    const stderr = await Promise.all(
+      children.map((child) => (child.stderr === undefined ? "" : new Response(child.stderr).text())),
+    );
+    expect(stderr).toEqual(["", ""]);
+    expect(codes).toEqual([0, 0]);
+
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(true);
+    expect(verification.count).toBe(16);
+    expect(verification.checkpoint).toMatchObject({ present: true, ok: true, actual: { seq: 16, count: 16 } });
+    // The last writer's head write covers the whole serialized chain, not its
+    // own events only.
+    expect(verification.checkpoint.expected).toEqual(verification.checkpoint.actual);
+    expect(securityLedgerSummary(root)).toMatchObject({ count: 16, chainOk: true, checkpointOk: true });
+  }, 30_000);
 });
 
 describe("security actions wired into the destructive store paths", () => {

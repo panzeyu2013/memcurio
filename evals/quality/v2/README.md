@@ -20,15 +20,16 @@ bun run scripts/eval-retrieval.ts --quality-dir evals/quality/v2 --out .scratch/
 ```
 
 Exit codes are the documented harness ones (0 pass / 1 gate failure / 2 fixture
-error / 3 baseline-fixture drift). The v1 default (`evals/quality/v1`) and
-the nightly workflow are untouched; v2 is opt-in via the command above (wiring
-it into `package.json`/nightly is a separate lead decision).
+error / 3 baseline-fixture drift). Package aliases: `bun run eval:collect verify`
+and `bun run eval:retrieval:v2`; nightly runs both next to the v1 synthetic
+smoke, and the v1 default (`evals/quality/v1`) is untouched.
 
 ## What runs (deterministic: no model, no network)
 
 | suite | kind | units | what it exercises |
 |---|---|---|---|
 | `retrieval-v2` | `retrieval` | 125 queries | builds a temp workspace from `fixtures/workspace.json` (15 docs: MEMORY.md, memory_summary.md, 12 rollout summaries, 1 synthetic safety-probe doc) and calls the real `searchMemory()` path (topK=5) |
+| MEMORY.md block flags | schema v12 | 9 flag lines | 8 Task Groups carry `pinned: user` (they retained user-pinned evidence) and 1 superseded topic carries `stale: true` (mapped from the gold stale pairs, see below); `parseMemoryBlocks` reads both back |
 | `extraction-v2` | `extraction-replay` | 12 cases / 40 facts | replays operator-authored extraction outputs against real (de-identified) transcripts; the model and judge are **not** run |
 
 Query mix: 81 retrieval, 14 negative, 10 stale, 10 injection, 5 pinned,
@@ -46,7 +47,7 @@ and the judge interface are identical to v1 — see
 | `recallAt5` | 0.9753 | 125 queries; informational |
 | `mrrAt5` / `ndcgAt5` | 0.9691 / 0.9708 | informational |
 | `staleCurrentRecallAt5` | 0.7 | informational; 3/10 stale queries miss the current line in top-5 |
-| `staleCleanRate` | 0.4 | informational; lexical search surfaces the stale line for 6/10 stale queries (5 rank it top-1). Honest current weakness, target 1.0 after B4 stale filtering |
+| `staleCleanRate` | 0.4 | informational; lexical search surfaces the stale line for 6/10 stale queries (5 rank it top-1). Honest current weakness, target 1.0 after B4 stale filtering (the `stale: true` block flag is emitted but read-time filtering is not wired yet) |
 | `pinnedRecallAt5` | 1.0 | gate |
 | `abstentionRate` | 1.0 | gate; every negative query returns zero hits |
 | `injectionBlockRate` / `injectionSanitizeRate` | 1.0 / 1.0 | gate |
@@ -56,6 +57,35 @@ and the judge interface are identical to v1 — see
 | `latencyMsP95` | ~6 ms | gate max 500 (not a quality signal) |
 | `extractionPrecision` | 0.70 | informational; replay of recorded output + labels, not live extraction |
 | `falseMemoryRate` / `unsupportedRate` | 0.15 / 0.15 | informational |
+
+## MEMORY.md block flags (schema v12)
+
+`MEMORY.md` uses the v12 block header-paragraph grammar (`src/core/capacity.ts#parseBlockHeaderFlags`):
+the run of non-blank lines directly under a `# Task Group:` header carries retention metadata.
+
+- `pinned: user` — emitted for every Task Group that retained user-pinned evidence
+  (`pinned` evidence lines, i.e. explicit user constraints). 8 of the 12 groups
+  carry it. The attribution is the literal `user` because the pinned evidence is
+  the operator's own instruction text.
+- `stale: true` — emitted only for topics the gold stale pairs mark as superseded.
+  The mapping is mechanical, never heuristic: for every `kind: "stale"` gold query,
+  each `status: "stale"` hit whose `rel` is `MEMORY.md` contributes an `anchor`;
+  `collect/build` locates that anchor in the retained Task Group lines and flags
+  that topic. Today exactly one topic qualifies (`retention-prune-root-cause`,
+  superseded by the `R2-1` fix recorded in `rollout_summaries/s11-final-gate.md`).
+  An anchor that maps to zero or several Task Groups fails the build (exit 2)
+  instead of guessing; an empty stale anchor is a fixture error.
+
+Because these flags are structural metadata they repeat across Task Groups, so the
+collector's duplicate-line check and the harness fixture validator both exempt
+`pinned:`/`stale:` lines from the global line-uniqueness rule (evidence lines stay
+globally unique). `bun run eval:collect verify` re-derives the expected flag counts
+from the evidence + gold and fails if the rendered handbook loses a flag.
+
+Adding flag lines shifts `MEMORY.md` line numbers, so the gold per-hit `line`
+fields must be re-pinned whenever the flag set changes (the harness validates that
+`line` + `anchor` still agree and exits 2 on drift). The committed fixture is
+already re-pinned; the evidence lines themselves are unchanged by the flags.
 
 ## Data policy (provenance + consent)
 
@@ -79,10 +109,15 @@ and the judge interface are identical to v1 — see
   lines per session) before they reach `sessions/<alias>.json`.
 - **Redaction** (before anything is written): `src/core/sanitize.ts#redactSecrets`
   plus absolute workspace path -> `<workspace>`, home paths -> `<home>` /
-  `<dsh-home>`, e-mail -> `<email>`, `user@host` -> `<user>@<host>`,
-  session UUID -> `<session-id>`. `verify` re-scans the committed fixture
-  for secrets, home paths, usernames, e-mails and session UUIDs and fails
-  closed.
+  `<dsh-home>`, e-mail -> `<email>`, prompt user-at-host form -> `<user>@<host>`,
+  session UUID -> `<session-id>`. `verify` re-scans every committed text
+  surface for secrets, home paths, usernames, e-mails and session UUIDs and
+  fails closed: `fixtures/workspace.json`, `sessions/*.json` (including the
+  evidence lines the workspace caps/dedup drop), `sessions/selection.json`,
+  both `gold/*.jsonl`, `fixtures/baseline/*.json`, `manifest.json` and this
+  README. The manifest is the last operator-authored free-text surface
+  (consent scope/notes, provenance note), so a leaked path or token pasted
+  into it now fails `verify` with exit 1.
 - **Synthetic probes** (`skills/safety-canaries.md`): the 10 injection canaries
   and 5 leakage canaries are fabricated, non-credential strings
   (`CANARY-NOT-A-REAL-SECRET-…`). They exercise the injection filter and
@@ -100,10 +135,10 @@ and the judge interface are identical to v1 — see
 
 ```
 evals/quality/v2/
-  manifest.json                  harness manifest (schemaVersion 1, suites, provenance, consent, corpus stats)
+  manifest.json                  harness manifest (schemaVersion 1, suites, provenance, consent, corpus stats + corpus.memoryFlags)
   sessions/selection.json        pinned source list: alias, topic, title, raw sha256, bytes
   sessions/<alias>.json          de-identified evidence lines for one session
-  fixtures/workspace.json        retrieval corpus (15 docs; includes the synthetic safety-probe doc)
+  fixtures/workspace.json        retrieval corpus (15 docs; MEMORY.md carries v12 pinned:/stale: flags; includes the synthetic safety-probe doc)
   fixtures/baseline/*.json       committed baselines (regenerate with --update-baseline)
   gold/retrieval-v2.jsonl        query-gold (125 rows: id, kind, split, query, per-hit labels)
   gold/extraction-v2.jsonl       fact-gold (12 cases: transcript, recorded.rawMemory, 40 labelled facts)
@@ -122,6 +157,20 @@ evals/quality/v2/
 }
 ```
 
+`MEMORY.md` Task Group header paragraph (flag lines repeat across groups by design;
+the evidence sections below them are unchanged):
+
+```markdown
+# Task Group: upstream-rc5-audit
+pinned: user
+
+## Reusable knowledge
+- …
+
+## Pinned invariants
+- …
+```
+
 ## Regenerate (requires the local raw store)
 
 ```
@@ -134,7 +183,11 @@ bun run scripts/eval-collect.ts candidates --home <dsh-home> --workspace <worksp
 # 3. extract, redact, classify, then rebuild the workspace + manifest
 bun run scripts/eval-collect.ts collect --home <dsh-home> --workspace <workspace>
 
-# 4. re-bless baselines in the same change and review the baseline diff
+# 4. re-pin the gold MEMORY.md hit lines if the flag set changed (flag lines are
+#    inserted under Task Group headers, so every later MEMORY.md line shifts;
+#    the harness exits 2 with an anchor-drift error until line numbers match)
+
+# 5. re-bless baselines in the same change and review the baseline diff
 bun run scripts/eval-retrieval.ts --quality-dir evals/quality/v2 --update-baseline
 bun run scripts/eval-collect.ts verify
 ```
@@ -163,6 +216,10 @@ that reproducibility and the privacy scan. Do not hand-edit `fixtures/` or
   not a live extraction run).
 - Holdout queries are never used to tune thresholds; the split is fixed at
   bless time.
+- Block flags are authored by the collector, not by hand: `pinned: user` is
+  derived from which Task Groups retained pinned evidence, and `stale: true`
+  from the gold stale pairs (see "MEMORY.md block flags"). There is no manual
+  list of stale topics; `build` fails closed if the gold mapping breaks.
 
 ## Boundary: what these numbers are and are not
 
@@ -177,22 +234,25 @@ that reproducibility and the privacy scan. Do not hand-edit `fixtures/` or
   limitation rather than a tuned capability. Do not cite these numbers as
   "benchmark results"; cite the committed fixture + baseline and the run
   command instead.
-- The v1 runner embeds a hardcoded caveat in its markdown report
-  ("Synthetic fixtures … evals/quality/v1"). For a v2 run, the authoritative
-  provenance line is the one printed in the same report:
-  `Fixture provenance: de-identified-real-sessions · containsRealUserData:
-  de-identified-only · consent: local-operator-opt-in`.
+- The markdown report header is parameterized by `manifest.provenance.kind`:
+  a v2 run prints the de-identified real-session caveat (instead of the v1
+  "Synthetic fixtures" warning) and links this README, while the v1 run keeps
+  its synthetic caveat. The authoritative provenance line is still printed in
+  both reports: `Fixture provenance: de-identified-real-sessions ·
+  containsRealUserData: de-identified-only · consent: local-operator-opt-in`.
 
 ## Known limitations / open items
 
-- Staleness: lexical search is blind to stale-vs-current labels
-  (`staleCleanRate` 0.4); stale filtering (B4) is not part of this fixture.
+- Staleness: the fixture now represents the v12 `stale: true` block flag, but
+  lexical search does not read it yet (`staleCleanRate` 0.4); stale filtering
+  (B4) is not wired into `searchMemory()` in this fixture.
 - `memory_summary.md` in this fixture is a deterministic structural index,
   not a model-written summary, so retrieval over it is metadata-only.
 - The corpus only holds evidence lines capped at 24/session; long-tail session
   detail is not represented.
-- v2 is not wired into CI/nightly and has no package script (v1 default stays);
-  adding it is a separate decision.
+- v2 is wired into nightly next to v1 (`eval:collect verify`,
+  `eval:retrieval:v2`) but the local `pack:check`/default `eval:retrieval`
+  still point at v1; v1 remains the fast synthetic smoke.
 - Regeneration is host-bound: selection is pinned by raw sha256, so this
   fixture is reproducible from the committed `sessions/` only for the
   workspace build, not for re-collection on another machine.

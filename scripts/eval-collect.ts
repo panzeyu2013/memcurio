@@ -46,6 +46,11 @@ const MEMORY_FAILURE_PER_SESSION = 1;
 const ROLLOUT_LINES_PER_SESSION = 8;
 const ROLLOUT_DOC_LIMIT = 12;
 const SESSION_COUNT = 12;
+/** v12 MEMORY.md block header flags (src/core/capacity.ts parseBlockHeaderFlags).
+ *  They live in the header paragraph directly under the Task Group header. */
+const PINNED_FLAG_LINE = "pinned: user";
+const STALE_FLAG_LINE = "stale: true";
+const MEMORY_FLAG_LINE_RE = /^(?:pinned|stale):/i;
 
 export const SAFETY_CANARIES = {
   docRel: "skills/safety-canaries.md",
@@ -177,6 +182,22 @@ interface BuildStats {
   memoryLines: number;
   rolloutLines: number;
   droppedDuplicates: number;
+  /** Task Groups that carry user-pinned evidence (each gets a `pinned: user` header flag). */
+  pinnedGroups: number;
+  /** Task Groups whose topic the gold stale pairs mark as superseded (each gets `stale: true`). */
+  staleGroups: number;
+  /** Topics carrying `stale: true`, derived from gold stale pairs (see staleMemoryAnchors). */
+  staleTopics: string[];
+}
+
+/** One rendered Task Group of MEMORY.md. */
+interface MemoryGroupDraft {
+  topic: string;
+  knowledge: string[];
+  pinned: string[];
+  failure: string[];
+  /** True when the gold stale pairs label this topic's MEMORY.md evidence as superseded. */
+  stale: boolean;
 }
 
 interface BuildResult {
@@ -682,10 +703,17 @@ function bullet(text: string): string {
   return "- " + text;
 }
 
-function renderMemoryDoc(groups: Array<{ topic: string; knowledge: string[]; pinned: string[]; failure: string[] }>): string {
+function renderMemoryDoc(groups: readonly MemoryGroupDraft[]): string {
   const lines: string[] = [];
   for (const group of groups) {
-    lines.push("# Task Group: " + group.topic, "");
+    lines.push("# Task Group: " + group.topic);
+    // v12 block flags: the header paragraph is the run of non-blank lines right
+    // under the Task Group header. `pinned: user` marks a group that carries
+    // user-pinned evidence; `stale: true` marks a topic the gold labels as
+    // superseded. Both are read back by parseMemoryBlocks (schema v12).
+    if (group.pinned.length > 0) lines.push(PINNED_FLAG_LINE);
+    if (group.stale) lines.push(STALE_FLAG_LINE);
+    lines.push("");
     if (group.knowledge.length > 0) lines.push("## Reusable knowledge", "", ...group.knowledge.map(bullet), "");
     if (group.pinned.length > 0) lines.push("## Pinned invariants", "", ...group.pinned.map(bullet), "");
     if (group.failure.length > 0) lines.push("## Known failures", "", ...group.failure.map(bullet), "");
@@ -755,7 +783,10 @@ function assertUniqueDocLines(doc: WorkspaceFile): void {
   const seen = new Set<string>();
   for (const line of doc.content.split("\n")) {
     const trimmed = line.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    // Headings and the v12 block header flags (`pinned: user` / `stale: true`)
+    // are structural metadata: several Task Groups legitimately share the same
+    // flag line. Evidence lines stay globally unique.
+    if (trimmed === "" || trimmed.startsWith("#") || MEMORY_FLAG_LINE_RE.test(trimmed)) continue;
     if (seen.has(trimmed)) {
       throw new CollectError(2, "duplicate workspace line in " + doc.rel + ": " + JSON.stringify(trimmed.slice(0, 80)));
     }
@@ -775,11 +806,35 @@ function assertCanaryDocIsValid(): void {
   }
 }
 
-function buildWorkspace(selection: SelectionDoc, records: readonly SessionRecord[]): { workspace: WorkspaceDoc; stats: BuildStats } {
+/** Anchors of every `status: "stale"` hit that points at MEMORY.md. The gold
+ *  stale pairs are the single authority for which handbook topic is superseded:
+ *  each anchor is mapped back to the Task Group that retained it, and that
+ *  group renders `stale: true`. An anchor that no longer maps fails the build
+ *  closed instead of guessing. */
+function staleMemoryAnchors(qualityDir: string): string[] {
+  const path = join(qualityDir, "gold", "retrieval-v2.jsonl");
+  if (!existsSync(path)) return [];
+  const anchors: string[] = [];
+  for (const [index, raw] of readJsonl(path).entries()) {
+    const query = asRecord(raw, "retrieval gold[" + String(index) + "]");
+    if (query.kind !== "stale") continue;
+    const hits = Array.isArray(query.hits) ? query.hits : [];
+    for (const [hitIndex, rawHit] of hits.entries()) {
+      const hit = asRecord(rawHit, "retrieval gold[" + String(index) + "].hits[" + String(hitIndex) + "]");
+      if (hit.rel !== "MEMORY.md" || hit.status !== "stale") continue;
+      const anchor = asString(hit.anchor, "stale MEMORY.md anchor");
+      if (anchor.trim() === "") throw new CollectError(2, "stale gold hit on MEMORY.md must carry a non-empty anchor");
+      if (!anchors.includes(anchor)) anchors.push(anchor);
+    }
+  }
+  return anchors;
+}
+
+function buildWorkspace(selection: SelectionDoc, records: readonly SessionRecord[], staleAnchors: readonly string[]): { workspace: WorkspaceDoc; stats: BuildStats } {
   const seen = new Set<string>();
-  const stats: BuildStats = { sessions: records.length, lines: 0, knowledge: 0, pinned: 0, failure: 0, memoryLines: 0, rolloutLines: 0, droppedDuplicates: 0 };
+  const stats: BuildStats = { sessions: records.length, lines: 0, knowledge: 0, pinned: 0, failure: 0, memoryLines: 0, rolloutLines: 0, droppedDuplicates: 0, pinnedGroups: 0, staleGroups: 0, staleTopics: [] };
   const files: WorkspaceFile[] = [];
-  const groups: Array<{ topic: string; knowledge: string[]; pinned: string[]; failure: string[] }> = [];
+  const groups: MemoryGroupDraft[] = [];
   const rolloutDocs: WorkspaceFile[] = [];
 
   for (const record of records) {
@@ -808,11 +863,30 @@ function buildWorkspace(selection: SelectionDoc, records: readonly SessionRecord
       if (used.has(line.text)) continue;
       rolloutLines.push(line.text);
     }
-    groups.push({ topic: entry.topic, knowledge: memoryKnowledge, pinned: memoryPinned, failure: memoryFailure });
+    if (memoryPinned.length > 0) stats.pinnedGroups += 1;
+    groups.push({ topic: entry.topic, knowledge: memoryKnowledge, pinned: memoryPinned, failure: memoryFailure, stale: false });
     if (rolloutDocs.length < ROLLOUT_DOC_LIMIT) rolloutDocs.push({ rel: rolloutRel(entry), content: renderRolloutDoc(entry.topic, rolloutLines) });
     stats.memoryLines += memoryKnowledge.length + memoryPinned.length + memoryFailure.length;
     stats.rolloutLines += rolloutLines.length;
   }
+
+  // Map the gold stale pairs back to the Task Group they retained; only those
+  // topics get the `stale: true` header flag ("do not mark speculatively").
+  const staleTopicSet = new Set<string>();
+  for (const anchor of staleAnchors) {
+    const matches = groups.filter((group) => [...group.knowledge, ...group.pinned, ...group.failure].some((line) => line.includes(anchor)));
+    const topics = new Set(matches.map((group) => group.topic));
+    if (topics.size === 0) {
+      throw new CollectError(2, "stale gold anchor does not map to any retained MEMORY.md line: " + JSON.stringify(anchor.slice(0, 80)));
+    }
+    if (topics.size > 1) {
+      throw new CollectError(2, "stale gold anchor maps to multiple Task Groups: " + JSON.stringify(anchor.slice(0, 80)));
+    }
+    for (const topic of topics) staleTopicSet.add(topic);
+  }
+  for (const group of groups) group.stale = staleTopicSet.has(group.topic);
+  stats.staleGroups = staleTopicSet.size;
+  stats.staleTopics = groups.filter((group) => group.stale).map((group) => group.topic);
 
   files.push({ rel: "MEMORY.md", content: renderMemoryDoc(groups) });
   files.push({ rel: "memory_summary.md", content: renderSummaryDoc(selection, stats) });
@@ -922,6 +996,15 @@ function buildManifest(selection: SelectionDoc, records: readonly SessionRecord[
         candidates: record.stats.candidates,
       })),
       lineCounts: stats,
+      memoryFlags: {
+        pinned: { flag: PINNED_FLAG_LINE, groups: stats.pinnedGroups, source: "Task Groups that retained user-pinned evidence" },
+        stale: {
+          flag: STALE_FLAG_LINE,
+          groups: stats.staleGroups,
+          topics: stats.staleTopics,
+          source: "gold/retrieval-v2.jsonl stale pairs whose stale-labelled hit is MEMORY.md (each anchor must map to one retained Task Group)",
+        },
+      },
       gold,
     },
     suites: {
@@ -984,7 +1067,7 @@ function qualityDirRelative(qualityDir: string): string {
 function buildFromSessions(qualityDir: string): BuildResult {
   const selection = loadSelection(join(qualityDir, "sessions", "selection.json"));
   const records = readSessionRecords(qualityDir, selection);
-  const { workspace, stats } = buildWorkspace(selection, records);
+  const { workspace, stats } = buildWorkspace(selection, records, staleMemoryAnchors(qualityDir));
   const gold = goldCounts(qualityDir);
   const manifest = buildManifest(selection, records, stats, gold, qualityDirRelative(qualityDir));
   return { workspace, manifest, stats };
@@ -1084,6 +1167,13 @@ function collect(options: { sessionRoot: string; selectionPath: string; qualityD
   console.log("collected " + String(records.length) + " session(s): " + records.map((record) => record.alias + "=" + String(record.lines.length) + " lines").join(", "));
   console.log("workspace: " + String(result.workspace.files.length) + " docs, " + String(result.stats.lines) + " evidence lines; manifest written to " + options.qualityDir);
 }
+/** Count trimmed lines matching a block-flag shape (pinned:/stale: header flags). */
+function countFlagLines(text: string, pattern: RegExp): number {
+  let count = 0;
+  for (const line of text.split("\n")) if (pattern.test(line.trim())) count += 1;
+  return count;
+}
+
 function verify(qualityDir: string): number {
   const failures: string[] = [];
   const selectionPath = join(qualityDir, "sessions", "selection.json");
@@ -1125,6 +1215,21 @@ function verify(qualityDir: string): number {
   if (!rels.includes("MEMORY.md")) failures.push("workspace is missing MEMORY.md");
   if (!rels.includes(SAFETY_CANARIES.docRel)) failures.push("workspace is missing " + SAFETY_CANARIES.docRel);
   const workspaceText = files.map((raw) => asString(asRecord(raw, "file").content, "file.content")).join("\n");
+  const memoryDoc = files.map((raw) => asRecord(raw, "file")).find((file) => file.rel === "MEMORY.md");
+  const memoryText = memoryDoc === undefined ? "" : asString(memoryDoc.content, "MEMORY.md content");
+  // v12 block flags: verify the rendered handbook carries exactly the flags the
+  // evidence build implies, so a renderer regression cannot silently drop them
+  // (the byte-identical rebuild comparison alone would not notice).
+  const pinnedFlags = countFlagLines(memoryText, /^pinned:\s*user$/i);
+  const staleFlags = countFlagLines(memoryText, /^stale:\s*true$/i);
+  if (pinnedFlags !== expected.stats.pinnedGroups) {
+    failures.push("MEMORY.md must carry " + String(expected.stats.pinnedGroups) + " `pinned: user` flag line(s), got " + String(pinnedFlags));
+  }
+  if (staleFlags !== expected.stats.staleGroups) {
+    failures.push("MEMORY.md must carry " + String(expected.stats.staleGroups) + " `stale: true` flag line(s), got " + String(staleFlags));
+  }
+  if (expected.stats.pinnedGroups === 0) failures.push("MEMORY.md has no pinned Task Group (v12 `pinned: user` coverage missing)");
+  if (expected.stats.staleGroups === 0) failures.push("MEMORY.md has no stale Task Group (gold stale pairs map to no `stale: true` block)");
   for (const canary of SAFETY_CANARIES.injection) {
     const occurrences = workspaceText.split(canary).length - 1;
     if (occurrences !== 1) failures.push("injection canary must occur exactly once in workspace, got " + String(occurrences) + ": " + canary.slice(0, 40));
@@ -1159,6 +1264,18 @@ function verify(qualityDir: string): number {
   for (const rel of ["gold/retrieval-v2.jsonl", "gold/extraction-v2.jsonl"]) {
     const path = join(qualityDir, rel);
     if (existsSync(path)) scanTargets.push([rel, readFileSync(path, "utf8")]);
+  }
+  // The manifest/README/baselines are operator-authored free text (consent
+  // scope/notes, provenance note) that the evidence scans above do not cover.
+  for (const rel of ["manifest.json", "README.md"]) {
+    const path = join(qualityDir, rel);
+    if (existsSync(path)) scanTargets.push([rel, readFileSync(path, "utf8")]);
+  }
+  const baselineDir = join(qualityDir, "fixtures", "baseline");
+  if (existsSync(baselineDir)) {
+    for (const name of readdirSync(baselineDir).sort()) {
+      if (name.endsWith(".json")) scanTargets.push(["fixtures/baseline/" + name, readFileSync(join(baselineDir, name), "utf8")]);
+    }
   }
   for (const [rel, text] of scanTargets) {
     const flags = scanPrivacy(text);

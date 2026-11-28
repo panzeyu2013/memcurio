@@ -3,7 +3,7 @@ import { addAdHocNote, adHocNotesUsage, listNotesExtended, revokeNote as revokeN
 import { withWorkspaceWriteLease } from "./core/consolidate.js";
 import { Index } from "./core/db.js";
 import { hasPendingRecovery, inspectConflictBundles, isRecoveryPending, readRecoveryPending, resolveConflictBundle, } from "./core/generation.js";
-import { listSecurityEvents, recordSecurityEvent, securityLedgerSummary, verifySecurityLedger, } from "./core/security-ledger.js";
+import { listSecurityEvents, recordSecurityEvent, securityLedgerHead, securityLedgerSummary, verifySecurityLedger, } from "./core/security-ledger.js";
 import { publishActivitySafely } from "./core/store-meta.js";
 import { appendLifecycleAudit, planStoreGc, readLifecycleAudit, restoreStore } from "./core/store-gc.js";
 import { renderMemoryContext, renderReadPathInstructions } from "./core/inject.js";
@@ -34,25 +34,110 @@ export { recoverWorkspaceState } from "./core/consolidate.js";
 // hits; the CLI exposes the opt-in as `--allow-unsafe`.
 export { executeRestore, HISTORY_RING_LIMIT, listRestoreHistory, planRestore, recordHistoryEntry, RESTORE_RELS, RestoreError, } from "./core/restore.js";
 export { MemcurioAdapter } from "./engine.js";
-async function withIndex(root, run) {
-    ensureLayout(root);
-    const index = await Index.create(indexDb(root));
+/** SQLite primary result codes → canonical name. bun:sqlite names the code in
+ *  `code` ("SQLITE_NOTADB"), node:sqlite only exposes the numeric `errcode`, so
+ *  both are normalized to one name: a degraded reason must read the same on
+ *  every supported runtime. */
+const SQLITE_RESULT_NAMES = {
+    1: "SQLITE_ERROR", 2: "SQLITE_INTERNAL", 3: "SQLITE_PERM", 4: "SQLITE_ABORT",
+    5: "SQLITE_BUSY", 6: "SQLITE_LOCKED", 7: "SQLITE_NOMEM", 8: "SQLITE_READONLY",
+    9: "SQLITE_INTERRUPT", 10: "SQLITE_IOERR", 11: "SQLITE_CORRUPT", 12: "SQLITE_NOTFOUND",
+    13: "SQLITE_FULL", 14: "SQLITE_CANTOPEN", 15: "SQLITE_PROTOCOL", 16: "SQLITE_EMPTY",
+    17: "SQLITE_SCHEMA", 18: "SQLITE_TOOBIG", 19: "SQLITE_CONSTRAINT", 20: "SQLITE_MISMATCH",
+    21: "SQLITE_MISUSE", 22: "SQLITE_NOLFS", 23: "SQLITE_AUTH", 24: "SQLITE_FORMAT",
+    25: "SQLITE_RANGE", 26: "SQLITE_NOTADB", 27: "SQLITE_NOTICE", 28: "SQLITE_WARNING",
+};
+/** A degraded-store reason reaches the model and the workbench, so it must
+ *  never carry an absolute path or a raw driver message (fs errors embed the
+ *  path, SQLite messages never say which file failed): keep only the error
+ *  class and, for a driver fault, the SQLite result code. */
+function storeFailureCategory(error) {
+    const candidate = error;
+    const code = typeof candidate?.code === "string" ? candidate.code : "";
+    if (/^SQLITE_[A-Z0-9_]{1,40}$/.test(code)) {
+        return code;
+    }
+    if (/^E[A-Z0-9]{1,20}$/.test(code)) {
+        return code;
+    }
+    const numeric = typeof candidate?.errcode === "number" ? candidate.errcode : typeof candidate?.errno === "number" ? candidate.errno : undefined;
+    if ((candidate?.name === "SQLiteError" || code === "ERR_SQLITE_ERROR") && numeric !== undefined) {
+        const primary = SQLITE_RESULT_NAMES[numeric & 0xff];
+        if (primary !== undefined) {
+            return primary;
+        }
+    }
+    const name = typeof candidate?.name === "string" ? candidate.name : "";
+    if (name !== "Error" && /^[A-Za-z][A-Za-z0-9_]{1,40}$/.test(name)) {
+        return name;
+    }
+    return "unclassified store error";
+}
+/** Open one store index. A failed open is RETURNED, not thrown: the read faces
+ *  answer it with an explicit degraded result (a broken shadow index must not
+ *  fail a model tool call), while the write faces rethrow it through
+ *  {@link withIndex}. */
+async function openIndex(root) {
     try {
-        return await run(index);
+        ensureLayout(root);
+    }
+    catch (error) {
+        return { ok: false, error, reason: `store layout is unavailable: ${storeFailureCategory(error)}` };
+    }
+    try {
+        return { ok: true, index: await Index.create(indexDb(root)) };
+    }
+    catch (error) {
+        return { ok: false, error, reason: `store database is unavailable: ${storeFailureCategory(error)}` };
+    }
+}
+async function withIndex(root, run) {
+    const opened = await openIndex(root);
+    if (!opened.ok) {
+        throw opened.error;
+    }
+    try {
+        return await run(opened.index);
     }
     finally {
-        index.close();
+        opened.index.close();
+    }
+}
+/** Serve one READ face. A store that cannot be opened answers `degrade(reason)`
+ *  instead of an SQLiteError: memory is read-only augmentation, so the model
+ *  tools report the degradation and keep the step alive (R5). */
+async function withReadIndex(root, run, degrade) {
+    const opened = await openIndex(root);
+    if (!opened.ok) {
+        return degrade(opened.reason);
+    }
+    try {
+        return await run(opened.index);
+    }
+    finally {
+        opened.index.close();
+    }
+}
+/** Audit a read face best-effort: the row is evidence, not the answer, so a
+ *  store that refuses the write (read-only, full, racing close) must not turn a
+ *  successful read into a failed tool call. */
+function auditReadFace(index, action, object, detail) {
+    try {
+        index.audit(action, object, detail);
+    }
+    catch {
+        void 0;
     }
 }
 export async function integrationSearch(root, query, topK = 10, options = {}) {
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
-    return withIndex(root, async (index) => {
+    return withReadIndex(root, async (index) => {
         const result = await searchMemory(root, query, topK, options);
         if (options.isPaused?.())
             throw new Error("memcurio: memory is disabled for this workspace");
         const safeQuery = redactSecrets(query).text;
-        index.audit("integration.search", "-", `${safeQuery} -> ${result.hits.length} hits`);
+        auditReadFace(index, "integration.search", "-", `${safeQuery} -> ${result.hits.length} hits`);
         return {
             hits: result.hits.map((hit) => ({
                 ...hit,
@@ -66,29 +151,47 @@ export async function integrationSearch(root, query, topK = 10, options = {}) {
             // distinguishable from "no memory matches".
             ...(result.degraded === undefined ? {} : { degraded: result.degraded }),
         };
-    });
+    }, 
+    // R5: an unopenable store is a DEGRADED answer. The reason is a sanitized
+    // error class (never a path) so the model can tell "broken store" apart
+    // from "no memory matches".
+    (reason) => ({ hits: [], blocked: 0, degraded: true, reason }));
 }
 export async function integrationList(root, options = {}) {
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
-    return withIndex(root, async (index) => {
+    return withReadIndex(root, async (index) => {
         const result = await listMemory(root, options);
         if (options.isPaused?.())
             throw new Error("memcurio: memory is disabled for this workspace");
-        index.audit("integration.list", "-", `${options.path ?? "(root)"} -> ${result.entries.length} entries`);
+        auditReadFace(index, "integration.list", "-", `${options.path ?? "(root)"} -> ${result.entries.length} entries`);
         return result;
-    });
+    }, 
+    // R5: keep the listing shape on a broken store: one empty page plus the
+    // degraded marker, never a thrown SQLiteError out of a model tool.
+    () => ({ path: options.path ?? "", entries: [], truncated: false, degraded: true }));
 }
 export async function integrationRead(root, options) {
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
-    return withIndex(root, async (index) => {
+    return withReadIndex(root, async (index) => {
         const result = await readMemory(root, options);
         if (options.isPaused?.())
             throw new Error("memcurio: memory is disabled for this workspace");
-        index.audit("integration.read", "-", `${result.path} @${result.startLineNumber}`);
+        auditReadFace(index, "integration.read", "-", `${result.path} @${result.startLineNumber}`);
         return result;
-    });
+    }, 
+    // R5: the withheld placeholder is never memory content (blocked+degraded
+    // stop usage telemetry) and keeps the read shape so callers never branch on
+    // a missing field.
+    () => ({
+        path: options.path,
+        startLineNumber: Math.max(1, options.lineOffset ?? 1),
+        content: "(memory store unavailable)",
+        truncated: true,
+        blocked: true,
+        degraded: true,
+    }));
 }
 export async function integrationRemember(root, content, kind = "remember", options = {}) {
     if (options.isPaused?.())
@@ -136,7 +239,13 @@ export const integrationRevokeNote = revokeNote;
 // Security ledger (G4): append-only, hash-chained evidence for restore/purge/
 // recovery/approval decisions. Exported on the stable host surface so an
 // operator tool never has to import core/.
-export { listSecurityEvents, recordSecurityEvent, securityLedgerSummary, verifySecurityLedger };
+//   verify — recompute the chain + compare the head checkpoint (detects a
+//            deleted month file / trimmed tail the chain alone cannot see)
+//   list   — newest-first events (limit / action prefix filter)
+//   summary — status projection for memory_status (count/last/chainOk/
+//            checkpointOk/files/bytes)
+//   head   — the raw `state/security-head.json` checkpoint (null when absent)
+export { listSecurityEvents, recordSecurityEvent, securityLedgerHead, securityLedgerSummary, verifySecurityLedger };
 /** Pending-note predicate shared by every face (never applied AND not revoked). */
 export { isPendingNote };
 /** Store read/write access probe used by `integrationStatus`. */
@@ -192,7 +301,19 @@ export async function integrationStatus(root) {
     // explicit marker instead; reads are read-only augmentation, not a reason to
     // fail the step.
     if (!store.readable || store.degraded) {
-        return emptyIntegrationStatus(root, store, notesQuota, securityLedger, serviceFace?.capacity);
+        // R5: re-derive the reason through the SAME open path the read faces use,
+        // so status and search report one sanitized error class. The service probe
+        // builds its reason from raw fs errors, which embed the store path and this
+        // answer is copied into the model's tool result.
+        const opened = await openIndex(root);
+        if (!opened.ok) {
+            return emptyIntegrationStatus(root, { ...store, degraded: true, reason: opened.reason }, notesQuota, securityLedger, serviceFace?.capacity);
+        }
+        opened.index.close();
+        // The probe's own reason is built from a raw fs error (absolute path), and
+        // this time the open produced no sanitized driver class: report the
+        // structural category only instead of forwarding the path to the model.
+        return emptyIntegrationStatus(root, { ...store, reason: "store access is degraded" }, notesQuota, securityLedger, serviceFace?.capacity);
     }
     try {
         return await withIndex(root, (index) => {
@@ -277,7 +398,9 @@ export async function integrationStatus(root) {
     catch (err) {
         // A store whose database cannot be opened (read-only root, corrupt/locked
         // file, index.sqlite replaced by a directory) still gets a shaped answer.
-        return emptyIntegrationStatus(root, { ...store, degraded: true, reason: `store database is unavailable: ${String(err)}` }, notesQuota, securityLedgerSummary(root), serviceFace?.capacity);
+        // The reason is a sanitized error class: the raw driver/fs message embeds
+        // the store path and this answer is copied into the model's tool result.
+        return emptyIntegrationStatus(root, { ...store, degraded: true, reason: `store database is unavailable: ${storeFailureCategory(err)}` }, notesQuota, securityLedgerSummary(root), serviceFace?.capacity);
     }
 }
 /** Operator convergence of ONE parked conflict bundle (review R1R-2/R2-2).
@@ -317,12 +440,12 @@ export async function integrationRequeueDeadExtractions(root, jobId) {
 export async function integrationContext(root, budgetTokens) {
     // Codex parity: the guide rides WITH the summary, so an empty store answers
     // memory_context with no instructions either (same rule as the system-prompt
-    // section and the static-injection preview).
-    const summary = renderMemoryContext(root, budgetTokens);
-    return withIndex(root, () => ({
-        summary,
-        instructions: summary === "" ? "" : renderReadPathInstructions(),
-    }));
+    // section and the static-injection preview). R5: an unopenable store answers
+    // the same empty shape marked degraded instead of throwing.
+    return withReadIndex(root, () => {
+        const summary = renderMemoryContext(root, budgetTokens);
+        return { summary, instructions: summary === "" ? "" : renderReadPathInstructions() };
+    }, () => ({ summary: "", instructions: "", degraded: true }));
 }
 /** Native citation telemetry: register the structured refs a `memory_cite`
  *  tool call carries (memory-file locators and/or bare rollout ids) and audit
@@ -336,21 +459,24 @@ export async function integrationContext(root, budgetTokens) {
 export async function integrationCite(root, refs, options = {}) {
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
-    return withIndex(root, async (index) => {
+    return withReadIndex(root, async (index) => {
         // R2-P3: a citation resolved against a half-applied handbook would count
         // provenance that the recovery is about to roll back. Refuse to count and
         // report the degradation instead of silently inflating usage.
         if (isRecoveryPending(root)) {
-            index.audit("integration.cite", "-", `${refs.length} ref(s) skipped (recovery pending)`);
+            auditReadFace(index, "integration.cite", "-", `${refs.length} ref(s) skipped (recovery pending)`);
             return { counted: [], degraded: true };
         }
         const plan = resolveCitationUsage(root, refs);
         const counted = await registerMemoryUsage(root, usageRefsOfPlan(plan), { isPaused: options.isPaused });
         if (options.isPaused?.())
             throw new Error("memcurio: memory is disabled for this workspace");
-        index.audit("integration.cite", "-", `${refs.length} ref(s) -> ${counted.length} counted`);
+        auditReadFace(index, "integration.cite", "-", `${refs.length} ref(s) -> ${counted.length} counted`);
         return { counted };
-    });
+    }, 
+    // R5: a citation against a store that cannot be opened counts nothing and
+    // says so; the caller must not report provenance it could not verify.
+    () => ({ counted: [], degraded: true }));
 }
 /** Read-only reclamation inventory. The caller supplies the policy because the
  *  base root, DSH home and retention all come from the embedding profile. */

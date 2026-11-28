@@ -250,7 +250,27 @@
       "failure": 8,
       "memoryLines": 74,
       "rolloutLines": 90,
-      "droppedDuplicates": 27
+      "droppedDuplicates": 27,
+      "pinnedGroups": 8,
+      "staleGroups": 1,
+      "staleTopics": [
+        "retention-prune-root-cause"
+      ]
+    },
+    "memoryFlags": {
+      "pinned": {
+        "flag": "pinned: user",
+        "groups": 8,
+        "source": "Task Groups that retained user-pinned evidence"
+      },
+      "stale": {
+        "flag": "stale: true",
+        "groups": 1,
+        "topics": [
+          "retention-prune-root-cause"
+        ],
+        "source": "gold/retrieval-v2.jsonl stale pairs whose stale-labelled hit is MEMORY.md (each anchor must map to one retained Task Group)"
+      }
     },
     "gold": {
       "present": true,
@@ -270,7 +290,7 @@
         "contradicted": 6,
         "unsupported": 6
       },
-      "sha256": "5d10632a6c44700636fe01756ea1d7617f171d5c404603df8151d089fd4fda8c"
+      "sha256": "5895f0ba9437c1888a6bd7ea81ac90240dd4ac75afbd41a834744ad9bec7b3d3"
     }
   },
   "suites": {
