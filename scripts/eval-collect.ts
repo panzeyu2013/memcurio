@@ -50,7 +50,15 @@ const SESSION_COUNT = 12;
  *  They live in the header paragraph directly under the Task Group header. */
 const PINNED_FLAG_LINE = "pinned: user";
 const STALE_FLAG_LINE = "stale: true";
-const MEMORY_FLAG_LINE_RE = /^(?:pinned|stale):/i;
+/** Canonical flag lines only. They are structural metadata and legitimately
+ *  repeat across Task Groups; any other line — including a non-canonical
+ *  `pinned:`/`stale:` shape — is evidence and must stay globally unique. */
+const CANONICAL_FLAG_LINES: ReadonlySet<string> = new Set([PINNED_FLAG_LINE, STALE_FLAG_LINE]);
+/** Gold authoring policy: a fixture line is either current or stale, never
+ *  both (pinned is orthogonal). The retrieval harness enforces it in
+ *  validateGoldQueries; a fixture can only opt into mixed per-query status by
+ *  declaring it explicitly in manifest.gold.lineStatusPolicy. */
+const GOLD_LINE_STATUS_POLICY = "line-exclusive" as const;
 
 export const SAFETY_CANARIES = {
   docRel: "skills/safety-canaries.md",
@@ -783,10 +791,11 @@ function assertUniqueDocLines(doc: WorkspaceFile): void {
   const seen = new Set<string>();
   for (const line of doc.content.split("\n")) {
     const trimmed = line.trim();
-    // Headings and the v12 block header flags (`pinned: user` / `stale: true`)
-    // are structural metadata: several Task Groups legitimately share the same
-    // flag line. Evidence lines stay globally unique.
-    if (trimmed === "" || trimmed.startsWith("#") || MEMORY_FLAG_LINE_RE.test(trimmed)) continue;
+    // Headings and the exact v12 block header flags (`pinned: user` /
+    // `stale: true`) are structural metadata: several Task Groups legitimately
+    // share the same canonical flag line. Every other line — including a
+    // non-canonical `pinned:`/`stale:` shape — is evidence and stays unique.
+    if (trimmed === "" || trimmed.startsWith("#") || CANONICAL_FLAG_LINES.has(trimmed)) continue;
     if (seen.has(trimmed)) {
       throw new CollectError(2, "duplicate workspace line in " + doc.rel + ": " + JSON.stringify(trimmed.slice(0, 80)));
     }
@@ -980,6 +989,12 @@ function buildManifest(selection: SelectionDoc, records: readonly SessionRecord[
       dualJudge: { enabled: false, agreementMetric: "cohen-kappa", trendOnly: true },
       nightlyRunsJudge: false,
       note: "The deterministic harness never calls a model. --live is manual only and never gating.",
+    },
+    gold: {
+      lineStatusPolicy: GOLD_LINE_STATUS_POLICY,
+      note:
+        "A fixture line is either current or stale, never both (pinned is orthogonal). " +
+        "validateGoldQueries rejects a line labelled both ways across queries; only an explicitly documented per-query fixture may set lineStatusPolicy to per-query.",
     },
     limits: { ciBudgetSeconds: 90, p95HitTokens: 512, p95LatencyMs: 500 },
     corpus: {
@@ -1255,7 +1270,19 @@ function verify(qualityDir: string): number {
   // Every surface that carries evidence text is scanned: the workspace only
   // mirrors the lines that ranking kept, while sessions/*.json still holds the
   // (de-identified) lines dropped from the workspace by de-duplication/caps.
-  const scanTargets: Array<[string, string]> = [["fixtures/workspace.json", workspaceText]];
+  // The workspace JSON metadata (schema/suite/provenance + doc rel names) is a
+  // separate surface from the concatenated file contents and is scanned too,
+  // so a path/secret pasted into e.g. provenance.workspaceLabel fails closed.
+  const workspaceMetadata = JSON.stringify({
+    schemaVersion: workspace.schemaVersion,
+    suite: workspace.suite,
+    provenance: workspace.provenance,
+    files: rels,
+  });
+  const scanTargets: Array<[string, string]> = [
+    ["fixtures/workspace.json", workspaceText],
+    ["fixtures/workspace.json#metadata", workspaceMetadata],
+  ];
   const sessionsDir = join(qualityDir, "sessions");
   for (const name of readdirSync(sessionsDir).sort()) {
     if (!name.endsWith(".json")) continue;

@@ -216,6 +216,39 @@ export interface SecurityLedgerVerification {
   checkpoint: SecurityLedgerCheckpoint;
 }
 
+/** Options for {@link repairSecurityLedgerHead}. */
+export interface RepairSecurityLedgerHeadOptions {
+  /** Self-reported operator identity recorded in the repair event detail.
+   *  Scrubbed/capped like every other detail; defaults to "operator" (the
+   *  CLI's actor default). */
+  actor?: string;
+}
+
+/** Result of {@link repairSecurityLedgerHead}. `before`/`after` are exactly the
+ *  checkpoint comparison `verifySecurityLedger` reports, so an operator sees
+ *  what the repair changed while the repair event keeps the claim itself. */
+export interface SecurityLedgerHeadRepairResult {
+  /** True when the chain verified and the head is consistent afterwards
+   *  (already consistent, or rebuilt by this call). */
+  ok: boolean;
+  /** True when a `security.repaired` event was appended and the head rebuilt. */
+  repaired: boolean;
+  /** The checkpoint reason that was repaired (null when nothing needed it). */
+  reason: SecurityLedgerCheckpointReason | null;
+  /** `verifySecurityLedger().checkpoint` BEFORE the repair. */
+  before: SecurityLedgerCheckpoint;
+  /** `verifySecurityLedger().checkpoint` AFTER the repair; null when nothing
+   *  was written (head already consistent, or the repair was refused). */
+  after: SecurityLedgerCheckpoint | null;
+  /** The appended `security.repaired` event, when one was written. */
+  event: SecurityEvent | null;
+  /** Operator identity recorded in the event detail ("operator" by default). */
+  actor: string;
+  /** Why the repair was refused/failed (broken chain, fenced state tree, lock
+   *  contention, head write failure). */
+  error?: string;
+}
+
 export interface RecordSecurityEventInput {
   action: string;
   /** Target/namespace of the event (default "-"). */
@@ -610,6 +643,22 @@ function headMismatchDetail(comparison: SecurityLedgerCheckpoint): string {
   return `reason=${reason}; expected=${claim(comparison.expected)}; actual=${claim(comparison.actual)}${error}; head re-baselined from the ledger files`;
 }
 
+/** One-line evidence detail for an explicit head repair: the checkpoint reason
+ *  plus the previous/expected/actual seq+count+hash, so an operator's repair
+ *  cannot silently erase WHAT disagreed (a deleted month file, a trimmed or
+ *  rewritten tail, a tampered count). The empty-ledger baseline is the zero
+ *  head (prev=seq=0 hash=genesis). */
+function headRepairDetail(comparison: SecurityLedgerCheckpoint, actor: string): string {
+  const claim = (value: SecurityLedgerHeadClaim | null): string =>
+    value === null ? "absent" : `seq=${String(value.seq)} count=${String(value.count)} hash=${value.hash}`;
+  const reason = comparison.reason ?? "unknown";
+  // A head-invalid repair replaces the corrupt file, so keep its parse/fence
+  // error as evidence too (a head-missing repair has none).
+  const error = comparison.error === undefined ? "" : `; error=${comparison.error}`;
+  return `reason=${reason}; prev=${claim(comparison.actual)}; expected=${claim(comparison.expected)}; actual=${claim(comparison.actual)}${error}; head re-baselined from the ledger files; actor=${actor}`
+    .slice(0, SECURITY_LEDGER_MAX_DETAIL_CHARS);
+}
+
 /**
  * Truncate a torn last line (one that does not end in "\n") and return how many
  * bytes were dropped; `null` means the file already ends with a newline.
@@ -747,6 +796,24 @@ function prepareLedgerDir(root: string): string | null {
   }
 }
 
+/** Append ONE already-chained event line to its monthly file (O_APPEND + fsync,
+ *  0600). The caller must hold the append lock and have proven the chain head;
+ *  the fsync makes the evidence durable before the head checkpoint claims it. */
+function appendEventLine(root: string, event: SecurityEvent, stamp: string): void {
+  const rel = `${SECURITY_LEDGER_DIR}/ledger-${stamp}.jsonl`;
+  const path = assertStatePath(root, rel);
+  const fd = openSync(path, "a", 0o600);
+  try {
+    fchmodSync(fd, 0o600);
+    writeSync(fd, `${JSON.stringify(event)}\n`);
+    // The ledger is evidence: flush the append before the caller continues.
+    // Missing one fsync on crash would break the chain at the last line.
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * Append ONE security event to the store's ledger.
  *
@@ -875,18 +942,7 @@ export function recordSecurityEvent(root: string, input: RecordSecurityEventInpu
     }
     const event = next({ at, action, ns, detail });
     for (const append of appends) {
-      const rel = `${SECURITY_LEDGER_DIR}/ledger-${append.stamp}.jsonl`;
-      const path = assertStatePath(root, rel);
-      const fd = openSync(path, "a", 0o600);
-      try {
-        fchmodSync(fd, 0o600);
-        writeSync(fd, `${JSON.stringify(append.event)}\n`);
-        // The ledger is evidence: flush the append before the caller continues.
-        // Missing one fsync on crash would break the chain at the last line.
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
+      appendEventLine(root, append.event, append.stamp);
     }
     // Head checkpoint LAST: the evidence line is already fsynced, so a crash
     // here leaves the recoverable head-behind window, never a head that claims
@@ -918,6 +974,136 @@ export function recordSecurityEvent(root: string, input: RecordSecurityEventInpu
   }
 }
 
+/**
+ * Explicitly rebuild `state/security-head.json` from the ledger files — the
+ * operator recovery path for the head states `security verify` reports but never
+ * fixes on its own (`head-missing`, `head-invalid`, `count|hash|seq-mismatch`;
+ * an explicit repair also re-baselines a recoverable `head-behind` window).
+ *
+ * Runs under the SAME append lock as `recordSecurityEvent`, so a rebuild cannot
+ * interleave with (or be clobbered by) a concurrent append. The chain is
+ * verified first and a BROKEN chain is refused without writing anything: the
+ * evidence may be tampered, and rebuilding the head of a broken ledger would
+ * launder that damage into a healthy checkpoint.
+ *
+ * On success the rebuild is anchored in the chain itself: a `security.repaired`
+ * event (`ns=state/security-head.json`, detail = reason + previous/expected/
+ * actual seq+count+hash) is appended and the new head points at that event, so
+ * `verifySecurityLedger` is fully healthy again AND the mismatch stays visible.
+ * An empty ledger is re-baselined from the zero head (seq 0 / genesis), exactly
+ * like the state before the first append.
+ *
+ * Idempotent: a consistent head is a no-op (`ok:true`, `repaired:false`), so
+ * running the CLI twice is safe. Failures are returned, never thrown (the
+ * operator sees `ok:false` + `error` and the CLI exits 1).
+ */
+export function repairSecurityLedgerHead(
+  root: string,
+  options: RepairSecurityLedgerHeadOptions = {},
+): SecurityLedgerHeadRepairResult {
+  const actor = cleanField(options.actor, 60) || "operator";
+  const refused = (before: SecurityLedgerCheckpoint, error: string): SecurityLedgerHeadRepairResult => ({
+    ok: false,
+    repaired: false,
+    reason: null,
+    before,
+    after: null,
+    event: null,
+    actor,
+    error,
+  });
+  const dir = prepareLedgerDir(root);
+  if (dir === null) {
+    return refused(
+      verifySecurityLedger(root).checkpoint,
+      "cannot prepare the security ledger directory (store root unreadable or state/ is fenced)",
+    );
+  }
+  const lock = acquireLedgerLock(dir);
+  if (lock === null) {
+    return refused(
+      verifySecurityLedger(root).checkpoint,
+      "cannot acquire the security ledger append lock (another writer holds it)",
+    );
+  }
+  try {
+    const verification = verifySecurityLedger(root);
+    if (!verification.ok) {
+      return refused(
+        verification.checkpoint,
+        `security ledger chain is broken, refusing to rebuild the head: ${verification.errors.slice(0, 2).join("; ")}`,
+      );
+    }
+    if (verification.checkpoint.ok) {
+      return { ok: true, repaired: false, reason: null, before: verification.checkpoint, after: null, event: null, actor };
+    }
+    const actual = verification.checkpoint.actual;
+    const reason = verification.checkpoint.reason ?? "head-missing";
+    if (actual === null) {
+      return refused(verification.checkpoint, "security ledger chain head could not be computed");
+    }
+    const nowAt = new Date().toISOString();
+    const event: SecurityEvent = {
+      v: SECURITY_LEDGER_VERSION,
+      seq: actual.seq + 1,
+      at: nowAt,
+      action: "security.repaired",
+      ns: SECURITY_HEAD_REL,
+      detail: headRepairDetail(verification.checkpoint, actor),
+      prevHash: actual.hash,
+      hash: "",
+    };
+    event.hash = chainHash(event.prevHash, event);
+    // Never target a month older than the newest ledger file on disk: the same
+    // file-order-equals-chain-order rule the append path enforces.
+    const newestStamp = latestLedgerStamp(ledgerFiles(root).files);
+    const stamp = newestStamp === "" ? fileStamp(nowAt) : maxStamp(newestStamp, fileStamp(nowAt));
+    let appended = false;
+    try {
+      appendEventLine(root, event, stamp);
+      appended = true;
+      writeHeadCheckpoint(root, {
+        version: SECURITY_HEAD_VERSION,
+        seq: event.seq,
+        hash: event.hash,
+        // Rebuilt from the ledger files, never from the disagreed checkpoint:
+        // the number of events actually on disk after this append.
+        count: actual.count + 1,
+        updatedAt: nowAt,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        repaired: false,
+        reason,
+        before: verification.checkpoint,
+        after: null,
+        event: appended ? event : null,
+        actor,
+        error: `cannot write the rebuilt security head: ${String(err)}`,
+      };
+    }
+    summaryCache.delete(resolve(root));
+    // Re-verify instead of trusting the writes: a torn/short write would leave a
+    // head that claims evidence the chain does not have.
+    const afterVerification = verifySecurityLedger(root);
+    const after = afterVerification.checkpoint;
+    const afterOk = afterVerification.ok && after.ok;
+    return {
+      ok: afterOk,
+      repaired: afterOk,
+      reason,
+      before: verification.checkpoint,
+      after,
+      event,
+      actor,
+      ...(afterOk ? {} : { error: `head rebuilt but the ledger no longer verifies: ${afterVerification.errors[0] ?? after.reason ?? "unknown"}` }),
+    };
+  } finally {
+    releaseLedgerLock(lock);
+  }
+}
+
 // ------------------------------------------------------------------- readers
 
 /** Ledger events, NEWEST first. Malformed lines are skipped (they are reported
@@ -934,6 +1120,19 @@ export function listSecurityEvents(root: string, options: ListSecurityEventsOpti
     ? Math.floor(options.limit as number)
     : 200;
   return selected.slice(Math.max(0, selected.length - limit)).reverse();
+}
+
+/** Human-readable reason the ledger may not be fully READ, or null when every
+ *  monthly file is readable. Unparseable lines are tamper evidence that readers
+ *  may skip and are NOT a read error; an unreadable directory or monthly file is,
+ *  because `listSecurityEvents` would otherwise return an empty/partial list
+ *  indistinguishable from a never-written ledger (operator CLI guard, R5 P2-2). */
+export function securityLedgerReadError(root: string): string | null {
+  const read = readAllEvents(root);
+  if (!read.unreadable) {
+    return null;
+  }
+  return read.errors[0] ?? "security ledger is unreadable";
 }
 
 /** Recompute the whole chain: per-event hash, prevHash link and contiguous

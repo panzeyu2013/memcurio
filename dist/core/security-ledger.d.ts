@@ -120,6 +120,37 @@ export interface SecurityLedgerVerification {
      *  chain failure. */
     checkpoint: SecurityLedgerCheckpoint;
 }
+/** Options for {@link repairSecurityLedgerHead}. */
+export interface RepairSecurityLedgerHeadOptions {
+    /** Self-reported operator identity recorded in the repair event detail.
+     *  Scrubbed/capped like every other detail; defaults to "operator" (the
+     *  CLI's actor default). */
+    actor?: string;
+}
+/** Result of {@link repairSecurityLedgerHead}. `before`/`after` are exactly the
+ *  checkpoint comparison `verifySecurityLedger` reports, so an operator sees
+ *  what the repair changed while the repair event keeps the claim itself. */
+export interface SecurityLedgerHeadRepairResult {
+    /** True when the chain verified and the head is consistent afterwards
+     *  (already consistent, or rebuilt by this call). */
+    ok: boolean;
+    /** True when a `security.repaired` event was appended and the head rebuilt. */
+    repaired: boolean;
+    /** The checkpoint reason that was repaired (null when nothing needed it). */
+    reason: SecurityLedgerCheckpointReason | null;
+    /** `verifySecurityLedger().checkpoint` BEFORE the repair. */
+    before: SecurityLedgerCheckpoint;
+    /** `verifySecurityLedger().checkpoint` AFTER the repair; null when nothing
+     *  was written (head already consistent, or the repair was refused). */
+    after: SecurityLedgerCheckpoint | null;
+    /** The appended `security.repaired` event, when one was written. */
+    event: SecurityEvent | null;
+    /** Operator identity recorded in the event detail ("operator" by default). */
+    actor: string;
+    /** Why the repair was refused/failed (broken chain, fenced state tree, lock
+     *  contention, head write failure). */
+    error?: string;
+}
 export interface RecordSecurityEventInput {
     action: string;
     /** Target/namespace of the event (default "-"). */
@@ -152,9 +183,39 @@ export declare function securityLedgerHead(root: string): SecurityHeadCheckpoint
  * tampering stays visible after the next ordinary append.
  */
 export declare function recordSecurityEvent(root: string, input: RecordSecurityEventInput): SecurityEvent | undefined;
+/**
+ * Explicitly rebuild `state/security-head.json` from the ledger files — the
+ * operator recovery path for the head states `security verify` reports but never
+ * fixes on its own (`head-missing`, `head-invalid`, `count|hash|seq-mismatch`;
+ * an explicit repair also re-baselines a recoverable `head-behind` window).
+ *
+ * Runs under the SAME append lock as `recordSecurityEvent`, so a rebuild cannot
+ * interleave with (or be clobbered by) a concurrent append. The chain is
+ * verified first and a BROKEN chain is refused without writing anything: the
+ * evidence may be tampered, and rebuilding the head of a broken ledger would
+ * launder that damage into a healthy checkpoint.
+ *
+ * On success the rebuild is anchored in the chain itself: a `security.repaired`
+ * event (`ns=state/security-head.json`, detail = reason + previous/expected/
+ * actual seq+count+hash) is appended and the new head points at that event, so
+ * `verifySecurityLedger` is fully healthy again AND the mismatch stays visible.
+ * An empty ledger is re-baselined from the zero head (seq 0 / genesis), exactly
+ * like the state before the first append.
+ *
+ * Idempotent: a consistent head is a no-op (`ok:true`, `repaired:false`), so
+ * running the CLI twice is safe. Failures are returned, never thrown (the
+ * operator sees `ok:false` + `error` and the CLI exits 1).
+ */
+export declare function repairSecurityLedgerHead(root: string, options?: RepairSecurityLedgerHeadOptions): SecurityLedgerHeadRepairResult;
 /** Ledger events, NEWEST first. Malformed lines are skipped (they are reported
  *  by {@link verifySecurityLedger}); a filter of "restore.*" selects a prefix. */
 export declare function listSecurityEvents(root: string, options?: ListSecurityEventsOptions): SecurityEvent[];
+/** Human-readable reason the ledger may not be fully READ, or null when every
+ *  monthly file is readable. Unparseable lines are tamper evidence that readers
+ *  may skip and are NOT a read error; an unreadable directory or monthly file is,
+ *  because `listSecurityEvents` would otherwise return an empty/partial list
+ *  indistinguishable from a never-written ledger (operator CLI guard, R5 P2-2). */
+export declare function securityLedgerReadError(root: string): string | null;
 /** Recompute the whole chain: per-event hash, prevHash link and contiguous
  *  sequence numbers. Returns every problem instead of stopping at the first, so
  *  an operator sees the full damage.

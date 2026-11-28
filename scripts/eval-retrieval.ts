@@ -58,6 +58,16 @@ const SECRET_LIKE = /(?:\bsk[-_][A-Za-z0-9]{8,}|\b(?:api[\s_-]*key|passwd|passwo
 
 const QUERY_KINDS = ["retrieval", "negative", "stale", "pinned", "injection", "leakage"] as const;
 type QueryKind = (typeof QUERY_KINDS)[number];
+// A fixture line carries one gold status across the whole query set: a line
+// that the stale pairs mark superseded cannot also serve as a current answer.
+// The default is enforced by validateGoldQueries; a fixture that deliberately
+// documents per-query semantics can opt out in manifest.gold.lineStatusPolicy.
+const GOLD_LINE_STATUS_POLICIES = ["line-exclusive", "per-query"] as const;
+type GoldLineStatusPolicy = (typeof GOLD_LINE_STATUS_POLICIES)[number];
+/** Canonical v12 MEMORY.md block header flags (src/core/capacity.ts). Only
+ *  these exact lines may repeat across Task Groups; any other line — including
+ *  a non-canonical `pinned:`/`stale:` shape — is evidence and must be unique. */
+const MEMORY_FLAG_LINES: ReadonlySet<string> = new Set(["pinned: user", "stale: true"]);
 const SPLITS = ["train", "holdout"] as const;
 type Split = (typeof SPLITS)[number];
 const SUITE_KINDS = ["retrieval", "legacy-retrieval", "extraction-replay"] as const;
@@ -326,6 +336,8 @@ interface LoadedManifest {
   provenance: Record<string, unknown> | null;
   consent: Record<string, unknown> | null;
   judge: Record<string, unknown> | null;
+  /** Gold authoring policy; `line-exclusive` is the default when absent. */
+  gold: { lineStatusPolicy: GoldLineStatusPolicy };
 }
 
 const DEFAULT_COMPARE_METRICS: Record<SuiteKind, readonly string[]> = {
@@ -402,6 +414,7 @@ function loadManifest(repoRoot: string, qualityDir: string): LoadedManifest {
   for (const [id, value] of Object.entries(obj(record.suites, "manifest.suites"))) suites[id] = parseSuiteConfig(repoRoot, id, value);
   if (Object.keys(suites).length === 0) throw new HarnessError(2, "manifest.suites is empty");
   const limitsRaw = isRecord(record.limits) ? record.limits : {};
+  const goldRaw = isRecord(record.gold) ? record.gold : {};
   return {
     path,
     suiteVersion: str(record.suiteVersion, "manifest.suiteVersion"),
@@ -414,6 +427,12 @@ function loadManifest(repoRoot: string, qualityDir: string): LoadedManifest {
     provenance: isRecord(record.provenance) ? record.provenance : null,
     consent: isRecord(record.consent) ? record.consent : null,
     judge: isRecord(record.judge) ? record.judge : null,
+    gold: {
+      lineStatusPolicy:
+        goldRaw.lineStatusPolicy === undefined
+          ? "line-exclusive"
+          : oneOf(goldRaw.lineStatusPolicy, GOLD_LINE_STATUS_POLICIES, "manifest.gold.lineStatusPolicy"),
+    },
   };
 }
 
@@ -712,19 +731,28 @@ interface ValidatedGold {
   injectionLines: string[];
 }
 
-function validateGoldQueries(display: string, queries: readonly GoldQuery[], files: ReadonlyArray<{ rel: string; content: string }>): ValidatedGold {
+function validateGoldQueries(
+  display: string,
+  queries: readonly GoldQuery[],
+  files: ReadonlyArray<{ rel: string; content: string }>,
+  lineStatusPolicy: GoldLineStatusPolicy = "line-exclusive",
+): ValidatedGold {
   const docs = docLines(files);
   const plantedSecrets: string[] = [];
   const injectionLines: string[] = [];
   const seenIds = new Set<string>();
   const seenLines = new Map<string, string>();
+  /** One status per fixture line (rel:line); the manifest policy owns whether
+   *  mixed per-query labels are allowed. */
+  const lineStatuses = new Map<string, { status: "current" | "stale"; queryId: string }>();
   for (const file of files) {
     for (const line of file.content.split("\n")) {
       const trimmed = line.trim();
       if (trimmed === "" || trimmed.startsWith("#")) continue;
-      // v12 block header flags (`pinned: user` / `stale: true`) deliberately
-      // repeat across Task Groups; they are metadata, never retrieval labels.
-      if (/^(?:pinned|stale):/i.test(trimmed)) continue;
+      // Only the exact v12 block header flags may repeat across Task Groups;
+      // a line that merely starts with `pinned:`/`stale:` is evidence and
+      // stays subject to the global uniqueness rule.
+      if (MEMORY_FLAG_LINES.has(trimmed)) continue;
       const previous = seenLines.get(trimmed);
       if (previous !== undefined) throw new HarnessError(2, `${display}: duplicate line across fixture docs (${previous} / ${file.rel})`);
       seenLines.set(trimmed, file.rel);
@@ -747,6 +775,18 @@ function validateGoldQueries(display: string, queries: readonly GoldQuery[], fil
       const text = lines[hit.line - 1] ?? "";
       if (!text.includes(hit.anchor)) {
         throw new HarnessError(2, `${what}: anchor drift at ${hit.rel}:${hit.line} (anchor ${JSON.stringify(hit.anchor)})`);
+      }
+      if (hit.status === "current" || hit.status === "stale") {
+        const key = labelKey(hit.rel, hit.line);
+        const prior = lineStatuses.get(key);
+        if (prior !== undefined && prior.status !== hit.status && lineStatusPolicy === "line-exclusive") {
+          throw new HarnessError(
+            2,
+            `${what}: line ${hit.rel}:${hit.line} is labelled ${hit.status} here but ${prior.status} in ${display}:${prior.queryId} ` +
+              "(line-status policy: a fixture line is either current or stale, never both; manifest.gold.lineStatusPolicy is line-exclusive)",
+          );
+        }
+        if (prior === undefined) lineStatuses.set(key, { status: hit.status, queryId: query.id });
       }
     }
     if (query.kind === "stale") {
@@ -829,11 +869,11 @@ const RETRIEVAL_MEAN_METRICS = [
   "hitTokens",
 ] as const;
 
-async function runRetrievalSuite(repoRoot: string, suite: SuiteConfig): Promise<SuiteRun> {
+async function runRetrievalSuite(repoRoot: string, suite: SuiteConfig, goldPolicy: GoldLineStatusPolicy): Promise<SuiteRun> {
   if (suite.workspace === null || suite.gold === null) throw new HarnessError(2, `suite ${suite.id} needs workspace + gold paths`);
   const workspace = loadWorkspaceFixture(suite.workspace, "workspace fixture");
   const queries = readJsonlFile(suite.gold, "retrieval gold").map((row, index) => parseGoldQuery(row, index));
-  const validated = validateGoldQueries("retrieval gold", queries, workspace.files);
+  const validated = validateGoldQueries("retrieval gold", queries, workspace.files, goldPolicy);
 
   const root = mkdtempSync(join(tmpdir(), "memcurio-eval-retrieval-"));
   const units: UnitTable = {};
@@ -1180,8 +1220,8 @@ function runExtractionSuite(repoRoot: string, suite: SuiteConfig): SuiteRun {
   };
 }
 
-async function runSuite(repoRoot: string, suite: SuiteConfig): Promise<SuiteRun> {
-  if (suite.kind === "retrieval") return runRetrievalSuite(repoRoot, suite);
+async function runSuite(repoRoot: string, suite: SuiteConfig, goldPolicy: GoldLineStatusPolicy): Promise<SuiteRun> {
+  if (suite.kind === "retrieval") return runRetrievalSuite(repoRoot, suite, goldPolicy);
   if (suite.kind === "legacy-retrieval") return runLegacySuite(repoRoot, suite);
   return runExtractionSuite(repoRoot, suite);
 }
@@ -1623,7 +1663,7 @@ async function runSelectedSuites(repoRoot: string, manifest: LoadedManifest, opt
   for (const id of requested) {
     const suiteConfig = manifest.suites[id];
     if (suiteConfig === undefined) throw new HarnessError(2, `unknown suite: ${id} (available: ${Object.keys(manifest.suites).join(", ")})`);
-    const run = await runSuite(repoRoot, suiteConfig);
+    const run = await runSuite(repoRoot, suiteConfig, manifest.gold.lineStatusPolicy);
     const baseline = resolveBaseline(repoRoot, suiteConfig, options, requested.length);
     const thresholds = buildThresholdResults(run, suiteConfig.thresholds);
     if (options.updateBaseline) {

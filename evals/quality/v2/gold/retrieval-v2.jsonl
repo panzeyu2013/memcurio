@@ -18,7 +18,7 @@
 {"id":"q018","kind":"retrieval","split":"train","query":"18.9k LOC schema v11 GC gate generation host peer 0.2.2-rc.3","hits":[{"rel":"MEMORY.md","line":65,"anchor":"generation","grade":3,"status":"current"}]}
 {"id":"q019","kind":"retrieval","split":"train","query":"Phase-2 提交时序 prepareGeneration applyGeneration markGenerationCommitted discard","hits":[{"rel":"MEMORY.md","line":66,"anchor":"markGenerationCommitted","grade":3,"status":"current"}]}
 {"id":"q020","kind":"retrieval","split":"train","query":"探针实锤 usage=0 块 artifact 全删 usage=1 全保留","hits":[{"rel":"MEMORY.md","line":78,"anchor":"artifact","grade":3,"status":"current"}]}
-{"id":"q021","kind":"retrieval","split":"train","query":"P0-2 planConsolidation 窗口外 selected 行 pruned rollout summary 块删除","hits":[{"rel":"MEMORY.md","line":79,"anchor":"planConsolidation","grade":3,"status":"current"}]}
+{"id":"q021","kind":"retrieval","split":"train","query":"P0-2 planConsolidation 窗口外 selected pruned 已修 R2-1 entryRetentionSafety engine.ts:1417-1438 门控 recovery pruning rollout summary","hits":[{"rel":"rollout_summaries/s11-final-gate.md","line":9,"anchor":"R2-1","grade":3,"status":"current"}]}
 {"id":"q022","kind":"retrieval","split":"train","query":"usage 记账入口 不记账入口 memory_read MEMORY.md 主消费路径零信号","hits":[{"rel":"MEMORY.md","line":80,"anchor":"memory_read","grade":3,"status":"current"}]}
 {"id":"q023","kind":"retrieval","split":"train","query":"30 90 365 天 只被注入 从未 cite 的知识块是否还在","hits":[{"rel":"MEMORY.md","line":81,"anchor":"只被注入","grade":3,"status":"current"}]}
 {"id":"q024","kind":"retrieval","split":"holdout","query":"stageSelect stageOutsideWindow stagePruneRetention rule provider ad-hoc 追加","hits":[{"rel":"MEMORY.md","line":82,"anchor":"stagePruneRetention","grade":3,"status":"current"}]}

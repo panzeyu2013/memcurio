@@ -79,7 +79,7 @@ DSH Web（浏览器）
 | 上下文 | `store.list()` | → 可浏览的工作区 store 列表（只读） | scope 派生 + 各 store config 存在性 |
 | 读 | `memory.search(query, topK)` | → hits（rel/line/content 截断 500）+ blocked 计数；**服务端再脱敏 + 注入过滤** | `api.ts` integrationSearch → `core/search.ts` |
 | 读 | `memory.tree/list/read` | 目录树/分页/内容（行/Token 截断、再脱敏、符号链接拒绝） | `api.ts` integrationList/Read → `core/read.ts` |
-| 读 | `memory.status` | stage1 计数/notes/队列/审计数 + notesQuota（files/bytes/上限/overQuota；仅 `api.integrationStatus` 的模型面，`services/memory.status` 暂未接）+ capacity（软/硬限、组数、adhoc、unreadable）+ consolidation.blocked/deferredNotes/repairHint + recovery（pending/degraded/conflicts） | `api.ts` integrationStatus（模型 `memory_status`）；workbench 快照取自 `services/memory.status` |
+| 读 | `memory.status` | stage1 计数/notes/队列/审计数 + notesQuota（files/bytes/上限/overQuota；`api.integrationStatus`、`services/memory.status` 与 `/memcurio/snapshot` 同源投影，见 [contract.md](contract.md)）+ capacity（软/硬限、组数、adhoc、unreadable）+ consolidation.blocked/deferredNotes/repairHint + recovery（pending/degraded/conflicts） | `api.ts` integrationStatus（模型 `memory_status`）；workbench 快照取自 `services/memory.status` |
 | 注入 | `inject.static()` | → 静态上下文全文 + 预算内裁剪后形态（预览） | `engine.buildStaticContext` |
 | 注入 | `inject.simulate(query)` | **注入模拟器**（手动预览，非自动注入）：query → 预算派生 4–8 命中+来源+blocked+脱敏预览+预算占用 | `engine.buildDynamicContext` / `searchMemory` 内部组装 |
 | 用量 | `usage.list/byKey` | usage_count/last_usage（db stage 行；预览路径不计数） | `src/services/usage.ts`（最近命中时间线为客户端对 usage-tick 增量的折叠，宿主无内存态） |

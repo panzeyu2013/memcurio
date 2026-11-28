@@ -50,6 +50,12 @@ jobs:
       - run: test -f dist/plugin/index.js -a -f dist/engine.js -a -f dist/core/db.js -a -f lib/client.js
       - run: bun run pack:check
       - run: bun run eval:lexical
+      # Deterministic eval v2 (de-identified real-session fixture): verify the
+      # privacy/provenance fixture + byte-identical offline rebuild first, then
+      # run the retrieval/extraction-replay suites against the committed
+      # baseline. Same lane as nightly.yml: no model, no network, well under 1s.
+      - run: bun run eval:collect verify
+      - run: bun run eval:retrieval:v2
       # Committed dist/ must stay in sync with source. This check runs AFTER
       # pack:check (which rebuilds dist): a fresh build must not change the
       # committed artifacts — including the rebuild pack:check itself produced.

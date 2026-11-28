@@ -24,7 +24,9 @@ import {
   SECURITY_HEAD_VERSION,
   SECURITY_LEDGER_DIR,
   SECURITY_LEDGER_GENESIS,
+  repairSecurityLedgerHead,
   securityLedgerHead,
+  securityLedgerReadError,
   securityLedgerSummary,
   verifySecurityLedger,
 } from "../src/core/security-ledger.js";
@@ -803,6 +805,232 @@ describe("security ledger head checkpoint (tail-loss detection)", () => {
     expect(verification.checkpoint.expected).toEqual(verification.checkpoint.actual);
     expect(securityLedgerSummary(root)).toMatchObject({ count: 16, chainOk: true, checkpointOk: true });
   }, 30_000);
+});
+
+describe("explicit security ledger head repair (R5 P2-1)", () => {
+  function headPath(): string {
+    return join(root, SECURITY_HEAD_REL);
+  }
+
+  test("head-missing: repair rebuilds the head from the ledger and appends security.repaired evidence", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "three" });
+    const ledgerHash = readEvents()[2]?.hash ?? "";
+    unlinkSync(headPath());
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ present: false, ok: false, reason: "head-missing" });
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops-repair" });
+    expect(result).toMatchObject({ ok: true, repaired: true, reason: "head-missing", actor: "ops-repair" });
+    expect(result.before.expected).toBeNull();
+    expect(result.before.actual).toMatchObject({ seq: 3, count: 3 });
+    expect(result.event).toMatchObject({ seq: 4, action: "security.repaired", ns: SECURITY_HEAD_REL });
+    expect(result.event?.prevHash).toBe(ledgerHash);
+    expect(result.event?.detail).toContain("reason=head-missing");
+    expect(result.event?.detail).toContain(`prev=seq=3 count=3 hash=${ledgerHash}`);
+    expect(result.event?.detail).toContain("actor=ops-repair");
+    expect(result.after).toMatchObject({ present: true, ok: true, expected: { seq: 4, count: 4 } });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4, hash: result.event?.hash });
+
+    // The rebuilt head is consistent and the next ordinary append keeps it so.
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 4, checkpoint: { ok: true } });
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after repair" })?.seq).toBe(5);
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 5, count: 5 });
+    expect(verifySecurityLedger(root).checkpoint.ok).toBe(true);
+
+    // Idempotent: a second repair is a no-op, not a second evidence event.
+    const again = repairSecurityLedgerHead(root);
+    expect(again).toMatchObject({ ok: true, repaired: false, reason: null, after: null, event: null });
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(1);
+  });
+
+  test("trimmed tail: repair re-baselines from the surviving chain and records the lost claim", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "restore.refused", ns: "MEMORY.md", detail: "two" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "three" });
+    const file = ledgerFile();
+    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+    const lostHash = (JSON.parse(lines[2] ?? "{}") as SecurityEvent).hash;
+    writeFileSync(file, `${lines.slice(0, -1).join("\n")}\n`);
+    const before = verifySecurityLedger(root);
+    expect(before).toMatchObject({ ok: true, count: 2 });
+    expect(before.checkpoint).toMatchObject({
+      ok: false,
+      reason: "count-mismatch",
+      expected: { seq: 3, count: 3 },
+      actual: { seq: 2, count: 2 },
+    });
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: true, repaired: true, reason: "count-mismatch" });
+    expect(result.event?.seq).toBe(3);
+    expect(result.event?.detail).toContain("reason=count-mismatch");
+    expect(result.event?.detail).toContain(`expected=seq=3 count=3 hash=${lostHash}`);
+    expect(result.event?.detail).toContain("actual=seq=2 count=2 hash=");
+    expect(result.after).toMatchObject({ ok: true, expected: { seq: 3, count: 3 } });
+    const healed = verifySecurityLedger(root);
+    expect(healed).toMatchObject({ ok: true, count: 3 });
+    expect(healed.checkpoint.ok).toBe(true);
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after repair" })?.seq).toBe(4);
+    expect(verifySecurityLedger(root).checkpoint.ok).toBe(true);
+  });
+
+  test("rewritten tail: repair keeps the expected/actual hashes as evidence", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "evidence" });
+    const file = ledgerFile();
+    const events = readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as SecurityEvent);
+    const expectedHash = events[1]?.hash ?? "";
+    const rewritten = events[1] as SecurityEvent;
+    rewritten.action = "write.approval";
+    rewritten.detail = "benign";
+    rewritten.hash = chainHashFor(rewritten);
+    const actualHash = rewritten.hash;
+    writeFileSync(file, `${events.map((event) => JSON.stringify(event)).join("\n")}\n`);
+    const tampered = verifySecurityLedger(root);
+    expect(tampered.ok).toBe(true);
+    expect(tampered.checkpoint).toMatchObject({ ok: false, reason: "hash-mismatch" });
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: true, repaired: true, reason: "hash-mismatch" });
+    expect(result.event?.seq).toBe(3);
+    expect(result.event?.detail).toContain(`expected=seq=2 count=2 hash=${expectedHash}`);
+    expect(result.event?.detail).toContain(`actual=seq=2 count=2 hash=${actualHash}`);
+    expect(verifySecurityLedger(root).checkpoint.ok).toBe(true);
+    expect(recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "after repair" })?.seq).toBe(4);
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 4, count: 4 } });
+  });
+
+  test("a tampered head.count is repaired from the ledger files, never trusted", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "a" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "b" });
+    const saved = JSON.parse(readFileSync(headPath(), "utf8")) as Record<string, unknown>;
+    saved.count = 7;
+    writeFileSync(headPath(), JSON.stringify(saved));
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({
+      ok: false,
+      reason: "count-mismatch",
+      expected: { count: 7 },
+      actual: { count: 2 },
+    });
+
+    const result = repairSecurityLedgerHead(root);
+    expect(result).toMatchObject({ ok: true, repaired: true, reason: "count-mismatch" });
+    expect(result.event?.detail).toContain("expected=seq=2 count=7");
+    expect(result.event?.detail).toContain("actual=seq=2 count=2");
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 3, count: 3 } });
+    // Normal appends keep working on the rebuilt head (count from the ledger).
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after repair" })?.seq).toBe(4);
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 4, count: 4 } });
+  });
+
+  test("a broken chain is refused: nothing is written and no head is rebuilt", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const file = ledgerFile();
+    // Edit a complete line without re-hashing it: the chain (not the head) fails.
+    writeFileSync(file, readFileSync(file, "utf8").replace("one", "rewritten"));
+    const ledgerBefore = readFileSync(file, "utf8");
+    const headBefore = readFileSync(headPath(), "utf8");
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: false, repaired: false, event: null, after: null });
+    expect(result.error).toContain("chain is broken");
+    expect(result.error).toContain("hash mismatch");
+    // Evidence and head are untouched: a broken chain is never re-baselined.
+    expect(readFileSync(file, "utf8")).toBe(ledgerBefore);
+    expect(readFileSync(headPath(), "utf8")).toBe(headBefore);
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+    expect(verifySecurityLedger(root).ok).toBe(false);
+  });
+
+  test("an empty ledger with a stale head is re-baselined from the zero head", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "three" });
+    for (const name of ledgerFiles()) {
+      unlinkSync(join(ledgerDir(), name));
+    }
+    const before = verifySecurityLedger(root);
+    expect(before).toMatchObject({ ok: true, count: 0 });
+    expect(before.checkpoint).toMatchObject({ ok: false, reason: "count-mismatch", expected: { seq: 3, count: 3 } });
+    expect(before.checkpoint.actual).toMatchObject({ seq: 0, count: 0, hash: SECURITY_LEDGER_GENESIS });
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: true, repaired: true, reason: "count-mismatch" });
+    expect(result.event?.seq).toBe(1);
+    expect(result.event?.prevHash).toBe(SECURITY_LEDGER_GENESIS);
+    expect(result.event?.detail).toContain(`prev=seq=0 count=0 hash=${SECURITY_LEDGER_GENESIS}`);
+    expect(result.after).toMatchObject({ ok: true, expected: { seq: 1, count: 1 } });
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 1 });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 1, count: 1 });
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after repair" })?.seq).toBe(2);
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 2, count: 2 } });
+  });
+
+  test("a healthy empty ledger is a no-op and a fenced ledger directory is refused", () => {
+    const noop = repairSecurityLedgerHead(root);
+    expect(noop).toMatchObject({ ok: true, repaired: false, reason: null, event: null, after: null });
+    expect(noop.before).toMatchObject({ present: false, ok: true });
+    expect(ledgerFiles()).toHaveLength(0);
+
+    rmSync(ledgerDir(), { recursive: true, force: true });
+    writeFileSync(ledgerDir(), "not a directory");
+    const refused = repairSecurityLedgerHead(root);
+    expect(refused).toMatchObject({ ok: false, repaired: false, event: null });
+    expect(refused.error).toContain("cannot prepare the security ledger directory");
+  });
+
+  test("a head-behind crash window can also be repaired explicitly (reason recorded)", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const checkpointAfterTwo = readFileSync(headPath(), "utf8");
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "three" });
+    writeFileSync(headPath(), checkpointAfterTwo);
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: false, reason: "head-behind" });
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: true, repaired: true, reason: "head-behind" });
+    expect(result.event?.seq).toBe(4);
+    expect(result.event?.detail).toContain("reason=head-behind");
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 4, checkpoint: { ok: true } });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+  });
+
+  test("a head path that cannot be written refuses after anchoring the event (fail-soft evidence)", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    const outside = join(root, "outside-head.json");
+    writeFileSync(outside, "do-not-touch");
+    unlinkSync(headPath());
+    symlinkSync(outside, headPath());
+    const result = repairSecurityLedgerHead(root);
+    expect(result).toMatchObject({ ok: false, repaired: false, after: null });
+    expect(result.error).toContain("cannot write the rebuilt security head");
+    // The evidence line is anchored even when the head write is fenced; the
+    // outside file is never followed, and the corrupt-head reason is kept.
+    expect(result.event?.seq).toBe(2);
+    expect(result.event?.detail).toContain("reason=head-invalid");
+    expect(result.event?.detail).toContain("error=security head checkpoint is not a safe state path");
+    expect(readFileSync(outside, "utf8")).toBe("do-not-touch");
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 2, checkpoint: { reason: "head-invalid" } });
+  });
+
+  test("securityLedgerReadError reports an unreadable ledger but not tamper lines", () => {
+    expect(securityLedgerReadError(root)).toBeNull();
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    expect(securityLedgerReadError(root)).toBeNull();
+    // A complete but invalid line is tamper evidence a reader may skip, not a
+    // read error: verify reports it and list still shows the valid events.
+    writeFileSync(ledgerFile(), `${readFileSync(ledgerFile(), "utf8")}not-json-at-all\n`);
+    expect(securityLedgerReadError(root)).toBeNull();
+    // An unreadable ledger directory must not read as an empty ledger.
+    rmSync(ledgerDir(), { recursive: true, force: true });
+    writeFileSync(ledgerDir(), "not a directory");
+    expect(securityLedgerReadError(root)).toContain("security ledger directory is unreadable");
+  });
 });
 
 describe("security actions wired into the destructive store paths", () => {

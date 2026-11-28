@@ -262,7 +262,7 @@
   },
   "provenance": null,
   "source": {
-    "gitHead": "ef8a1826d25dc4d1f0601fc6537013c4621f5e9d",
+    "gitHead": "67c31d8aae1ce360636ef2bd20f86a59b90982ed",
     "dirtyPaths": 5,
     "note": "recorded with 5 in-flight path(s) under src/scripts/client; regenerate after those merges land"
   }

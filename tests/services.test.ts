@@ -446,11 +446,16 @@ describe("integration context (memory_context tool surface)", () => {
     const empty = await integrationContext(dir);
     expect(empty.summary).toBe("");
     expect(empty.instructions).toBe("");
+    // An empty store is NOT a degraded one: no marker, no reason (R5 P2-2).
+    expect(empty.degraded).toBeUndefined();
+    expect(empty.reason).toBeUndefined();
     // The guide rides WITH the summary: once the store has one, both come back.
     writeWorkspaceText(dir, "memory_summary.md", "v1\n\n## User preferences\n\n- 项目用 bun\n");
     const filled = await integrationContext(dir);
     expect(filled.summary).toContain("<<<MEMORY_SUMMARY");
     expect(filled.instructions).toContain("## memory");
+    expect(filled.degraded).toBeUndefined();
+    expect(filled.reason).toBeUndefined();
   });
 });
 
@@ -689,6 +694,13 @@ describe("recovery degradation parity (R4C-3)", () => {
     expect(api.recovery.degraded).toBe(true);
     expect(api.recovery.pending).toMatchObject({ id: "0123456789abcdef" });
 
+    // R5 P2-2: memory_context must report the recovery instead of echoing an
+    // empty store; the reason is the fixed phrase, never a path. Before this
+    // gate the face answered {summary:"", instructions:""} with no marker.
+    const context = await integrationContext(root);
+    expect(context).toEqual({ summary: "", instructions: "", degraded: true, reason: "recovery is pending" });
+    expect(context.reason ?? "").not.toContain(root);
+
     // The workbench faces must forward the core gate verdict instead of
     // rendering an empty answer as "no memory matches".
     expect(await memorySearch(root, "durable fact")).toEqual({ hits: [], blocked: 0, degraded: true, truncated: false });
@@ -707,6 +719,7 @@ describe("recovery degradation parity (R4C-3)", () => {
     const root = makeStore("recovery-manifest");
     ensureLayout(root);
     writeWorkspaceText(root, "MEMORY.md", "old handbook\n");
+    writeWorkspaceText(root, "memory_summary.md", "v1\n\n## User Profile\n\n- summary from before the crash\n");
     prepareGeneration(
       root,
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -727,6 +740,12 @@ describe("recovery degradation parity (R4C-3)", () => {
     expect(state.recovery.degraded).toBe(true);
     const api = await integrationStatus(root);
     expect(api.recovery.degraded).toBe(true);
+
+    // memory_context gates on the OR of both predicates (R4C-3 parity): the
+    // marker alone is not the whole verdict, so a parked manifest with no
+    // marker must still withhold the (here: untouched) summary and say why.
+    const context = await integrationContext(root);
+    expect(context).toEqual({ summary: "", instructions: "", degraded: true, reason: "recovery is pending" });
   });
 });
 

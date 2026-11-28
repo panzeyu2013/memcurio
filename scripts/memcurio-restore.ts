@@ -20,6 +20,8 @@
  *   bun scripts/memcurio-restore.ts notes revoke --root <store> --id <note-id> \
  *       [--reason <text>] [--actor ops] [--json]
  *   bun scripts/memcurio-restore.ts security verify --root <store> [--json]
+ *   bun scripts/memcurio-restore.ts security verify --root <store> --repair-head \
+ *       --confirm [--actor ops] [--json]
  *   bun scripts/memcurio-restore.ts security list --root <store> \
  *       [--limit <n>] [--action <action|prefix.*>] [--json]
  *
@@ -35,9 +37,17 @@
  * can write the store can run these commands; the lease/CAS checks are
  * accidental-corruption guards, not an identity boundary.
  *
+ * `security verify --repair-head --confirm` is the explicit recovery path for a
+ * missing/inconsistent head checkpoint (`state/security-head.json`): the chain is
+ * verified first and a broken chain is refused, otherwise the head is rebuilt
+ * from the ledger files and a `security.repaired` event records the mismatch.
+ * Without `--confirm` it is a usage error; a consistent head is a no-op.
+ *
  * Exit codes: 0 success, 1 refused/failed (a `security verify` finding is a
  * failure too), 2 usage error.
  */
+import { statSync } from "node:fs";
+
 import {
   integrationResolveConflict,
   inspectConflictBundles,
@@ -47,6 +57,8 @@ import {
   verifySecurityLedger,
 } from "../src/api.js";
 import { rootDir } from "../src/core/paths.js";
+import { repairSecurityLedgerHead, securityLedgerReadError } from "../src/core/security-ledger.js";
+import type { SecurityLedgerHeadRepairResult } from "../src/core/security-ledger.js";
 import {
   RESTORE_RELS,
   RestoreError,
@@ -80,13 +92,19 @@ const USAGE = [
   "  security verify    recompute the security ledger hash chain and compare it",
   "                     with state/security-head.json (detects a deleted month",
   "                     file or trimmed tail lines); exit 1 on any mismatch",
+  "                     --repair-head --confirm: explicitly rebuild a missing/",
+  "                     mismatched head from the ledger files (refused when the",
+  "                     chain itself is broken; appends security.repaired evidence)",
   "  security list      list recorded security events, newest first",
   "",
   "options:",
   "  --root <dir>        store root (default: $MEMCURIO_ROOT or ~/.memcurio)",
   "  --rel <file>        MEMORY.md | memory_summary.md (required for plan/apply)",
   "  --source <name>     \"latest\" or a state/history entry name (default: latest)",
-  "  --confirm <sha12>   current file sha256 prefix printed by plan (required for apply)",
+  "  --confirm <sha12>   current file sha256 prefix printed by plan (required for apply);",
+  "                      a bare --confirm acknowledges security verify --repair-head",
+  "  --repair-head       security verify: rebuild state/security-head.json (requires",
+  "                      --confirm; exit 1 when the chain is broken, 2 without --confirm)",
   "  --id <value>        conflict bundle id (conflicts resolve) or note id",
   "                      (notes revoke)",
   "  --reason <text>     operator reason recorded with a note revocation",
@@ -139,6 +157,9 @@ interface CliArgs {
   /** R3-G5: write history bytes that trip the injection scan (fail-closed by
    *  default). Only meaningful for apply. */
   allowUnsafe: boolean;
+  /** `security verify`: rebuild a missing/inconsistent head checkpoint instead
+   *  of only reporting it (requires --confirm). */
+  repairHead: boolean;
   json: boolean;
 }
 
@@ -222,6 +243,7 @@ function parseArgs(argv: string[]): CliArgs {
   let dryRun = false;
   let allowDegraded = false;
   let allowUnsafe = false;
+  let repairHead = false;
   let json = false;
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index] ?? "";
@@ -241,6 +263,14 @@ function parseArgs(argv: string[]): CliArgs {
       continue;
     }
     if (arg === "--confirm") {
+      // apply echoes the plan's sha12; `security verify --repair-head` only needs
+      // an explicit acknowledgement, so a bare trailing --confirm is accepted
+      // here and rejected for apply below (a value is still read when present).
+      const value = argv[index + 1];
+      if (value === undefined || value.startsWith("--")) {
+        confirm = "";
+        continue;
+      }
       confirm = takeValue(argv, ++index, "--confirm");
       continue;
     }
@@ -280,6 +310,10 @@ function parseArgs(argv: string[]): CliArgs {
       allowUnsafe = true;
       continue;
     }
+    if (arg === "--repair-head") {
+      repairHead = true;
+      continue;
+    }
     if (arg === "--json") {
       json = true;
       continue;
@@ -297,6 +331,7 @@ function parseArgs(argv: string[]): CliArgs {
     dryRun,
     allowDegraded,
     allowUnsafe,
+    repairHead,
     json,
   };
   if (rel !== undefined) {
@@ -317,8 +352,19 @@ function parseArgs(argv: string[]): CliArgs {
   if ((command === "plan" || command === "apply") && args.rel === undefined) {
     throw new UsageError("--rel is required for plan/apply");
   }
-  if (command === "apply" && !dryRun && args.confirm === undefined) {
+  if (command === "apply" && !dryRun && (args.confirm === undefined || args.confirm === "")) {
     throw new UsageError("--confirm is required for apply (copy it from the plan output)");
+  }
+  if (repairHead) {
+    if (command !== "security.verify") {
+      throw new UsageError("--repair-head is only valid for security verify");
+    }
+    if (confirm === undefined) {
+      // Rebuilding the head is a deliberate write: never infer the opt-in.
+      throw new UsageError("--repair-head requires --confirm to write the rebuilt head");
+    }
+  } else if (command === "security.verify" && confirm !== undefined) {
+    throw new UsageError("--confirm is only valid for apply or security verify --repair-head");
   }
   if (args.allowUnsafe && command !== "apply") {
     // A dangerous opt-in must never look like it did something on a read-only
@@ -359,6 +405,31 @@ function parseArgs(argv: string[]): CliArgs {
     throw new UsageError("--id/--resolution are only valid for conflicts resolve or notes revoke");
   }
   return args;
+}
+
+/** `security verify|list` must never read a missing or unreadable `--root` as a
+ *  healthy empty ledger (R5 P2-2): the ledger readers are fail-soft, so before
+ *  the guards they answered "0 event(s), chain ok" / "no security ledger
+ *  events" for a store that does not exist. A missing root is a usage error
+ *  (exit 2, the operator pointed at the wrong path); an existing but unreadable
+ *  one is an operational failure (exit 1). */
+function checkSecurityStoreRoot(root: string): { ok: true } | { ok: false; exitCode: 1 | 2; message: string } {
+  try {
+    const stats = statSync(root);
+    if (!stats.isDirectory()) {
+      return { ok: false, exitCode: 2, message: `store root is not a directory: ${root}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      return { ok: false, exitCode: 2, message: `store root does not exist: ${root}` };
+    }
+    if (code === "ENOTDIR") {
+      return { ok: false, exitCode: 2, message: `store root is not a directory: ${root}` };
+    }
+    return { ok: false, exitCode: 1, message: `store root is unreadable: ${root} (${code ?? String(err)})` };
+  }
 }
 
 function shortHash(hash: string): string {
@@ -579,6 +650,40 @@ function printSecurityVerification(verification: SecurityLedgerVerification): vo
   }
 }
 
+/** Human-readable `security verify --repair-head`: the before/after checkpoint
+ *  claims, the appended evidence event, and — on refusal — why nothing was
+ *  written (a broken chain is never rebuilt from). */
+function printSecurityRepair(result: SecurityLedgerHeadRepairResult): void {
+  const claim = (value: { seq: number; count: number; hash: string } | null): string =>
+    value === null ? "absent" : `seq ${String(value.seq)} count ${String(value.count)} hash ${shortHash(value.hash)}`;
+  if (!result.ok) {
+    console.error(`security ledger head repair refused (nothing written): ${result.error ?? "unknown error"}`);
+    const before = result.before;
+    if (before.ok) {
+      console.error("  checkpoint  ok (the failure is in the chain itself, so the head is not rebuilt)");
+    } else {
+      console.error(`  checkpoint  ${before.present ? `MISMATCH (${before.reason ?? "unknown"})` : "MISSING"}`);
+      console.error(`  expected    ${claim(before.expected)}`);
+      console.error(`  actual      ${claim(before.actual)}`);
+    }
+    return;
+  }
+  if (!result.repaired) {
+    console.log("security ledger head repair: nothing to do (chain verified, checkpoint consistent)");
+    return;
+  }
+  console.log(`security ledger head repair applied (reason=${result.reason ?? "unknown"})`);
+  console.log(`  before      ${claim(result.before.expected)} (recorded); actual was ${claim(result.before.actual)}`);
+  if (result.after !== null) {
+    console.log(`  after       ${claim(result.after.expected)} (checkpoint ${result.after.ok ? "ok" : "STILL BAD"})`);
+  }
+  if (result.event !== null) {
+    console.log(`  event       seq ${String(result.event.seq)} ${result.event.at} ${result.event.action} ns=${result.event.ns}`);
+  }
+  console.log(`  actor       ${result.actor}`);
+  console.log("  next        security verify (the checkpoint should now be ok)");
+}
+
 function printError(error: RestoreError, json: boolean): void {
   if (json) {
     console.log(JSON.stringify({ ok: false, code: error.code, message: error.message, details: error.details }, null, 2));
@@ -607,6 +712,16 @@ async function main(argv: string[]): Promise<number> {
       return 2;
     }
     throw err;
+  }
+  // The ledger readers are fail-soft (an unreadable/absent store reads as an
+  // empty ledger), so the two security commands refuse a bad root explicitly
+  // instead of reporting a healthy empty one.
+  if (args.command === "security.verify" || args.command === "security.list") {
+    const rootCheck = checkSecurityStoreRoot(args.root);
+    if (!rootCheck.ok) {
+      console.error(rootCheck.message);
+      return rootCheck.exitCode;
+    }
   }
   try {
     if (args.command === "conflicts.list") {
@@ -684,6 +799,17 @@ async function main(argv: string[]): Promise<number> {
       return result.revoked ? 0 : 1;
     }
     if (args.command === "security.verify") {
+      if (args.repairHead) {
+        const result = repairSecurityLedgerHead(args.root, args.actor === undefined ? {} : { actor: args.actor });
+        if (args.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          printSecurityRepair(result);
+        }
+        // A refusal (broken chain / unreadable state tree / write failure) is
+        // an explicit operator failure; the repaired/no-op path is success.
+        return result.ok ? 0 : 1;
+      }
       const verification = verifySecurityLedger(args.root);
       if (args.json) {
         console.log(JSON.stringify(verification, null, 2));
@@ -696,6 +822,13 @@ async function main(argv: string[]): Promise<number> {
       return verification.ok && verification.checkpoint.ok ? 0 : 1;
     }
     if (args.command === "security.list") {
+      // `listSecurityEvents` skips what it cannot read; a replaced/unreadable
+      // ledger directory must not be presented as an empty ledger.
+      const readError = securityLedgerReadError(args.root);
+      if (readError !== null) {
+        console.error(`cannot list security ledger events: ${readError}`);
+        return 1;
+      }
       const events = listSecurityEvents(args.root, {
         ...(args.limit === undefined ? {} : { limit: args.limit }),
         ...(args.action === undefined ? {} : { action: args.action }),

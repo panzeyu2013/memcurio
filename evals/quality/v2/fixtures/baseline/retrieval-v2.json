@@ -14,7 +14,7 @@
     },
     {
       "path": "evals/quality/v2/gold/retrieval-v2.jsonl",
-      "sha256": "ba6efd2ae5ea65da457d206dfc7170e07dd97f26d4ca29f1d99bce4f635ebe67",
+      "sha256": "b5e6ada4c6267e7b0386a7c52b91cfe9a87f170bd6b0b9a9070885ba596c30c3",
       "units": 125
     }
   ],
@@ -176,7 +176,7 @@
       "recallAt5": 1,
       "mrrAt5": 1,
       "ndcgAt5": 1,
-      "hitTokens": 201
+      "hitTokens": 229
     },
     "q022": {
       "__split": 0,
@@ -830,7 +830,7 @@
     }
   },
   "source": {
-    "gitHead": "ef8a1826d25dc4d1f0601fc6537013c4621f5e9d",
+    "gitHead": "67c31d8aae1ce360636ef2bd20f86a59b90982ed",
     "dirtyPaths": 5,
     "note": "recorded with 5 in-flight path(s) under src/scripts/client; regenerate after those merges land"
   }

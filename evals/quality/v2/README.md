@@ -21,8 +21,9 @@ bun run scripts/eval-retrieval.ts --quality-dir evals/quality/v2 --out .scratch/
 
 Exit codes are the documented harness ones (0 pass / 1 gate failure / 2 fixture
 error / 3 baseline-fixture drift). Package aliases: `bun run eval:collect verify`
-and `bun run eval:retrieval:v2`; nightly runs both next to the v1 synthetic
-smoke, and the v1 default (`evals/quality/v1`) is untouched.
+and `bun run eval:retrieval:v2`; CI and nightly run both next to the v1
+synthetic smoke (deterministic, no model, no network, <1s), and the v1 default
+(`evals/quality/v1`) is untouched.
 
 ## What runs (deterministic: no model, no network)
 
@@ -77,15 +78,38 @@ the run of non-blank lines directly under a `# Task Group:` header carries reten
   instead of guessing; an empty stale anchor is a fixture error.
 
 Because these flags are structural metadata they repeat across Task Groups, so the
-collector's duplicate-line check and the harness fixture validator both exempt
-`pinned:`/`stale:` lines from the global line-uniqueness rule (evidence lines stay
-globally unique). `bun run eval:collect verify` re-derives the expected flag counts
-from the evidence + gold and fails if the rendered handbook loses a flag.
+collector's duplicate-line check and the harness fixture validator exempt exactly
+the two canonical flag lines (`pinned: user`, `stale: true`) from the global
+line-uniqueness rule; every other line — including a non-canonical `pinned:`/
+`stale:` shape — is evidence and must stay globally unique (a duplicate
+non-canonical prefix still fails the fixture with exit 2). `bun run eval:collect
+verify` re-derives the expected flag counts from the evidence + gold and fails if
+the rendered handbook loses a flag.
 
 Adding flag lines shifts `MEMORY.md` line numbers, so the gold per-hit `line`
 fields must be re-pinned whenever the flag set changes (the harness validates that
 `line` + `anchor` still agree and exits 2 on drift). The committed fixture is
 already re-pinned; the evidence lines themselves are unchanged by the flags.
+
+## Gold line-status policy (one line, one status)
+
+A fixture line carries exactly one status across the whole query set:
+`current` or `stale` (`pinned` is orthogonal — a pinned invariant can also be
+a current answer). A line the stale pairs mark superseded is the *stale half*
+of the pair and may never also be served as a `current` answer. The harness
+enforces this in `validateGoldQueries` and exits 2 on a line labelled both
+ways; the committed manifest records the policy as
+`gold.lineStatusPolicy = "line-exclusive"`. A fixture may only opt into mixed
+per-query labels by setting `lineStatusPolicy` to `per-query` **and**
+documenting why — this fixture does not: read-time stale filtering (B4) has to
+make one decision per block line, so a line cannot be both.
+
+Concretely, the `P0-2` retention line in `MEMORY.md` (79) is the stale half of
+the `P0-2 -> R2-1 fixed` pair; the current half is
+`rollout_summaries/s11-final-gate.md:9` (the R2-1 entry-retention gate). q101
+and q102 therefore label the `MEMORY.md` line `stale`, and q021 asks for the
+current fix and labels the R2-1 line `current` — it no longer labels the
+superseded line as a current answer.
 
 ## Data policy (provenance + consent)
 
@@ -112,10 +136,12 @@ already re-pinned; the evidence lines themselves are unchanged by the flags.
   `<dsh-home>`, e-mail -> `<email>`, prompt user-at-host form -> `<user>@<host>`,
   session UUID -> `<session-id>`. `verify` re-scans every committed text
   surface for secrets, home paths, usernames, e-mails and session UUIDs and
-  fails closed: `fixtures/workspace.json`, `sessions/*.json` (including the
-  evidence lines the workspace caps/dedup drop), `sessions/selection.json`,
-  both `gold/*.jsonl`, `fixtures/baseline/*.json`, `manifest.json` and this
-  README. The manifest is the last operator-authored free-text surface
+  fails closed: `fixtures/workspace.json` (both the concatenated file contents
+  and the JSON metadata — schema/suite/provenance/doc rel names),
+  `sessions/*.json` (including the evidence lines the workspace caps/dedup
+  drop), `sessions/selection.json`, both `gold/*.jsonl`,
+  `fixtures/baseline/*.json`, `manifest.json` and this README. The manifest is
+  the last operator-authored free-text surface
   (consent scope/notes, provenance note), so a leaked path or token pasted
   into it now fails `verify` with exit 1.
 - **Synthetic probes** (`skills/safety-canaries.md`): the 10 injection canaries
@@ -135,7 +161,7 @@ already re-pinned; the evidence lines themselves are unchanged by the flags.
 
 ```
 evals/quality/v2/
-  manifest.json                  harness manifest (schemaVersion 1, suites, provenance, consent, corpus stats + corpus.memoryFlags)
+  manifest.json                  harness manifest (schemaVersion 1, suites, provenance, consent, corpus stats + corpus.memoryFlags, gold.lineStatusPolicy)
   sessions/selection.json        pinned source list: alias, topic, title, raw sha256, bytes
   sessions/<alias>.json          de-identified evidence lines for one session
   fixtures/workspace.json        retrieval corpus (15 docs; MEMORY.md carries v12 pinned:/stale: flags; includes the synthetic safety-probe doc)
@@ -201,7 +227,11 @@ that reproducibility and the privacy scan. Do not hand-edit `fixtures/` or
 
 - Query texts and per-hit labels are operator-authored from the committed
   workspace; anchors are exact substrings of the labelled lines and the harness
-  re-validates them on every run (anchor drift is a hard fixture error).
+  re-validates them on every run (anchor drift is a hard fixture error). Each
+  line has one status across the query set (see "Gold line-status policy"):
+  when a line is the stale half of a pair, the paired retrieval query targets
+  the *current* half instead (q021 -> `s11-final-gate.md:9`), not the
+  superseded line.
 - Stale pairs are real chronological supersessions inside the corpus (e.g.
   devDependency pin `0.2.2-rc.3` -> `0.2.3-alpha.2`, "no restore API" ->
   restore mainline landed, P0-2 -> R2-1 fixed, "no operator CLI" -> CLI
@@ -250,9 +280,10 @@ that reproducibility and the privacy scan. Do not hand-edit `fixtures/` or
   not a model-written summary, so retrieval over it is metadata-only.
 - The corpus only holds evidence lines capped at 24/session; long-tail session
   detail is not represented.
-- v2 is wired into nightly next to v1 (`eval:collect verify`,
-  `eval:retrieval:v2`) but the local `pack:check`/default `eval:retrieval`
-  still point at v1; v1 remains the fast synthetic smoke.
+- v2 is wired into CI and nightly (`eval:collect verify`,
+  `eval:retrieval:v2`, deterministic and <1s) next to v1, but the local
+  `pack:check`/default `eval:retrieval` still point at v1; v1 remains the fast
+  synthetic smoke.
 - Regeneration is host-bound: selection is pinned by raw sha256, so this
   fixture is reproducible from the committed `sessions/` only for the
   workspace build, not for re-collection on another machine.

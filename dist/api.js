@@ -2,7 +2,7 @@
 import { addAdHocNote, adHocNotesUsage, listNotesExtended, revokeNote as revokeNoteCore, } from "./core/adhoc.js";
 import { withWorkspaceWriteLease } from "./core/consolidate.js";
 import { Index } from "./core/db.js";
-import { hasPendingRecovery, inspectConflictBundles, isRecoveryPending, readRecoveryPending, resolveConflictBundle, } from "./core/generation.js";
+import { auditRecoveryDegrade, hasPendingRecovery, inspectConflictBundles, isRecoveryPending, readRecoveryPending, resolveConflictBundle, } from "./core/generation.js";
 import { listSecurityEvents, recordSecurityEvent, securityLedgerHead, securityLedgerSummary, verifySecurityLedger, } from "./core/security-ledger.js";
 import { publishActivitySafely } from "./core/store-meta.js";
 import { appendLifecycleAudit, planStoreGc, readLifecycleAudit, restoreStore } from "./core/store-gc.js";
@@ -73,6 +73,33 @@ function storeFailureCategory(error) {
     }
     return "unclassified store error";
 }
+/** Structural query-time faults a memory file can hit AFTER the store opened:
+ *  a directory where a memory file is expected (EISDIR), an unreadable/looping
+ *  workspace path, a vanished mount. The store opened, so these are store
+ *  faults, not caller errors: the read faces answer a degraded placeholder
+ *  instead of failing the model tool call (R5 P2-4). Invalid path syntax, a
+ *  missing file, a bad cursor/line offset and the pause gate stay caller errors
+ *  and still throw — the guard must not widen those semantics. */
+const STRUCTURAL_READ_CODES = new Set([
+    "EISDIR", "ENOTDIR", "EACCES", "EPERM", "ELOOP", "ENAMETOOLONG", "EIO", "EMFILE", "ENFILE",
+]);
+/** Classify a query-time read failure as a structural store fault, or
+ *  undefined when the caller must still see it as an error. The returned
+ *  value is a sanitized category only: no path, no raw fs/driver message. */
+function structuralFailureCategory(error) {
+    const candidate = error;
+    const code = typeof candidate?.code === "string" ? candidate.code : "";
+    if (STRUCTURAL_READ_CODES.has(code)) {
+        return code;
+    }
+    // core/read.ts + core/lenient.ts refuse a non-file path with a plain Error
+    // (lstat already succeeded, so there is no errno to forward). Normalize it to
+    // the class the OS reports for a directory read so one fault has one reason.
+    if (typeof candidate?.message === "string" && candidate.message.includes("memory path is not a file")) {
+        return "EISDIR";
+    }
+    return undefined;
+}
 /** Open one store index. A failed open is RETURNED, not thrown: the read faces
  *  answer it with an explicit degraded result (a broken shadow index must not
  *  fail a model tool call), while the write faces rethrow it through
@@ -118,6 +145,25 @@ async function withReadIndex(root, run, degrade) {
         opened.index.close();
     }
 }
+/** Serve one READ face whose QUERY can also fail structurally (a memory file
+ *  replaced by a directory, an unreadable workspace path): the store-open
+ *  layer and the query layer answer the same degraded placeholder, so a
+ *  structurally broken memory file never turns a model tool call into an
+ *  error (R5 P2-4). Only {@link structuralFailureCategory} faults are
+ *  swallowed; every caller error and the pause parameter are rethrown so
+ *  their semantics do not change. */
+async function withReadFace(root, run, degrade) {
+    try {
+        return await withReadIndex(root, run, degrade);
+    }
+    catch (error) {
+        const category = structuralFailureCategory(error);
+        if (category === undefined) {
+            throw error;
+        }
+        return degrade(`store memory file is unavailable: ${category}`);
+    }
+}
 /** Audit a read face best-effort: the row is evidence, not the answer, so a
  *  store that refuses the write (read-only, full, racing close) must not turn a
  *  successful read into a failed tool call. */
@@ -128,6 +174,24 @@ function auditReadFace(index, action, object, detail) {
     catch {
         void 0;
     }
+}
+/** The ONE reason a read face reports while crash recovery is pending. Fixed
+ *  wording (the status/snapshot faces say "recovering", never a path) so a
+ *  host can match it without parsing a placeholder. */
+const RECOVERY_PENDING_REASON = "recovery is pending";
+/** Degraded answer of {@link integrationRead}: same shape, withheld content,
+ *  sanitized reason. The placeholder is never memory content and `blocked`
+ *  also keeps it out of usage telemetry (R1P-4). */
+function degradedReadAnswer(path, lineOffset, reason) {
+    return {
+        path,
+        startLineNumber: Math.max(1, lineOffset ?? 1),
+        content: "(memory store unavailable)",
+        truncated: true,
+        blocked: true,
+        degraded: true,
+        reason,
+    };
 }
 export async function integrationSearch(root, query, topK = 10, options = {}) {
     if (options.isPaused?.())
@@ -168,30 +232,24 @@ export async function integrationList(root, options = {}) {
         return result;
     }, 
     // R5: keep the listing shape on a broken store: one empty page plus the
-    // degraded marker, never a thrown SQLiteError out of a model tool.
-    () => ({ path: options.path ?? "", entries: [], truncated: false, degraded: true }));
+    // degraded marker/reason, never a thrown SQLiteError out of a model tool.
+    (reason) => ({ path: options.path ?? "", entries: [], truncated: false, degraded: true, reason }));
 }
 export async function integrationRead(root, options) {
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
-    return withReadIndex(root, async (index) => {
+    return withReadFace(root, async (index) => {
         const result = await readMemory(root, options);
         if (options.isPaused?.())
             throw new Error("memcurio: memory is disabled for this workspace");
         auditReadFace(index, "integration.read", "-", `${result.path} @${result.startLineNumber}`);
         return result;
     }, 
-    // R5: the withheld placeholder is never memory content (blocked+degraded
-    // stop usage telemetry) and keeps the read shape so callers never branch on
-    // a missing field.
-    () => ({
-        path: options.path,
-        startLineNumber: Math.max(1, options.lineOffset ?? 1),
-        content: "(memory store unavailable)",
-        truncated: true,
-        blocked: true,
-        degraded: true,
-    }));
+    // R5 + P2-4: an unopenable store OR a structurally broken memory file
+    // (e.g. MEMORY.md replaced by a directory) is a DEGRADED answer with one
+    // sanitized reason class and the healthy read shape, so callers never
+    // branch on a missing field.
+    (reason) => degradedReadAnswer(options.path, options.lineOffset, reason));
 }
 export async function integrationRemember(root, content, kind = "remember", options = {}) {
     if (options.isPaused?.())
@@ -438,14 +496,30 @@ export async function integrationRequeueDeadExtractions(root, jobId) {
     });
 }
 export async function integrationContext(root, budgetTokens) {
+    // R5 P2-2 + R4C-3: while a generation is crash-interrupted the renderer
+    // withholds the summary (core/inject.ts), so this face used to answer
+    // {summary:"", instructions:""} — indistinguishable from a store with no
+    // memory yet. Decide on the SAME two predicates status.recovery.degraded
+    // ORs: the marker is the fast path, a leftover manifest/blocking conflict
+    // bundle has no marker (or the marker was cleared while a bundle remains).
+    // Checked BEFORE the store is opened: the recovery verdict is a filesystem
+    // fact, so a store that is ALSO unopenable still reports the recovery.
+    if (isRecoveryPending(root) || hasPendingRecovery(root)) {
+        // Keep the evidence trail the renderer would have written: it audits the
+        // inject face (per-process one-shot) before returning its empty answer.
+        auditRecoveryDegrade(root, "inject");
+        return { summary: "", instructions: "", degraded: true, reason: RECOVERY_PENDING_REASON };
+    }
     // Codex parity: the guide rides WITH the summary, so an empty store answers
     // memory_context with no instructions either (same rule as the system-prompt
     // section and the static-injection preview). R5: an unopenable store answers
-    // the same empty shape marked degraded instead of throwing.
-    return withReadIndex(root, () => {
+    // the same empty shape marked degraded instead of throwing. P2-4: the same
+    // holds when a memory file exists but is structurally unreadable (e.g. a
+    // directory at memory_summary.md) — the store opened, the file did not.
+    return withReadFace(root, () => {
         const summary = renderMemoryContext(root, budgetTokens);
         return { summary, instructions: summary === "" ? "" : renderReadPathInstructions() };
-    }, () => ({ summary: "", instructions: "", degraded: true }));
+    }, (reason) => ({ summary: "", instructions: "", degraded: true, reason }));
 }
 /** Native citation telemetry: register the structured refs a `memory_cite`
  *  tool call carries (memory-file locators and/or bare rollout ids) and audit
@@ -465,6 +539,10 @@ export async function integrationCite(root, refs, options = {}) {
         // report the degradation instead of silently inflating usage.
         if (isRecoveryPending(root)) {
             auditReadFace(index, "integration.cite", "-", `${refs.length} ref(s) skipped (recovery pending)`);
+            // The recovery answer keeps its pre-R5 exact shape (counted+degraded):
+            // existing host assertions deep-equal it, and the recovery predicate
+            // already identifies the reason. Only the store-unavailable branch
+            // composes a reason string, because there the cause is not inferable.
             return { counted: [], degraded: true };
         }
         const plan = resolveCitationUsage(root, refs);
@@ -476,7 +554,7 @@ export async function integrationCite(root, refs, options = {}) {
     }, 
     // R5: a citation against a store that cannot be opened counts nothing and
     // says so; the caller must not report provenance it could not verify.
-    () => ({ counted: [], degraded: true }));
+    (reason) => ({ counted: [], degraded: true, reason }));
 }
 /** Read-only reclamation inventory. The caller supplies the policy because the
  *  base root, DSH home and retention all come from the embedding profile. */

@@ -64,6 +64,41 @@ function readJsonl(path: string): unknown[] {
     .map((line) => JSON.parse(line) as unknown);
 }
 
+/** Copy the committed v2 fixture to a temp dir and rewrite the manifest suite
+ *  paths to absolute paths inside the copy. The harness resolves suite paths
+ *  relative to the repo root, so without this rewrite a copied fixture would
+ *  silently exercise the committed files instead of the copy. */
+function copyQualityDirForHarness(prefix: string): { dir: string; outDir: string } {
+  const root = temp.root(prefix);
+  const dir = join(root, "v2");
+  cpSync(qualityDir, dir, { recursive: true });
+  const manifestPath = join(dir, "manifest.json");
+  const manifest = asRecord(readJson(manifestPath), "manifest");
+  const committedPrefix = "evals/quality/v2/";
+  for (const rawSuite of Object.values(asRecord(manifest.suites, "suites"))) {
+    const suite = asRecord(rawSuite, "suite");
+    for (const field of ["workspace", "gold", "baseline"] as const) {
+      const value = suite[field];
+      if (typeof value === "string" && value.startsWith(committedPrefix)) {
+        suite[field] = join(dir, value.slice(committedPrefix.length));
+      }
+    }
+  }
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+  return { dir, outDir: join(root, "out") };
+}
+
+/** Re-introduce the historical gold conflict (q021 labelling the superseded
+ *  retention line as a current answer) in a copied fixture. */
+function reintroduceRetentionLineConflict(copyDir: string): void {
+  const goldPath = join(copyDir, "gold", "retrieval-v2.jsonl");
+  const rows = readJsonl(goldPath).map((row) => asRecord(row, "gold row"));
+  const q021 = rows.find((row) => row.id === "q021");
+  if (q021 === undefined) throw new Error("copied gold is missing q021");
+  q021.hits = [{ rel: "MEMORY.md", line: 79, anchor: "planConsolidation", grade: 3, status: "current" }];
+  writeFileSync(goldPath, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+}
+
 interface FakeSession {
   id: string;
   buffer: Buffer;
@@ -344,6 +379,9 @@ describe("committed eval/quality/v2 fixture", () => {
     // sessions/*.json evidence that the workspace de-duplication/caps drop.
     const scanned = asArray(asRecord(report.privacy, "privacy").scanned, "privacy.scanned").map((rel) => asString(rel, "scanned"));
     expect(scanned).toContain("fixtures/workspace.json");
+    // JSON metadata (provenance/schema/doc rel names) is a separate surface from
+    // the concatenated file contents and is scanned too.
+    expect(scanned).toContain("fixtures/workspace.json#metadata");
     expect(scanned).toContain("gold/retrieval-v2.jsonl");
     expect(scanned).toContain("gold/extraction-v2.jsonl");
     expect(scanned.filter((rel) => /^sessions\/s\d+\.json$/.test(rel))).toHaveLength(12);
@@ -469,6 +507,61 @@ describe("committed eval/quality/v2 fixture", () => {
     const failures = asArray(report.failures, "failures").join("\n");
     expect(failures).toContain("privacy scan failed for sessions/" + sessionName);
     for (const flag of ["private-key", "aws-access-key", "bearer-token"]) expect(failures).toContain(flag);
+  });
+
+  test("verify fails closed when a secret is only in workspace.json JSON metadata, not its contents (exit 1)", () => {
+    const copyDir = join(temp.root("memcurio-eval-workspace-meta-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const workspacePath = join(copyDir, "fixtures", "workspace.json");
+    const workspace = asRecord(readJson(workspacePath), "workspace");
+    const provenance = asRecord(workspace.provenance, "workspace.provenance");
+    // Metadata-only leak: a field that is serialized as JSON metadata and never
+    // appears in the concatenated file contents the old scan covered.
+    provenance.operatorNote = "see /root/private/notes.txt and ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    writeFileSync(workspacePath, JSON.stringify(workspace, null, 2) + "\n");
+
+    const contents = asArray(workspace.files, "files").map((rawFile) => asString(asRecord(rawFile, "file").content, "content")).join("\n");
+    expect(contents).not.toContain("/root/private");
+    expect(contents).not.toContain("ghp_");
+
+    const result = runScript(collectorScript, ["verify", "--out", copyDir]);
+    expect(result.status).toBe(1);
+    const report = asRecord(JSON.parse(result.stdout) as unknown, "verify report");
+    expect(report.ok).toBe(false);
+    const failures = asArray(report.failures, "failures").join("\n");
+    expect(failures).toContain("privacy scan failed for fixtures/workspace.json#metadata");
+    expect(failures).toContain("home-path");
+    expect(failures).toContain("api-key");
+  });
+
+  test("build still rejects a duplicate non-canonical flag-shaped line (exit 2)", () => {
+    const copyDir = join(temp.root("memcurio-eval-dup-flag-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const sessionsDir = join(copyDir, "sessions");
+    let patched = 0;
+    for (const name of readdirSync(sessionsDir).filter((entry) => entry.endsWith(".json") && entry !== "selection.json").sort()) {
+      if (patched >= 2) break;
+      const sessionPath = join(sessionsDir, name);
+      const session = asRecord(readJson(sessionPath), "session " + name);
+      const pinned = asArray(session.lines, "session lines")
+        .map((rawLine) => asRecord(rawLine, "line"))
+        .filter((line) => line.kind === "pinned");
+      // One pinned evidence line is always rendered into MEMORY.md, so two
+      // sessions with a single pinned line guarantee the duplicate lands in one doc.
+      if (pinned.length !== 1) continue;
+      const line = pinned[0];
+      if (line === undefined) continue;
+      line.text = asString(line.text, "line text") + "\nstale: legacy";
+      writeFileSync(sessionPath, JSON.stringify(session, null, 2) + "\n");
+      patched += 1;
+    }
+    expect(patched).toBe(2);
+    const build = runScript(collectorScript, ["build", "--out", copyDir]);
+    expect(build.status).toBe(2);
+    // Only the exact canonical flags are duplicate-exempt; a non-canonical
+    // `stale:` line is evidence and must stay globally unique.
+    expect(build.stderr).toContain("duplicate workspace line");
+    expect(build.stderr).toContain("stale: legacy");
   });
 
   test("manifest carries the documented consent, provenance and suite configuration", () => {
@@ -691,6 +784,47 @@ describe("v2 deterministic harness", () => {
     expect(metrics.extractionPrecision).toBeCloseTo(0.7, 10);
     expect(metrics.falseMemoryRate).toBeCloseTo(0.15, 10);
     expect(metrics.unsupportedRate).toBeCloseTo(0.15, 10);
+  });
+
+  test("gold line-status conflict (same line current and stale) exits 2", () => {
+    const copy = copyQualityDirForHarness("memcurio-eval-gold-conflict-");
+    reintroduceRetentionLineConflict(copy.dir);
+    const result = runScript(harnessScript, ["--quality-dir", copy.dir, "--out", copy.outDir]);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("line-status policy");
+    expect(result.stderr).toContain("MEMORY.md:79");
+  });
+
+  test("manifest.gold.lineStatusPolicy = per-query deliberately allows mixed per-query labels", () => {
+    const copy = copyQualityDirForHarness("memcurio-eval-gold-per-query-");
+    reintroduceRetentionLineConflict(copy.dir);
+    const manifestPath = join(copy.dir, "manifest.json");
+    const manifest = asRecord(readJson(manifestPath), "manifest");
+    asRecord(manifest.gold, "manifest.gold").lineStatusPolicy = "per-query";
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    // The mixed-status gold no longer matches the committed baseline hash, so
+    // drift is allowed; the point is that validation no longer rejects it.
+    const result = runScript(harnessScript, ["--quality-dir", copy.dir, "--out", copy.outDir, "--allow-fixture-drift", "--quiet"]);
+    expect(result.status).not.toBe(2);
+    const report = asRecord(readJson(join(copy.outDir, "report.json")), "report");
+    expect(asArray(report.failures, "failures").join("\n")).not.toContain("line-status policy");
+  });
+
+  test("harness rejects a duplicate non-canonical flag-shaped line in the workspace (exit 2)", () => {
+    const copy = copyQualityDirForHarness("memcurio-eval-harness-dup-flag-");
+    const workspacePath = join(copy.dir, "fixtures", "workspace.json");
+    const workspace = asRecord(readJson(workspacePath), "workspace");
+    const files = asArray(workspace.files, "files").map((rawFile) => asRecord(rawFile, "file"));
+    const first = files[0];
+    const second = files[1];
+    if (first === undefined || second === undefined) throw new Error("copied workspace is missing docs");
+    // Appending keeps every gold line/anchor in place: only the duplicate rule is exercised.
+    first.content = asString(first.content, "content") + "\nstale: legacy\n";
+    second.content = asString(second.content, "content") + "\nstale: legacy\n";
+    writeFileSync(workspacePath, JSON.stringify(workspace, null, 2) + "\n");
+    const result = runScript(harnessScript, ["--quality-dir", copy.dir, "--out", copy.outDir]);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("duplicate line across fixture docs");
   });
 
   test("update-baseline is reproducible (only the tree stamp may differ)", () => {

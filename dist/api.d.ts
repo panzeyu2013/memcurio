@@ -5,6 +5,7 @@ import { listSecurityEvents, recordSecurityEvent, securityLedgerHead, securityLe
 import type { SecurityEvent, SecurityHeadCheckpoint, SecurityLedgerCheckpoint, SecurityLedgerSummary, SecurityLedgerVerification } from "./core/security-ledger.js";
 import type { StoreGcPolicy } from "./core/store-gc.js";
 import type { MemoryListResult, MemoryReadResult } from "./core/read.js";
+import type { MemoryHit } from "./core/search.js";
 import { isPendingNote, probeStoreAccess } from "./services/memory.js";
 import type { CapacityStatus, StoreAccess } from "./services/memory.js";
 /**
@@ -26,33 +27,54 @@ export { MemcurioAdapter } from "./engine.js";
 export type { AdapterOptions } from "./engine.js";
 export type { HarnessToolPreset } from "./engine.js";
 export type { AgentFinish, AgentToolReply, AgentTurnMessage, LlmChannel, ToolCallRequest, ToolSpec, } from "./core/channel.js";
+/** Degraded-answer contract shared by the five READ faces (R5 P2-3). The
+ *  runtime already answered an unopenable store with a degraded shape; the
+ *  public type now says so, so a consumer compiled against dist/api.d.ts can
+ *  read the reason instead of casting through `in`. `reason` is a sanitized
+ *  error CLASS (SQLITE_* primary code, `E*` errno, or an error class name),
+ *  never a store path or a raw driver message. */
+export interface DegradedReadFace {
+    /** The store degraded this answer: never treat it as a real empty result. */
+    degraded?: boolean;
+    /** Sanitized error class, e.g. `EISDIR` or `SQLITE_NOTADB`. */
+    reason?: string;
+}
+/** Answer of {@link integrationSearch}. */
+export interface IntegrationSearchResult extends DegradedReadFace {
+    hits: MemoryHit[];
+    blocked: number;
+    truncated?: boolean;
+}
+/** Answer of {@link integrationList}: the healthy list shape plus the
+ *  degraded marker/reason. */
+export interface IntegrationListResult extends MemoryListResult, DegradedReadFace {
+}
+/** Answer of {@link integrationRead}: the healthy read shape plus the
+ *  degraded marker/reason. */
+export interface IntegrationReadResult extends MemoryReadResult, DegradedReadFace {
+}
+/** Answer of {@link integrationContext}: the summary and the read-path guide
+ *  ride together; a degraded store answers both empty. */
+export interface IntegrationContextResult extends DegradedReadFace {
+    summary: string;
+    instructions: string;
+}
+/** Answer of {@link integrationCite}: the rollout keys actually counted; a
+ *  degraded store counts nothing. */
+export interface IntegrationCiteResult extends DegradedReadFace {
+    counted: string[];
+}
 export declare function integrationSearch(root: string, query: string, topK?: number, options?: {
     trackUsage?: boolean;
     isPaused?: () => boolean;
     backend?: "lexical" | "fts5";
-}): Promise<{
-    degraded?: boolean | undefined;
-    truncated?: boolean | undefined;
-    hits: {
-        content: string;
-        rel: string;
-        line: number;
-        score: number;
-        pending?: boolean;
-        locators?: ReadonlyArray<{
-            rel: string;
-            line: number;
-        }>;
-        files?: number;
-    }[];
-    blocked: number;
-}>;
+}): Promise<IntegrationSearchResult>;
 export declare function integrationList(root: string, options?: {
     path?: string;
     maxResults?: number;
     cursor?: string;
     isPaused?: () => boolean;
-}): Promise<MemoryListResult>;
+}): Promise<IntegrationListResult>;
 export declare function integrationRead(root: string, options: {
     path: string;
     lineOffset?: number;
@@ -60,7 +82,7 @@ export declare function integrationRead(root: string, options: {
     maxTokens?: number;
     trackUsage?: boolean;
     isPaused?: () => boolean;
-}): Promise<MemoryReadResult>;
+}): Promise<IntegrationReadResult>;
 export declare function integrationRemember(root: string, content: string, kind?: AdHocNote["kind"], options?: AddAdHocNoteOptions): Promise<AdHocNote>;
 export { listNotesExtended };
 export type { AdHocNoteExtended, NoteRevokeReason, NoteRevokeResult, RevokeNoteOptions, } from "./core/adhoc.js";
@@ -157,11 +179,7 @@ export declare function integrationResolveConflict(root: string, id: string, res
  *  must be an explicit operator decision (codex has no revive surface either;
  *  its `clear-memories` resets the whole store). */
 export declare function integrationRequeueDeadExtractions(root: string, jobId?: string): Promise<number>;
-export declare function integrationContext(root: string, budgetTokens?: number): Promise<{
-    summary: string;
-    instructions: string;
-    degraded?: true;
-}>;
+export declare function integrationContext(root: string, budgetTokens?: number): Promise<IntegrationContextResult>;
 /** Native citation telemetry: register the structured refs a `memory_cite`
  *  tool call carries (memory-file locators and/or bare rollout ids) and audit
  *  the outcome. Returns the rollout keys actually counted (unknown refs are
@@ -173,13 +191,7 @@ export declare function integrationContext(root: string, budgetTokens?: number):
  *  one broad citation. */
 export declare function integrationCite(root: string, refs: readonly string[], options?: {
     isPaused?: () => boolean;
-}): Promise<{
-    counted: string[];
-    degraded: true;
-} | {
-    counted: string[];
-    degraded?: undefined;
-}>;
+}): Promise<IntegrationCiteResult>;
 /** Read-only reclamation inventory. The caller supplies the policy because the
  *  base root, DSH home and retention all come from the embedding profile. */
 export declare function integrationStoreGcPlan(baseRoot: string, policy: StoreGcPolicy, now: number, protectedRoots: ReadonlySet<string>): import("./core/store-gc.js").StoreGcPlan;

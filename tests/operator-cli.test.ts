@@ -8,7 +8,7 @@
  * applyGeneration (a hand edit mid-apply), not a hand-written directory.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -518,6 +518,17 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     };
   }
 
+  interface RepairJson {
+    ok: boolean;
+    repaired: boolean;
+    reason: string | null;
+    actor: string;
+    error?: string;
+    before: VerifyJson["checkpoint"];
+    after: VerifyJson["checkpoint"] | null;
+    event: { seq: number; action: string; ns: string; detail: string } | null;
+  }
+
   test("security verify --json reports a healthy chain and matching checkpoint", async () => {
     appendEvents(3);
     const run = await runCli(["security", "verify", "--root", root, "--json"]);
@@ -633,6 +644,98 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     expect(healed.stdout).toContain("checkpoint  ok");
   });
 
+  test("security verify --repair-head without --confirm exits 2 and writes nothing", async () => {
+    appendEvents(2);
+    unlinkSync(join(root, "state", "security-head.json"));
+    const run = await runCli(["security", "verify", "--root", root, "--repair-head"]);
+    expect(run.code).toBe(2);
+    expect(run.stderr).toContain("--repair-head requires --confirm");
+    expect(securityLedgerHead(root)).toBeNull();
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+    expect(verifySecurityLedger(root).checkpoint.reason).toBe("head-missing");
+  });
+
+  test("security verify --repair-head --confirm rebuilds a deleted head and exits 0", async () => {
+    appendEvents(3);
+    unlinkSync(join(root, "state", "security-head.json"));
+    const json = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm", "--actor", "ops-cli", "--json"]);
+    expect(json.stderr).toBe("");
+    expect(json.code).toBe(0);
+    const result = JSON.parse(json.stdout) as RepairJson;
+    expect(result).toMatchObject({ ok: true, repaired: true, reason: "head-missing", actor: "ops-cli" });
+    expect(result.event).toMatchObject({ seq: 4, action: "security.repaired", ns: "state/security-head.json" });
+    expect(result.event?.detail).toContain("reason=head-missing");
+    expect(result.after).toMatchObject({ ok: true, expected: { seq: 4, count: 4 } });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+
+    // The human verify face and the next ordinary append both stay healthy, and a
+    // second repair is a no-op instead of a second evidence event.
+    const human = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm"]);
+    expect(human.code).toBe(0);
+    expect(human.stdout).toContain("nothing to do");
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(1);
+    recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after repair" });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 5, count: 5 });
+    const verify = await runCli(["security", "verify", "--root", root]);
+    expect(verify.code).toBe(0);
+    expect(verify.stdout).toContain("checkpoint  ok");
+  });
+
+  test("security verify --repair-head --confirm refuses a broken chain (exit 1, nothing written)", async () => {
+    appendEvents(2);
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    writeFileSync(file, readFileSync(file, "utf8").replace("event-0", "rewritten"));
+    const ledgerBefore = readFileSync(file, "utf8");
+    const headBefore = readFileSync(join(root, "state", "security-head.json"), "utf8");
+    const run = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm"]);
+    expect(run.code).toBe(1);
+    expect(run.stderr).toContain("refused");
+    expect(run.stderr).toContain("chain is broken");
+    expect(readFileSync(file, "utf8")).toBe(ledgerBefore);
+    expect(readFileSync(join(root, "state", "security-head.json"), "utf8")).toBe(headBefore);
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+  });
+
+  test("security verify|list refuse a missing/unreadable root instead of reporting an empty ledger", async () => {
+    const missing = join(root, "missing-store");
+    const verify = await runCli(["security", "verify", "--root", missing]);
+    expect(verify.code).toBe(2);
+    expect(verify.stderr).toContain("store root does not exist");
+    expect(verify.stdout).toBe("");
+    const list = await runCli(["security", "list", "--root", missing]);
+    expect(list.code).toBe(2);
+    expect(list.stderr).toContain("store root does not exist");
+    expect(list.stdout).not.toContain("no security ledger events");
+
+    const fileRoot = join(root, "not-a-store");
+    writeFileSync(fileRoot, "not a store");
+    const fileList = await runCli(["security", "list", "--root", fileRoot]);
+    expect(fileList.code).toBe(2);
+    expect(fileList.stderr).toContain("store root is not a directory");
+
+    // An unreadable root (symlink loop) is an operational failure, not usage.
+    const loop = join(root, "loop");
+    symlinkSync("loop", loop);
+    const loopVerify = await runCli(["security", "verify", "--root", loop]);
+    expect(loopVerify.code).toBe(1);
+    expect(loopVerify.stderr).toContain("store root is unreadable");
+    expect(loopVerify.stdout).toBe("");
+  });
+
+  test("security list refuses an unreadable ledger directory instead of printing an empty list", async () => {
+    appendEvents(2);
+    rmSync(securityDir(), { recursive: true, force: true });
+    writeFileSync(securityDir(), "not a directory");
+    const list = await runCli(["security", "list", "--root", root]);
+    expect(list.code).toBe(1);
+    expect(list.stderr).toContain("cannot list security ledger events");
+    expect(list.stdout).not.toContain("no security ledger events");
+    // verify already reported the unreadable ledger as a finding (exit 1).
+    const verify = await runCli(["security", "verify", "--root", root]);
+    expect(verify.code).toBe(1);
+    expect(verify.stdout).toContain("chain       FAILED");
+  });
+
   test("security verify detects a rewritten event (chain FAILED, exit 1)", async () => {
     appendEvents(2);
     const file = join(securityDir(), ledgerFiles()[0] as string);
@@ -691,6 +794,14 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     const actionOnNotes = await runCli(["notes", "list", "--root", root, "--action", "x"]);
     expect(actionOnNotes.code).toBe(2);
     expect(actionOnNotes.stderr).toContain("--action is only valid for security list");
+
+    const repairOnList = await runCli(["security", "list", "--root", root, "--repair-head"]);
+    expect(repairOnList.code).toBe(2);
+    expect(repairOnList.stderr).toContain("--repair-head is only valid for security verify");
+
+    const confirmOnVerify = await runCli(["security", "verify", "--root", root, "--confirm", "yes"]);
+    expect(confirmOnVerify.code).toBe(2);
+    expect(confirmOnVerify.stderr).toContain("--confirm is only valid for apply or security verify --repair-head");
   });
 
   test("--help documents the security surface", async () => {
@@ -700,5 +811,6 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     expect(run.stdout).toContain("security list");
     expect(run.stdout).toContain("--limit <n>");
     expect(run.stdout).toContain("--action <value>");
+    expect(run.stdout).toContain("--repair-head");
   });
 });

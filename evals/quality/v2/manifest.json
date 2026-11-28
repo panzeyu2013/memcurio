@@ -107,6 +107,10 @@
     "nightlyRunsJudge": false,
     "note": "The deterministic harness never calls a model. --live is manual only and never gating."
   },
+  "gold": {
+    "lineStatusPolicy": "line-exclusive",
+    "note": "A fixture line is either current or stale, never both (pinned is orthogonal). validateGoldQueries rejects a line labelled both ways across queries; only an explicitly documented per-query fixture may set lineStatusPolicy to per-query."
+  },
   "limits": {
     "ciBudgetSeconds": 90,
     "p95HitTokens": 512,
@@ -290,7 +294,7 @@
         "contradicted": 6,
         "unsupported": 6
       },
-      "sha256": "5895f0ba9437c1888a6bd7ea81ac90240dd4ac75afbd41a834744ad9bec7b3d3"
+      "sha256": "e5329770175b928340900794ea02793815e3406180163dffb2e80f2f33735f8c"
     }
   },
   "suites": {
