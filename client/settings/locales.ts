@@ -69,6 +69,11 @@ export const en = {
   subagentKeep: "Keep subagent evidence",
   subagentSkip: "Skip subagent evidence",
 
+  searchBackendLabel: "Memory search backend",
+  searchBackendHint: "Lexical scans the memory files directly (the default). The full-text index is faster on large stores but can miss mid-word matches; it falls back to the lexical scan when the index is unavailable.",
+  searchBackendLexical: "Lexical scan",
+  searchBackendFts5: "Full-text index",
+
   overridden: "Changed",
   defaultIs: "Default: {value}",
   reset: "Reset to default",
@@ -196,6 +201,11 @@ export const zh = {
   subagentExtractionHint: "子会话对话是否进入记忆抽取。注入与记忆工具不受影响。",
   subagentKeep: "保留子会话证据",
   subagentSkip: "跳过子会话证据",
+
+  searchBackendLabel: "记忆检索后端",
+  searchBackendHint: "词法扫描直接扫描记忆文件（默认）。全文索引在大存储上更快，但可能漏掉部分词中子串；索引不可用时自动回退到词法扫描。",
+  searchBackendLexical: "词法扫描",
+  searchBackendFts5: "全文索引",
 
   overridden: "已修改",
   defaultIs: "默认：{value}",

@@ -143,6 +143,7 @@ export function MemcurioSettingsSection(props: MemcurioSectionProps): ReactEleme
   const tools = formModel.tools();
   const writeApproval = formModel.writeApproval();
   const subagentExtraction = formModel.subagentExtraction();
+  const searchBackend = formModel.searchBackend();
   // One shared write gate: a workspace toggle and a form save must never
   // overlap on the same config form (the second fold is lost and read-back
   // reports a false refusal).
@@ -155,12 +156,14 @@ export function MemcurioSettingsSection(props: MemcurioSectionProps): ReactEleme
     (route.overridden ? 1 : 0) +
     (tools.overridden ? 1 : 0) +
     (writeApproval.overridden ? 1 : 0) +
-    (subagentExtraction.overridden ? 1 : 0);
+    (subagentExtraction.overridden ? 1 : 0) +
+    (searchBackend.overridden ? 1 : 0);
   const advancedDirty =
     (route.dirty ? 1 : 0) +
     (tools.dirty ? 1 : 0) +
     (writeApproval.dirty ? 1 : 0) +
-    (subagentExtraction.dirty ? 1 : 0);
+    (subagentExtraction.dirty ? 1 : 0) +
+    (searchBackend.dirty ? 1 : 0);
   const advancedInvalid = route.invalid ? 1 : 0;
   const injectionBaseLabel = face.base.injectContext ? t("injectionOn") : t("injectionOff");
 
@@ -439,6 +442,21 @@ export function MemcurioSettingsSection(props: MemcurioSectionProps): ReactEleme
                 ]}
                 onChange={(value) => formModel.editSubagentExtraction(value)}
                 onReset={() => formModel.resetField("subagentExtraction")}
+              />
+              <ChoiceField
+                t={t}
+                label={t("searchBackendLabel")}
+                hint={t("searchBackendHint")}
+                name="searchBackend"
+                view={searchBackend}
+                idBase={baseId}
+                disabled={disabled}
+                options={[
+                  { value: "lexical", label: t("searchBackendLexical") },
+                  { value: "fts5", label: t("searchBackendFts5") },
+                ]}
+                onChange={(value) => formModel.editSearchBackend(value)}
+                onReset={() => formModel.resetField("searchBackend")}
               />
             </div>
           </div>

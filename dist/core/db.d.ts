@@ -348,6 +348,27 @@ export declare class Index {
         cited: string[];
         pinned: string[];
     };
+    /** Hard-purge cascade into the v12 derived stores (R4C-2). Callers own the
+     *  transaction: the purge commit runs this next to the stage-row deletion so a
+     *  crash rolls the derived cleanup back with the rest of the purge.
+     *
+     *  A hard purge deletes a rollout's artifact file and its stage row, but the
+     *  derived stores still describe the pre-purge workspace:
+     *  - the artifact's `memory_fts` rows keep its body matchable (and readable
+     *    through a LIKE over the index body), even though the file is gone;
+     *  - `memory_fts_meta` keeps a revision/row count that no longer describes the
+     *    file set (it heals on the next fts5 search, but a purge must not depend on
+     *    a later read to stop exposing the deleted body);
+     *  - `memory_blocks_content_hash` keeps the pre-purge block mirror "fresh" and
+     *    `memory_block_sources` rows keep the deleted artifact filename in the
+     *    pinned keep-set. A hard purge outranks a pin: the pin protects evidence
+     *    from retention, not from an explicit destruction request.
+     *  All three derived meta keys are dropped, so the next backfill/search rebuilds
+     *  from the post-purge workspace instead of trusting the stale token/revision. */
+    purgeArtifactDerivedState(artifactFilenames: readonly string[]): {
+        ftsRows: number;
+        blockSources: number;
+    };
     /** Close session rows left open by a crashed/terminated process. When `host`
      *  is given, only that host's sessions are closed, so one adapter never
      *  marks another adapter's live sessions as ended. A misspelled host would

@@ -41,5 +41,9 @@ export async function simulate(root, query, topK = 8) {
         hits,
         blocked: result.blocked,
         budgetTokens: estimateTokens(renderHitBlock(result.hits)),
+        // R4C-3: forward the core gate verdict so the workbench can say "memory is
+        // recovering" instead of rendering an empty injection as a clean preview.
+        degraded: result.degraded === true,
+        truncated: result.truncated === true,
     };
 }

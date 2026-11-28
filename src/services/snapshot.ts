@@ -18,7 +18,8 @@ import { DEFAULT_CONFIG, loadConfig, pipelineConfig } from "../core/config.js";
 import { AUTO_CONSOLIDATE_COOLDOWN_MS } from "../engine.js";
 import type { AdHocNotesUsage } from "../core/adhoc.js";
 import type { CapacityStatus, ReadResult } from "./memory.js";
-import { list as memoryList, read as memoryRead, status as memoryStatus } from "./memory.js";
+import { list as memoryList, read as memoryRead, recoveryStatus, status as memoryStatus } from "./memory.js";
+import type { RecoveryStatus } from "./memory.js";
 import { staticParts } from "./inject.js";
 import { listStores } from "./context.js";
 import { list as usageList } from "./usage.js";
@@ -115,6 +116,11 @@ export interface WorkbenchSnapshot {
    *  measurement the model-facing status reports (files/bytes/max/overQuota).
    *  Absent only when the store's state face could not be measured at all. */
   notesQuota?: AdHocNotesUsage;
+  /** R4C-3: crash-recovery projection (marker + leftover manifests/conflicts).
+   *  Always present: it is measured from the filesystem, so even an unopenable
+   *  database still reports whether reads must degrade. The client renders an
+   *  empty injection as "recovering" instead of "no memory". */
+  recovery: RecoveryStatus;
   usage: SnapshotUsage;
   receipts: SnapshotReceipt[];
   settings: SnapshotSettings;
@@ -331,6 +337,9 @@ export async function buildSnapshot(options: BuildSnapshotOptions): Promise<Work
       : null,
     ...(memoryStatusFace === undefined ? {} : { capacity: memoryStatusFace.capacity }),
     ...(memoryStatusFace === undefined ? {} : { notesQuota: memoryStatusFace.notesQuota }),
+    // R4C-3: same projection the status face reports; recompute only when the
+    // state face could not be measured (the filesystem-level marker still can).
+    recovery: memoryStatusFace?.recovery ?? recoveryStatus(root),
     usage,
     receipts: auditRows.map((row, index) => {
       const failedAction = /(?:^|[._])(failed|rejected|skip)/.test(row.action) || /error|failed/i.test(row.detail);

@@ -98,6 +98,29 @@ function loadBundleThroughLoader(code: string): LoadedBundle[] {
   return loaded;
 }
 
+/**
+ * Both shipped locales must be registered and every key the committed bundle
+ * carries must still match the source text. Exact key coverage is owned by
+ * `tests/gates/bundle-drift.test.ts`: `lib/client.js` is a build product, so a
+ * source key added since the last `bun run build:client` is a drift-gate
+ * failure (stale artifact), not a locale-contract failure here.
+ */
+function expectDictPairs(dicts: unknown, en: Record<string, string>, zh: Record<string, string>): void {
+  expect(dicts !== null && typeof dicts === "object").toBe(true);
+  const pair = dicts as { en?: Record<string, string>; zh?: Record<string, string> };
+  expect(Object.keys(pair).sort()).toEqual(["en", "zh"]);
+  for (const dict of [pair.en, pair.zh]) {
+    expect(dict).toBeDefined();
+    const keys = Object.keys(dict ?? {}) as string[];
+    expect(keys.length).toBeGreaterThan(0);
+  }
+  for (const [key, text] of Object.entries(pair.en ?? {})) expect(en[key]).toBe(text);
+  for (const [key, text] of Object.entries(pair.zh ?? {})) expect(zh[key]).toBe(text);
+  // The source dictionaries stay symmetric (a key added to one locale must be
+  // added to the other; the bundle is the projection of both).
+  expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort());
+}
+
 function typeInto(input: HTMLInputElement, value: string): void {
   const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value")?.set;
   setter?.call(input, value);
@@ -173,8 +196,8 @@ describe("shipped browser bundle", () => {
     expect(localeRegistrations).toHaveLength(2);
     const settingsDict = localeRegistrations.find((entry) => entry.ns === "memcurio.settings");
     const uiDict = localeRegistrations.find((entry) => entry.ns === "memcurio.ui");
-    expect(settingsDict?.dicts).toMatchObject({ zh, en });
-    expect(uiDict?.dicts).toMatchObject({ zh: uiZh, en: uiEn });
+    expectDictPairs(settingsDict?.dicts, en, zh);
+    expectDictPairs(uiDict?.dicts, uiEn, uiZh);
 
     const spec = registrations[0];
     if (!spec) throw new Error("the browser half registered no settings section");
@@ -744,6 +767,58 @@ describe("settings panel in jsdom (real react-dom)", () => {
     expect(ops).toContainEqual({ op: "set", path: ["model"], value: "deepseek-v4" });
     expect(ops).toContainEqual({ op: "set", path: ["registerTools"], value: false });
     expect(panel.container.textContent).toContain(en.toolsRestart);
+    panel.unmount();
+  });
+
+  test("the B5 search backend renders in the advanced zone and saves atomically", async () => {
+    const panel = await mountPanel();
+    await click(advancedButton(panel));
+
+    const lexical = panel.container.querySelector('input[value="lexical"]') as HTMLInputElement;
+    const fts5 = panel.container.querySelector('input[value="fts5"]') as HTMLInputElement;
+    expect(lexical).not.toBeNull();
+    expect(fts5).not.toBeNull();
+    expect(lexical.checked).toBe(true); // schema default, nothing stored
+    expect(panel.container.querySelector(`label[for='${lexical.id}']`)?.textContent).toContain(en.searchBackendLexical);
+    expect(panel.container.querySelector(`label[for='${fts5.id}']`)?.textContent).toContain(en.searchBackendFts5);
+    expect(panel.container.textContent).toContain(en.searchBackendLabel);
+    expect(panel.container.textContent).toContain(en.searchBackendHint);
+
+    await click(fts5);
+    // Staged only: the panel writes nothing until Save.
+    expect(panel.scope.mutations).toHaveLength(0);
+    expect(panel.form.shell().dirty).toBe(true);
+    expect(saveButton(panel)?.disabled).toBe(false);
+    await click(saveButton(panel));
+    expect(panel.scope.mutations).toHaveLength(1);
+    expect(panel.scope.mutations[0]?.ops).toEqual([{ op: "set", path: ["searchBackend"], value: "fts5" }]);
+    expect((panel.scope.snapshot.user as Record<string, unknown>).searchBackend).toBe("fts5");
+    expect(fts5.checked).toBe(true);
+    expect(panel.container.textContent).toContain(en.overridden);
+    expect(panel.container.textContent).toContain(en.advancedChanged.replace("{count}", "1"));
+
+    // The badge's reset stages an unset back to the inherited default.
+    const resetLabel = en.resetTarget.replace("{value}", en.searchBackendLexical);
+    const reset = panel.container.querySelector(`button[aria-label="${resetLabel}"]`);
+    expect(reset).not.toBeNull();
+    await click(reset);
+    expect(panel.form.shell().dirty).toBe(true);
+    await click(saveButton(panel));
+    expect(panel.scope.mutations.at(-1)?.ops).toEqual([{ op: "unset", path: ["searchBackend"] }]);
+    expect(panel.scope.snapshot.user).toEqual({});
+    expect(lexical.checked).toBe(true);
+    panel.unmount();
+  });
+
+  test("a malformed stored backend renders the default with nothing to save", async () => {
+    const scope = new PanelScope();
+    scope.snapshot = { ...scope.snapshot, value: { ...BASE, searchBackend: "trigram" as never } };
+    const panel = await mountPanel(scope);
+    await click(advancedButton(panel));
+    const lexical = panel.container.querySelector('input[value="lexical"]') as HTMLInputElement;
+    expect(lexical.checked).toBe(true);
+    expect(panel.form.shell().dirty).toBe(false);
+    expect(saveButton(panel)?.disabled).toBe(true);
     panel.unmount();
   });
 

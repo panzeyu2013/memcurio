@@ -39,7 +39,19 @@
 - **只读 / 不可写 store 的注入降级**：store root 只读或权限不足时，静态注入的读打开失败只落到 `logger.warn`、`memory_status` 不显示降级，pre-step 每轮重试；需要统一的 degraded 标记 + 审计（当前无测试覆盖）。
 - **`src/core/lenient.ts` 覆盖率**：超限读窗口/流式行边界行覆盖约 54%（全表行覆盖率门禁仍通过），边界回归不足；补齐用例，或明确该文件不参与门禁并写清理由。
 - **`snapshot.capacity` 的消费者与断言**：宿主快照已投影 `capacity`，但客户端不消费、测试未断言；工作台状态面接入时补，并决定是否保留该字段。
-- **`notesQuota` 的工作台面**：`notesQuota` 只在 `api.integrationStatus`（模型 `memory_status`）产出；`services/memory.status` 与 `/memcurio/snapshot` 尚未投影，客户端也不展示；工作台状态面接入时补。
+- **`notesQuota` 的客户端展示**：`notesQuota` 已在 `api.integrationStatus`、`services/memory.status` 与 `/memcurio/snapshot` 投影（`tests/snapshot.test.ts` 钉住），但客户端还不展示；工作台状态面接入时补。
+
+## 记忆引擎 / 数据面残余（Round 4 完整性轮）
+
+- **安全账本坏尾的 repair 入口**：完整 JSON 但无尾换行、或 hash 错的行会被 `verifySecurityLedger` 报出来；无尾换行的残尾只在下次 append 时被 `repairTornTail` 截断，没有 verify/CLI 侧的显式修复动作。
+- **真实 eval v2 的块标志覆盖**：v2 fixture 的 `MEMORY.md` 没有 `pinned:`/`stale:` 头行（pinned/stale 查询只是 gold 标签），v12 块 flag 解析与「pinned source 不受保留清理」缺少真实数据回归。
+- **v12 自愈路径与迁移锁**：只有 v11→v12 首次迁移取 `state/migration.lock`；已 v12 store 缺对象（降级/手工 DROP）时 lost 集合在事务外计算、重建分支不加锁，并发窗口未覆盖 [推演]。
+- **`api.ts` 读面的 fail-soft**：store 不可读时部分 api 读写入口仍抛错（`memory_status`/services 已返回 degraded 形状）；统一为全部入口降级是后续工作。
+- **eval v2 报告头**：`scripts/eval-retrieval.ts` 的 v2 运行报告仍带 v1 synthetic fixture 的固定提示（真实 provenance 行另行打印），需要按 fixture 类型渲染。
+- **安全账本无大小上限/动作覆盖**：`state/security/ledger-<yyyy-mm>.jsonl` 只增不删、无轮转；`SECURITY_EVENT_ACTIONS` 未覆盖 `warn.promptware`/`recovery.conflict*`/`store_gc` 等诊断动作。
+- **notes 配额回收**：notes 目录硬配额按实际文件计，applied/revoked 墓碑文件仍占额（终身单向）；配额打满后只有手工删除，没有产品内回收入口。
+- **CI 是否纳入 eval v2**：nightly 已跑 `eval-collect verify` + retrieval-v2/extraction-v2；`ci.yml` 仍只跑 `eval:lexical`，是否把 harness 纳入 PR 门禁待决定。
+- **`docs/ui.md` 的 notesQuota 描述**：`docs/ui.md` 仍写 notesQuota「仅 api.integrationStatus 产出」，与 services/snapshot 已投影不一致，待同步（本轮只改 contract/architecture/operations/settings/README）。
 
 ## 开放决策（需人工/正式审核，不由实现者单方面决定）
 

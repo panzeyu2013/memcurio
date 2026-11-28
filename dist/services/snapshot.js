@@ -15,7 +15,7 @@
 import { basename } from "node:path";
 import { DEFAULT_CONFIG, loadConfig, pipelineConfig } from "../core/config.js";
 import { AUTO_CONSOLIDATE_COOLDOWN_MS } from "../engine.js";
-import { list as memoryList, read as memoryRead, status as memoryStatus } from "./memory.js";
+import { list as memoryList, read as memoryRead, recoveryStatus, status as memoryStatus } from "./memory.js";
 import { staticParts } from "./inject.js";
 import { listStores } from "./context.js";
 import { list as usageList } from "./usage.js";
@@ -210,6 +210,9 @@ export async function buildSnapshot(options) {
             : null,
         ...(memoryStatusFace === undefined ? {} : { capacity: memoryStatusFace.capacity }),
         ...(memoryStatusFace === undefined ? {} : { notesQuota: memoryStatusFace.notesQuota }),
+        // R4C-3: same projection the status face reports; recompute only when the
+        // state face could not be measured (the filesystem-level marker still can).
+        recovery: memoryStatusFace?.recovery ?? recoveryStatus(root),
         usage,
         receipts: auditRows.map((row, index) => {
             const failedAction = /(?:^|[._])(failed|rejected|skip)/.test(row.action) || /error|failed/i.test(row.detail);

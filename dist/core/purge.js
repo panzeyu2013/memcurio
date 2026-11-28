@@ -209,11 +209,21 @@ injectBudgetTokens) {
                 let extractionJobs = 0;
                 let sessionRows = 0;
                 let auditRows = 0;
+                let derivedFtsRows = 0;
+                let derivedBlockSources = 0;
                 idx.withTransaction(() => {
                     const purged = idx.stagePurge(rolloutKey);
                     if (!purged) {
                         throw new Error(`rollout disappeared during purge: ${rolloutKey}`);
                     }
+                    // R4C-2: a hard purge cascades into the v12 derived stores in the SAME
+                    // transaction. Leaving the artifact's memory_fts rows, the stale
+                    // fts/block meta and its memory_block_sources rows behind kept the
+                    // deleted body searchable through the index and the filename in the
+                    // pinned keep-set until some later backfill happened to run.
+                    const derived = idx.purgeArtifactDerivedState([...artifactNames]);
+                    derivedFtsRows = derived.ftsRows;
+                    derivedBlockSources = derived.blockSources;
                     const separator = rolloutKey.indexOf("|");
                     const host = separator > 0 ? rolloutKey.slice(0, separator) : "";
                     const sessionId = separator > 0 ? rolloutKey.slice(separator + 1) : "";
@@ -226,7 +236,7 @@ injectBudgetTokens) {
                     idx.metaSet("consolidation_generation", generation.id);
                     idx.metaSet("consolidation_generation_seq", String(generation.seq));
                     // Record the operation without re-introducing any purged identifier.
-                    idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}; history=${String(historyEntries.length)}`);
+                    idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}; history=${String(historyEntries.length)}; derived_fts=${derivedFtsRows}; derived_sources=${derivedBlockSources}`);
                 });
                 const committed = markGenerationCommitted(root, generation);
                 discardGeneration(root, committed.id);
@@ -238,7 +248,7 @@ injectBudgetTokens) {
                 recordSecurityEvent(root, {
                     action: "purge.hard",
                     ns: "-",
-                    detail: `exports=${String(exportRecords)}; jobs=${String(extractionJobs)}; sessions=${String(sessionRows)}; audit=${String(auditRows)}; skills=${String(skillsRemoved)}; history=${String(historyEntries.length)}`,
+                    detail: `exports=${String(exportRecords)}; jobs=${String(extractionJobs)}; sessions=${String(sessionRows)}; audit=${String(auditRows)}; skills=${String(skillsRemoved)}; history=${String(historyEntries.length)}; derived_fts=${String(derivedFtsRows)}; derived_sources=${String(derivedBlockSources)}`,
                 });
                 return {
                     rolloutKey,

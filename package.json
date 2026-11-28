@@ -80,6 +80,8 @@
     "pack:check": "bun run build && bun run scripts/pack-check.ts",
     "eval:lexical": "bun run scripts/eval-lexical.ts",
     "eval:retrieval": "bun run scripts/eval-retrieval.ts",
+    "eval:retrieval:v2": "bun run scripts/eval-retrieval.ts --quality-dir evals/quality/v2 --out .scratch/eval-v2",
+    "eval:collect": "bun run scripts/eval-collect.ts",
     "pack:tgz": "bun run build && mkdir -p .smoke && bun pm pack --destination .smoke --ignore-scripts",
     "release:notes": "node scripts/release-notes.mjs",
     "verify:workflows": "bun scripts/verify-workflow-action-pins.mjs",

@@ -30,10 +30,13 @@ export const NAMESPACE = "memcurio";
 export type WriteApprovalChoice = "off" | "once-per-window" | "always";
 /** A11 subagent extraction policy (mirror of the host schema union). */
 export type SubagentExtractionChoice = "keep" | "skip";
+/** B5 retrieval backend (mirror of the host schema union). */
+export type SearchBackendChoice = "lexical" | "fts5";
 
 /** Schema defaults, used when a Host has not resolved the field yet. */
 export const DEFAULT_WRITE_APPROVAL: WriteApprovalChoice = "once-per-window";
 export const DEFAULT_SUBAGENT_EXTRACTION: SubagentExtractionChoice = "keep";
+export const DEFAULT_SEARCH_BACKEND: SearchBackendChoice = "lexical";
 
 /** Fields the panel owns (root is deployment-level and read-only). */
 export const SETTINGS_FIELDS = [
@@ -45,6 +48,7 @@ export const SETTINGS_FIELDS = [
   "model",
   "writeApproval",
   "subagentExtraction",
+  "searchBackend",
 ] as const;
 
 export type SettingsField = (typeof SETTINGS_FIELDS)[number];
@@ -69,6 +73,9 @@ export interface MemcurioSettingsView {
   writeApproval?: WriteApprovalChoice;
   /** A11 subagent extraction policy (same optionality as writeApproval). */
   subagentExtraction?: SubagentExtractionChoice;
+  /** B5 retrieval backend (same optionality: an older/partial Host omits it
+   *  and the form falls back to the schema default, `lexical`). */
+  searchBackend?: SearchBackendChoice;
 }
 
 /** One snapshot of the configuration form for one namespace (mirrors
@@ -252,6 +259,9 @@ export function decodeSettings(raw: unknown): MemcurioSettingsView {
       : {}),
     ...(section.subagentExtraction === "keep" || section.subagentExtraction === "skip"
       ? { subagentExtraction: section.subagentExtraction }
+      : {}),
+    ...(section.searchBackend === "lexical" || section.searchBackend === "fts5"
+      ? { searchBackend: section.searchBackend }
       : {}),
   };
 }

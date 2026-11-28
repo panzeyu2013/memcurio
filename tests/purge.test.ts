@@ -5,13 +5,16 @@ import { join } from "node:path";
 
 import { artifactFilenameForId, artifactIdForRolloutKey } from "../src/core/artifacts.js";
 import { estimateTokens } from "../src/core/budget.js";
-import { RuleConsolidateProvider, runConsolidation } from "../src/core/consolidate.js";
+import { memoryBlocksToken, parseMemoryBlocks } from "../src/core/capacity.js";
+import { currentMemoryKeepSet, RuleConsolidateProvider, runConsolidation } from "../src/core/consolidate.js";
 import { Index } from "../src/core/db.js";
 import { stageSession } from "../src/core/extract.js";
 import { purgeRollout } from "../src/core/purge.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { executeRestore, listRestoreHistory, planRestore } from "../src/core/restore.js";
-import { readWorkspaceText, rolloutSlugs, writeWorkspaceText } from "../src/core/workspace.js";
+import { searchMemory } from "../src/core/search.js";
+import { readSearchIndexMeta, refreshSearchIndex } from "../src/core/search-index.js";
+import { readWorkspaceText, rolloutSlugs, writeRolloutSummary, writeWorkspaceText } from "../src/core/workspace.js";
 import type { ExtractProvider, RolloutSnapshot, Stage1Output } from "../src/core/extract.js";
 
 /** Selection windows are measured against the wall clock; keep fixture rows
@@ -200,6 +203,118 @@ describe("hard purge", () => {
     } finally {
       idx.close();
     }
+  });
+
+  test("the purge transaction cascades into the v12 block/FTS derived stores (R4C-2)", async () => {
+    root = mkdtempSync(join(tmpdir(), "purge-v12-"));
+    ensureLayout(root);
+    const key = "codex|s-purge-v12";
+    const artifactFilename = artifactFilenameForId(artifactIdForRolloutKey(key));
+    const TOKEN = "PURGED_ONLY_TOKEN";
+    const seed = await Index.create(indexDb(root));
+    try {
+      seed.stageRestore({
+        rolloutKey: key,
+        rawMemory: `raw memory ${TOKEN}`,
+        rolloutSummary: `# recap\n\n${TOKEN}\n`,
+        rolloutSlug: "purge-v12",
+        sourceUpdatedAt: daysAgo(400),
+        checkpointRank: 2,
+        checkpointSourceEvent: "session_end",
+        generatedAt: daysAgo(1),
+        lastUsage: null,
+        usageCount: 0,
+        status: "pending",
+      });
+    } finally {
+      seed.close();
+    }
+    writeRolloutSummary(root, artifactFilename, `# recap\n\n${TOKEN}\n`);
+    // TOKEN lives only in the artifact/raw memory, never in MEMORY.md, so any
+    // surviving index row carrying it is attributable to the purged evidence.
+    const memory = [
+      "# Task Group: purged pinned",
+      "scope: test",
+      "pinned: user",
+      "",
+      "## Task 1: work",
+      "",
+      "- a pinned fact",
+      "",
+      "### rollout_summary_files",
+      "",
+      `- rollout_summaries/${artifactFilename}`,
+      "",
+    ].join("\n");
+    writeWorkspaceText(root, "MEMORY.md", memory);
+    writeWorkspaceText(
+      root,
+      "memory_summary.md",
+      "v1\n\n## User Profile\n\n- p\n\n## User preferences\n\n## General Tips\n\n## What's in Memory\n\n- (no memory yet)\n",
+    );
+    const backfill = await Index.create(indexDb(root));
+    try {
+      backfill.withTransaction(() => {
+        backfill.blocksReplace(parseMemoryBlocks(memory), {
+          syncedAt: new Date().toISOString(),
+          contentHash: memoryBlocksToken(memory),
+        });
+      });
+    } finally {
+      backfill.close();
+    }
+    await refreshSearchIndex(root);
+    const rel = `rollout_summaries/${artifactFilename}`;
+    const before = await Index.create(indexDb(root));
+    try {
+      expect(before.rawAll<{ c: number }>("SELECT COUNT(*) AS c FROM memory_fts WHERE rel = ?", [rel])[0]?.c ?? 0).toBeGreaterThan(0);
+      expect(before.blockSources().some((row) => row.artifactFilename === artifactFilename)).toBe(true);
+      expect(readSearchIndexMeta(before)).toBeDefined();
+      expect(before.blocksList().some((block) => block.pinned)).toBe(true);
+    } finally {
+      before.close();
+    }
+
+    await purgeRollout(root, key);
+
+    const after = await Index.create(indexDb(root));
+    try {
+      // The index body, its meta and the block sources are cleaned inside the
+      // purge transaction: no later search/backfill is needed to close the leak.
+      expect(after.rawAll<{ c: number }>("SELECT COUNT(*) AS c FROM memory_fts WHERE rel = ?", [rel])[0]?.c ?? 0).toBe(0);
+      expect(after.rawAll<{ c: number }>("SELECT COUNT(*) AS c FROM memory_fts WHERE text LIKE ?", [`%${TOKEN}%`])[0]?.c ?? 0).toBe(0);
+      expect(readSearchIndexMeta(after)).toBeUndefined();
+      expect(after.memoryBlocksContentHash()).toBeUndefined();
+      // A hard purge outranks a pin: the deleted artifact must not survive in
+      // the pinned keep-set through memory_block_sources.
+      expect(after.blockSources().filter((row) => row.artifactFilename === artifactFilename)).toEqual([]);
+      const keep = currentMemoryKeepSet(root, after);
+      expect(keep.pinned ?? []).not.toContain(artifactFilename);
+      expect(keep.filenames).not.toContain(artifactFilename);
+      // The next drain backfill rebuilds from the post-purge handbook and must
+      // not resurrect the deleted filename.
+      const healedMemory = readWorkspaceText(root, "MEMORY.md");
+      after.withTransaction(() => {
+        after.blocksReplace(parseMemoryBlocks(healedMemory), {
+          syncedAt: new Date().toISOString(),
+          contentHash: memoryBlocksToken(healedMemory),
+        });
+      });
+      expect(after.blockKeepFilenames().pinned).not.toContain(artifactFilename);
+      expect(after.blockSources().filter((row) => row.artifactFilename === artifactFilename)).toEqual([]);
+      // The receipt proves the cascade ran with counts, without re-introducing
+      // the purged filename into the audit surface.
+      const receipt = after.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'purge.hard'");
+      expect(receipt[0]?.detail).toMatch(/derived_fts=[1-9]/);
+      expect(receipt[0]?.detail).toMatch(/derived_sources=[1-9]/);
+      expect(receipt[0]?.detail).not.toContain(artifactFilename);
+    } finally {
+      after.close();
+    }
+    // A later fts5 search rebuilds the index from the post-purge workspace and
+    // must not find the deleted body.
+    const searched = await searchMemory(root, TOKEN, 10, { backend: "fts5", trackUsage: false });
+    expect(searched.hits).toHaveLength(0);
   });
 });
 

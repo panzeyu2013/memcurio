@@ -14,10 +14,38 @@ import { Index } from "../core/db.js";
 import { ADHOC_HARD_BYTES, ADHOC_SOFT_BYTES, GROUP_COUNT_HARD, GROUP_COUNT_SOFT, GROUP_HARD_BYTES, GROUP_SOFT_BYTES, MEMORY_HARD_BYTES, MEMORY_SOFT_BYTES, measureMemoryCapacity, } from "../core/capacity.js";
 import { adHocNotesUsage } from "../core/adhoc.js";
 import { ADHOC_GROUP } from "../core/consolidate.js";
+import { hasPendingRecovery, inspectConflictBundles, isRecoveryPending, readRecoveryPending, } from "../core/generation.js";
 import { readLenientText } from "../core/lenient.js";
 import { indexDb } from "../core/paths.js";
 import { listMemory, readMemory } from "../core/read.js";
 import { searchMemory } from "../core/search.js";
+/** Measure the recovery face without opening the database: the marker is one
+ *  stat, the manifest/conflict scans are directory reads. The caller supplies
+ *  the DB-side generation marker when it has an open index (status face);
+ *  a missing one degrades to seq 0 instead of dropping the field, so the shape
+ *  stays identical across faces. Never throws: an unreadable recovery state is
+ *  "unknown", and unknown reads as degraded. */
+export function recoveryStatus(root, generation = { seq: 0 }) {
+    let pending = null;
+    try {
+        if (isRecoveryPending(root)) {
+            pending = readRecoveryPending(root) ?? { stage: "unknown" };
+        }
+    }
+    catch {
+        pending = { stage: "unknown" };
+    }
+    let conflicts = [];
+    let degraded = pending !== null;
+    try {
+        conflicts = inspectConflictBundles(root);
+        degraded = degraded || hasPendingRecovery(root);
+    }
+    catch {
+        degraded = true;
+    }
+    return { pending, degraded, generation, conflicts };
+}
 /** Access probe used by `status` and by `api.integrationStatus`. Never throws:
  *  an unreadable store is a degraded state, not a reason to break the caller. */
 export function probeStoreAccess(root) {
@@ -159,6 +187,10 @@ export async function search(root, query, topK = 10) {
             score: hit.score,
         })),
         blocked: result.blocked,
+        // R4C-3: surface the degradation instead of returning an empty result that
+        // the workbench renders as "no matches".
+        degraded: result.degraded === true,
+        truncated: result.truncated === true,
     };
 }
 export function list(root, options) {
@@ -182,6 +214,7 @@ function degradedStatus(root, access) {
         consolidation: { blocked: false, deferredNotes: 0 },
         notesQuota: adHocNotesUsage(root),
         store: access,
+        recovery: recoveryStatus(root),
         degraded: true,
     };
 }
@@ -244,6 +277,7 @@ export async function status(root) {
             },
             notesQuota: adHocNotesUsage(root),
             store: access,
+            recovery: recoveryStatus(root, index.consolidationGeneration()),
             degraded: false,
         };
     }

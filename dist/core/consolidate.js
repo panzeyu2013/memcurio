@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 import { Index } from "./db.js";
-import { CapacityError, citationLineFilename, measureMemoryCapacity, measureWriteCapacity, MEMORY_HARD_BYTES, MEMORY_SOFT_BYTES, parseMemoryGroups, parseCitedRolloutFilenames, PRUNE_ARCHIVE_MIN_RETENTION_DAYS, shrinkSummaryIndexToBudget, } from "./capacity.js";
+import { CapacityError, citationLineFilename, measureMemoryCapacity, measureWriteCapacity, MEMORY_HARD_BYTES, MEMORY_SOFT_BYTES, parseMemoryBlocks, parseMemoryGroups, parseCitedRolloutFilenames, PRUNE_ARCHIVE_MIN_RETENTION_DAYS, shrinkSummaryIndexToBudget, } from "./capacity.js";
 import { pendingAdHocNotes } from "./adhoc.js";
 import { readLenientText } from "./lenient.js";
 import { applyGeneration, discardGeneration, GenerationConflictError, generationCrashPoint, markGenerationCommitted, prepareGeneration, RecoveryPendingError, recoverPendingGenerations, resolveConflictBundle, } from "./generation.js";
@@ -1582,6 +1582,9 @@ function buildConsolidationSystemPrompt(input, prunedResources = [], promptBudge
         "  task's evidence - never a block-wide catch-all list and never every session that touched the",
         "  topic. Several files in one task are for iterative attempts or follow-ups of the same task.",
         "  Never emit an uncited durable fact.",
+        "- Retention flags: on a block you keep, preserve an existing 'pinned:' / 'stale:' header line",
+        "  verbatim; never add or remove one (the operator owns retention flags; a rewrite that drops",
+        "  one is rejected at commit).",
         "- Forgetting: files deleted in the diff mean their memory support is gone; surgically remove",
         "  only the MEMORY.md blocks/sections uniquely supported by deleted inputs. Keep mixed blocks,",
         "  removing only stale references. Do NOT delete a block merely because its content looks",
@@ -1817,6 +1820,58 @@ function validateMemoryProvenance(content, root, deletedSummaries) {
         }
     }
 }
+/** R4C-1: a provider rewrite must not silently CHANGE a retention flag a
+ *  surviving block already carries. The v12 pin/stale protection is derived from
+ *  the block HEADER paragraph, so a validator-accepted rewrite that keeps the
+ *  block header but deletes `pinned: user` reads as an explicit unpin in
+ *  blocksReplace — and the previously pinned source becomes a prune candidate on
+ *  the next drain (the inverse of the R4V-2 union fix). Adding `stale: true` is
+ *  the same danger from the other side: a provider-issued demotion of live
+ *  evidence into the prune set. Retention flags are operator-owned metadata.
+ *
+ *  Identity is the block header (memoryBlockId): a block the provider removes or
+ *  renames entirely is not an unpin — its soft-deleted mirror row keeps the pin,
+ *  so the guarantee outlives the text. Only an edit that KEEPS the block and
+ *  strips its flag is refused. Hand edits bypass this commit path by design:
+ *  editing MEMORY.md directly remains the explicit unpin/stale-clear operation.
+ *
+ *  Duplicate headers are merged with the same union blocksReplace uses, so this
+ *  check can never disagree with the mirror it protects. */
+function validateBlockFlagPreservation(previous, next) {
+    if (!previous.trim()) {
+        return;
+    }
+    const collect = (content) => {
+        const views = new Map();
+        for (const draft of parseMemoryBlocks(content)) {
+            const prior = views.get(draft.blockId);
+            if (prior === undefined) {
+                views.set(draft.blockId, { pinned: draft.pinned, stale: draft.stale, taskGroup: draft.taskGroup });
+                continue;
+            }
+            prior.pinned = prior.pinned || draft.pinned;
+            prior.stale = prior.stale || draft.stale;
+        }
+        return views;
+    };
+    const before = collect(previous);
+    for (const [blockId, current] of collect(next)) {
+        const prior = before.get(blockId);
+        if (prior === undefined) {
+            continue;
+        }
+        // Retention flags are operator-owned: the provider may not DROP one (that
+        // would unpin a source / resurrect stale evidence) nor ADD one (a provider-
+        // added stale: true is a one-command demotion of live evidence into the
+        // prune set). A block the provider keeps must carry the flags it had.
+        if (prior.pinned !== current.pinned) {
+            throw new Error(`consolidation edit rejected: ${current.taskGroup} changes its pinned: user flag (a provider must preserve block flags; removing the block or a hand edit is the explicit unpin)`);
+        }
+        if (prior.stale !== current.stale) {
+            throw new Error(`consolidation edit rejected: ${current.taskGroup} changes its stale: true flag (a provider must preserve block flags)`);
+        }
+    }
+}
 function validateEdits(edits, opts) {
     const cleaned = [];
     for (const e of edits) {
@@ -1849,6 +1904,12 @@ function validateEdits(edits, opts) {
         }
         if (rel === "MEMORY.md" && opts.requireProvenance) {
             validateMemoryProvenance(content, opts.root, opts.deletedSummaries);
+        }
+        // R4C-1: retention flags survive a rewrite. This runs for the deterministic
+        // writer too: the rule provider never drops a flag today, and a future one
+        // must hit the same invariant instead of silently unpinning a source.
+        if (rel === "MEMORY.md") {
+            validateBlockFlagPreservation(opts.previousMemory ?? "", content);
         }
         cleaned.push({ rel, content });
     }

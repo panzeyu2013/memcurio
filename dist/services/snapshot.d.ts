@@ -1,5 +1,6 @@
 import type { AdHocNotesUsage } from "../core/adhoc.js";
 import type { CapacityStatus } from "./memory.js";
+import type { RecoveryStatus } from "./memory.js";
 import { list as queueList, consolidation as consolidationMeta } from "./queue.js";
 /** Store marker shape shared by snapshot + deltas. */
 export interface SnapshotStore {
@@ -88,6 +89,11 @@ export interface WorkbenchSnapshot {
      *  measurement the model-facing status reports (files/bytes/max/overQuota).
      *  Absent only when the store's state face could not be measured at all. */
     notesQuota?: AdHocNotesUsage;
+    /** R4C-3: crash-recovery projection (marker + leftover manifests/conflicts).
+     *  Always present: it is measured from the filesystem, so even an unopenable
+     *  database still reports whether reads must degrade. The client renders an
+     *  empty injection as "recovering" instead of "no memory". */
+    recovery: RecoveryStatus;
     usage: SnapshotUsage;
     receipts: SnapshotReceipt[];
     settings: SnapshotSettings;

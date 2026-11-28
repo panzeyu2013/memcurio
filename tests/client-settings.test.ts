@@ -53,6 +53,22 @@ describe("decode/override/guard helpers", () => {
     expect(arrays.injectBudgetTokens).toBeUndefined();
   });
 
+  test("decode narrows the B5 search backend to the schema union", () => {
+    expect(decodeSettings({ searchBackend: "fts5" }).searchBackend).toBe("fts5");
+    expect(decodeSettings({ searchBackend: "lexical" }).searchBackend).toBe("lexical");
+    // A malformed/unknown value is dropped instead of leaking into the form.
+    for (const value of ["trigram", "FTS5", 3, null, {}, ["fts5"]]) {
+      expect(decodeSettings({ searchBackend: value })).not.toHaveProperty("searchBackend");
+    }
+    expect(decodeSettings(undefined).searchBackend).toBeUndefined();
+  });
+
+  test("searchBackend is an overridable field like the other scalars", () => {
+    expect(overriddenFields({ searchBackend: "fts5" })).toEqual(["searchBackend"]);
+    expect(overriddenFields({ searchBackend: "lexical" }, { searchBackend: "lexical" })).toEqual([]);
+    expect(overriddenFields({ searchBackend: "fts5" }, { searchBackend: "lexical" })).toEqual(["searchBackend"]);
+  });
+
   test("overriddenFields is presence-based without a base and value-aware with one", () => {
     expect(overriddenFields(undefined)).toEqual([]);
     expect(overriddenFields({ registerTools: false, scope: "global" })).toEqual(["scope", "registerTools"]);
@@ -230,6 +246,25 @@ describe("MemcurioSettingsController", () => {
     expect(controller.face().overridden).toEqual([]);
     expect(controller.face()).not.toHaveProperty("errorCode");
     expect(controller.face().busy).toBe(false);
+  });
+
+  test("the B5 backend is a plain single-field write with revert-to-base", async () => {
+    const scope = new FakeScope();
+    scope.snapshot = {
+      ...scope.snapshot,
+      base: { ...BASE, searchBackend: "lexical" },
+      value: { ...BASE, searchBackend: "lexical" },
+    };
+    const controller = new MemcurioSettingsController(scope);
+    expect(controller.face().value.searchBackend).toBe("lexical");
+    expect(await controller.writeField("searchBackend", "fts5")).toEqual({ ok: true });
+    expect(scope.sets).toEqual([{ field: "searchBackend", value: "fts5" }]);
+    expect(controller.face().value.searchBackend).toBe("fts5");
+    expect(controller.face().overridden).toEqual(["searchBackend"]);
+    expect(await controller.writeField("searchBackend", "lexical")).toEqual({ ok: true });
+    // Back to the composition base: an unset, never a pinned duplicate.
+    expect(scope.unsets).toEqual(["searchBackend"]);
+    expect(controller.face().overridden).toEqual([]);
   });
 
   test("hidden lifecycle overrides are reported", () => {

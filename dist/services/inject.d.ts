@@ -10,6 +10,11 @@ export interface SimulateResult {
      *  engine's exact hit block so the budget bar matches what
      *  buildDynamicContext would actually inject. */
     budgetTokens: number;
+    /** R4C-3: the preview ran against a degraded read face (crash recovery
+     *  pending): "no hits" means "unknown", never "the model would see nothing". */
+    degraded: boolean;
+    /** The search cut its candidate set on a budget: the preview is partial. */
+    truncated: boolean;
 }
 /** Budget-capped summary plus read-path instructions, separately — the two
  *  pieces real injection composes (and the workbench preview keeps apart).

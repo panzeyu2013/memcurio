@@ -160,7 +160,15 @@ function emptyIntegrationStatus(root, store, notesQuota, securityLedger, capacit
             blocked: false,
             deferredNotes: 0,
         },
-        recovery: { pending: null, degraded: false, generation: { seq: 0 }, conflicts: [] },
+        // The recovery state lives on the filesystem, so it stays measurable even
+        // when the database cannot be opened; a read face of this store is degraded
+        // for that reason too, never "not degraded because the DB failed".
+        recovery: {
+            pending: isRecoveryPending(root) ? (readRecoveryPending(root) ?? { stage: "unknown" }) : null,
+            degraded: isRecoveryPending(root) || hasPendingRecovery(root),
+            generation: { seq: 0 },
+            conflicts: inspectConflictBundles(root),
+        },
         ...(capacity === undefined ? {} : { capacity }),
         auditCount: 0,
         store,
@@ -246,7 +254,13 @@ export async function integrationStatus(root) {
                 // commits until an operator resolves it (review P1-1/P1-3).
                 recovery: {
                     pending: isRecoveryPending(root) ? (readRecoveryPending(root) ?? { stage: "unknown" }) : null,
-                    degraded: hasPendingRecovery(root),
+                    // R4C-3: the read faces degrade on the MARKER (fast path, no SQLite
+                    // open), but a crash can leave a manifest/invalid manifest/blocking
+                    // conflict bundle with no marker (or the marker can be cleared while a
+                    // bundle remains). The status must OR both predicates, otherwise it
+                    // reports "not degraded" for a store whose reads already returned
+                    // degraded:true empty answers — three different answers for one store.
+                    degraded: isRecoveryPending(root) || hasPendingRecovery(root),
                     generation: index.consolidationGeneration(),
                     conflicts: inspectConflictBundles(root),
                 },

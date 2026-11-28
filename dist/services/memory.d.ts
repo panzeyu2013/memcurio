@@ -1,4 +1,5 @@
 import type { AdHocNotesUsage } from "../core/adhoc.js";
+import type { ConflictBundleInfo, RecoveryPendingState } from "../core/generation.js";
 import { listMemory, readMemory } from "../core/read.js";
 export interface SearchHit {
     rel: string;
@@ -10,7 +11,44 @@ export interface SearchHit {
 export interface SearchResult {
     hits: SearchHit[];
     blocked: number;
+    /** R4C-3: the read face degraded (crash recovery pending): an empty answer is
+     *  "unknown", not "no memory matches". Forwarded from the core search, which
+     *  is the single place that decides the gate. */
+    degraded: boolean;
+    /** The scan/search-index budget cut the candidate set: the hits are a subset,
+     *  not a complete answer. */
+    truncated: boolean;
 }
+/** R4C-3: recovery projection shared by the status face and the workbench
+ *  snapshot. One derivation for both predicates keeps the filesystem fast path
+ *  (marker) and the durable state (manifests/conflict bundles) in sync instead
+ *  of letting the status claim a store is healthy while reads return empty
+ *  degraded answers. */
+export interface RecoveryStatus {
+    /** Degradation marker state; null when no marker exists. */
+    pending: (RecoveryPendingState | {
+        stage: "unknown";
+    }) | null;
+    /** True while any read face must degrade. */
+    degraded: boolean;
+    /** Last committed generation marker; `seq` 0 when the store database could
+     *  not be opened (the filesystem half of the projection is still accurate). */
+    generation: {
+        id?: string;
+        seq: number;
+    };
+    conflicts: ConflictBundleInfo[];
+}
+/** Measure the recovery face without opening the database: the marker is one
+ *  stat, the manifest/conflict scans are directory reads. The caller supplies
+ *  the DB-side generation marker when it has an open index (status face);
+ *  a missing one degrades to seq 0 instead of dropping the field, so the shape
+ *  stays identical across faces. Never throws: an unreadable recovery state is
+ *  "unknown", and unknown reads as degraded. */
+export declare function recoveryStatus(root: string, generation?: {
+    id?: string;
+    seq: number;
+}): RecoveryStatus;
 export type ListResult = Awaited<ReturnType<typeof listMemory>>;
 export type ReadResult = Awaited<ReturnType<typeof readMemory>>;
 /** A12/A13 capacity status of the handbook. Informational only: readers never
@@ -112,6 +150,10 @@ export interface StatusResult {
     /** R2-P5: read/write access probe; `degraded` means the counts above are
      *  empty placeholders rather than a real measurement. */
     store: StoreAccess;
+    /** R4C-3: crash-recovery projection. independent of `degraded` (store access):
+     *  a healthy store with a pending generation still degrades every READ face
+     *  until recovery converges. */
+    recovery: RecoveryStatus;
     degraded: boolean;
 }
 /** Search the memory workspace (redacted, injection-filtered, 500-char

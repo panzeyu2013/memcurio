@@ -3,7 +3,9 @@ name: Nightly eval
 # Deterministic R1 eval harness (B1). Two jobs:
 #  - deterministic-eval: daily + manual dispatch. NEVER needs secrets and never
 #    calls a model. Runs the retrieval/legacy/extraction-replay suites against
-#    the committed versioned baselines and fails on invariant or regression.
+#    the committed versioned baselines and fails on invariant or regression,
+#    then verifies the v2 de-identified fixture (collector privacy/consent +
+#    offline rebuild) and runs its retrieval/extraction suites.
 #  - live-extraction: manual dispatch only, and only when the live
 #    provider/judge secrets are configured. Trend-only; never gating.
 #
@@ -80,11 +82,31 @@ jobs:
       - name: Legacy eval smoke
         run: bun run eval:lexical
 
+      # Real-session fixture (v2): verify privacy/consent/provenance and the
+      # byte-identical offline rebuild first, then run the v2 suites. Same
+      # deterministic, secret-free lane; independent of the free-form suite
+      # input above (which selects v1 suites only).
+      - name: Real-data eval v2 (fixture verify + suites, budget < 90s)
+        run: |
+          bun run scripts/eval-collect.ts verify
+          bun run scripts/eval-retrieval.ts --quality-dir evals/quality/v2 --out .scratch/eval-v2 --max-seconds 90
+
+      - name: Publish eval v2 summary to the job summary
+        if: always()
+        run: |
+          if [ -f .scratch/eval-v2/report.md ]; then
+            cat .scratch/eval-v2/report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "eval-retrieval (v2) produced no report.md — inspect the eval step" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
           name: eval-retrieval-report
-          path: .scratch/eval-retrieval/
+          path: |
+            .scratch/eval-retrieval/
+            .scratch/eval-v2/
           retention-days: 14
           if-no-files-found: warn
 

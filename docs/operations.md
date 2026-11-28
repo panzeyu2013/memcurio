@@ -54,6 +54,9 @@ bundle 清单（`cordis.patch.yml`）会自动把插件插入 profile，**不要
         # 路由事件：model/selection 或已应用的 request/header；AgentOptions 只是创建期默认）：
         # provider: deepseek
         # model: deepseek-v4
+        # writeApproval: once-per-window   # off | once-per-window（默认） | always
+        # subagentExtraction: keep         # keep（默认） | skip
+        # searchBackend: lexical           # lexical（默认） | fts5（派生索引，失败自动回退）
         # defaultWorkspaceEnabled: true   # 未单独设置的真实工作区默认开
         # workspaceOverrides:             # 显式覆盖；key 用 canonical 绝对路径
         #   "/root/projects/alpha":
@@ -104,9 +107,9 @@ Workspaces 面板会写同一份配置；手改时 key 必须是 canonical 路�
 - **兼容矩阵改为两条线**：`SUPPORTED_HOSTS = ["0.2.2-rc.5", "0.2.3-alpha.2"]`，CI 与 release gate 都 boot；`0.2.2-rc.3`/`rc.4` 仍可安装但不再取样。
 - **行为适配（对旧宿主不变）**：0.2.3 的 `system/message` 可能只携带章节增量，指南行改为按 `source.sections` 累计；组装上下文优先读 `context.session`（新字段），旧宿主的 `agent`/`scope` 形态保留。
 - **测试宿主**：0.2.3 的 `system-prompt` 注入 `sessionProjections`、`tools` 注入 `systemPrompt`，`tests/support/host.ts` 相应挂载 `dsh-session-projection` 并调整挂载顺序；`tests/client-settings-renderer.test.ts` 为 0.2.3 renderer 的 `modules` 注入补桩。
-- **记忆数据无 schema 迁移。** `state/` 下新增 `consolidation/`、`conflicts/`、`recovery_pending.json`、`pruned/`，`index.sqlite` 新增 `prune_outbox`/`prune_ledger` 两表——都在打开时 `CREATE TABLE IF NOT EXISTS` 自动创建，`schema_version` 仍是 11，回滚到 0.0.14 时旧代码会忽略未知表/目录（可回滚，但届时新表不再被清理）。升级前建议备份 `memory/`、`index.sqlite`、`config.json`、`state/pruned/`、`state/history/`。
-- **新增两个 profile 设置键。** `writeApproval`（`off` | `once-per-window` 默认 | `always`）与 `subagentExtraction`（`keep` 默认 | `skip`）：既有部署行为不变（默认即历史行为）；面板 advanced 区可直接改，也可继续手写 profile patch。
-- **新的运维面。** MEMORY.md / memory_summary.md 现在有 `state/history/` 回退环（写者 restore / 整合提交 / hard purge），入口 `bun scripts/memcurio-restore.ts list|plan|apply`（源码检出内运行：tarball 不含 `scripts/`/`src/`）；`state/conflicts/` 泊位用 `conflicts list|resolve` 收敛；删除操作改为两阶段（outbox → `state/pruned` 归档 → ledger），审计 `prune.*` / `history.*`。详见本文「Restore」与「修剪归档」两节。
+- **记忆数据升到 schema v12（首次打开 v11 库会先做整库快照）。** v12 新增 `memory_blocks` / `memory_block_sources`（MEMORY.md 块镜像与 provenance）与 `memory_fts`（FTS5 派生索引），以及 `ad_hoc_notes` 的 `session_id` / `origin` / `revoked_at` 三列。v11→v12 的首次打开在 `state/migration.lock` 内先把整库 `VACUUM INTO state/snap/pre-v12-<stamp>.sqlite`（保留最新 3 份、副本完整性校验），再建对象并写 `schema_version=12`；任一步失败都会中止打开、store 保持 v11（旧版本仍可打开，失败快照被删除）。降级后再升级走加法自愈（缺对象重建、派生 meta 清空）。升级前建议备份 `memory/`、`index.sqlite`、`config.json`、`state/pruned/`、`state/history/`、`state/snap/`、`state/security/`；回滚到 0.0.14 时旧代码忽略未知表/列，但块镜像、FTS 与 note revoke 状态不再被维护。
+- **新增三个 profile 设置键。** `writeApproval`（`off` | `once-per-window` 默认 | `always`）、`subagentExtraction`（`keep` 默认 | `skip`）与 `searchBackend`（`lexical` 默认 = 历史行为 | `fts5` opt-in 派生索引，失败自动回退 lexical 并审计 `search.backend_fallback`）：既有部署行为不变；面板 advanced 区可直接改，也可继续手写 profile patch。
+- **新的运维/评测面。** MEMORY.md / memory_summary.md 的 `state/history/` 回退环入口 `bun scripts/memcurio-restore.ts list|plan|apply`（源码检出内运行：tarball 不含 `scripts/`/`src/`）；`state/conflicts/` 泊位用 `conflicts list|resolve` 收敛；ad-hoc note 可用 `notes list|revoke` 查看来源/撤销未应用 note；restore/purge/recovery/审批/revoke 决策另写 `state/security/ledger-<yyyy-mm>.jsonl` 哈希链（`api.verifySecurityLedger` 校验）；MEMORY.md 的 Task Group 另镜像进 v12 块表（含 `pinned:`/`stale:` 头标志的保留保护）。删除操作仍是两阶段（outbox → `state/pruned` 归档 → ledger），审计 `prune.*` / `history.*` / `blocks.*`。真实数据 eval v2 在 `evals/quality/v2/`（`bun run eval:collect verify` + `bun run eval:retrieval:v2`），已接入 nightly。详见本文「Restore / 安全账本 / 修剪归档」与 `docs/contract.md`。
 
 ### 0.0.13 → 0.0.14 升级注意
 
@@ -137,8 +140,8 @@ Workspaces 面板会写同一份配置；手改时 key 必须是 canonical 路�
 
 设置面的完整契约（上游 0.1.7 规范、本插件落点、本仓库约定、验证矩阵）见 [settings.md](settings.md)。运维速览：
 
-- 可调整项 `scope` / `injectContext` / `registerTools` / `injectBudgetTokens` / `provider` / `model`；`root`（数据位置）属部署级，不进表单；生命周期字段 storeRetentionDays / storeTrashDays 是破坏性开关，同样只作为 profile 配置项（不进面板）；默认开启，0 可显式关闭，调整仍需编辑 profile patch。
-- 生效：`injectContext`/预算/路由即时；`scope` 对新会话生效；`registerTools` 重启生效。
+- 可调整项 `scope` / `injectContext` / `registerTools` / `injectBudgetTokens` / `provider` / `model` / `writeApproval` / `subagentExtraction` / `searchBackend`；`root`（数据位置）属部署级，不进表单；生命周期字段 storeRetentionDays / storeTrashDays 是破坏性开关，同样只作为 profile 配置项（不进面板）；默认开启，0 可显式关闭，调整仍需编辑 profile patch。
+- 生效：`injectContext`/预算/路由/`searchBackend` 即时；`scope` 对新会话生效；`registerTools` 重启生效。
 - UI 写入热生效（volatile 原地提交）；手改 YAML 默认也热生效（默认 base 启用 `dsh-hmr`，监视两份用户 patch 并即时 reconcile；禁用/无 HMR 才需要下次启动）；被 home patch 或命令行 overlay 覆盖的字段，表单写入会被拒。
 
 面板由包的浏览器半侧提供（`dsh.client` 声明 + 预构建 `lib/client.js`，随 tarball 发布；运行期 require 为平台 seed 的 `react` + `react/jsx-runtime`，`pack:check` 会校验 require 纯度）。面板把设置分为「立即生效」（记忆注入开关）与「保存后生效」（预算/范围/模型/工具）两域，被覆盖字段显示「已修改」并可单字段恢复，批量按钮只覆盖表单域 5 个键；写入未落地时在字段旁/footer 报错而不是静默成功。逐域语义、revision 栅栏与生效规则见 [settings.md](settings.md)。
@@ -146,7 +149,7 @@ Workspaces 面板会写同一份配置；手改时 key 必须是 canonical 路�
 ### 常见问题
 
 - **为什么没有 CLI / MCP / 独立服务？** memcurio 是 DSH 单模块：模型路由由宿主提供，运维操作（整合/重试/审计）将逐步内化为插件 host 服务与未来的可视化界面（见 [docs/todo.md](todo.md)）。
-- **数据在哪、怎么手动查看/编辑？** `＜DSH home＞/memcurio/dsh/<key>/memory/` 下：`MEMORY.md` 是整合后的手册（可直接编辑，下次整合的 baseline diff 会把它当作输入）、`memory_summary.md`（首行必须是 `v1`）、`rollout_summaries/`、`extensions/ad_hoc/notes/`；SQLite 在 store 根 `＜DSH home＞/memcurio/dsh/<key>/index.sqlite`。`state/` 下：锁与生命周期元数据（origin/activity/swept/activity-failed/live/gc-missing-since）、`history/`（文档回退环）、`pruned/`（删除归档）、`consolidation/` 与 `conflicts/`（半应用 generation/冲突泊位）、`recovery_pending.json`（读面降级标记）。编辑 `MEMORY.md` 后下一次自动整合会把改动折入（编辑本身即"工作"）。
+- **数据在哪、怎么手动查看/编辑？** `＜DSH home＞/memcurio/dsh/<key>/memory/` 下：`MEMORY.md` 是整合后的手册（可直接编辑，下次整合的 baseline diff 会把它当作输入）、`memory_summary.md`（首行必须是 `v1`）、`rollout_summaries/`、`extensions/ad_hoc/notes/`；SQLite 在 store 根 `＜DSH home＞/memcurio/dsh/<key>/index.sqlite`。`state/` 下：锁与生命周期元数据（origin/activity/swept/activity-failed/live/gc-missing-since）、`history/`（文档回退环）、`pruned/`（删除归档）、`snap/`（v11→v12 迁移前整库快照，保留 3 份）、`security/`（哈希链安全账本）、`consolidation/` 与 `conflicts/`（半应用 generation/冲突泊位）、`recovery_pending.json`（读面降级标记）、`migration.lock`（迁移临界区，正常关闭即删除）。编辑 `MEMORY.md` 后下一次自动整合会把改动折入（编辑本身即"工作"）。
 - **记忆没有被注入？** 检查 store 是否为空、`injectContext` 是否开启、注入是否因内容未变化被去重（决策消息已持久化时不会重复注入）；DSH 会话无 `header.cwd` 时会告警并使用 no-cwd store。
 - **为什么模型说"没有权限/没有路由"？** 会话尚无 `request/header` 路由且插件未固定 `provider`/`model` 时，worker 调用不可用；durable job 会保持 pending 等待路由，不会烧重试预算。
 - **为什么 worker 报 `no adapter registered for provider "deepseek-official"`？** `deepseek-official` 是 DSH web 的部署默认（`dsh-agent-default-model` 填进 `AgentOptions`），不一定是你为会话选的模型。memcurio 只把 `AgentOptions` 当作"会话还没有任何路由"时的种子；一旦会话有 `model/selection` 或 `request/header`，worker 就跟随它。若这条错误仍出现，说明该会话确实没有可用的选择/头（例如从未发过请求），或 profile 缺少对应适配器。
@@ -154,6 +157,8 @@ Workspaces 面板会写同一份配置；手改时 key 必须是 canonical 路�
 - **`memory_status` 显示 `blocked(capacity)` 或 `notes.deferred > 0`？** 手册/ad hoc 组触到硬上限（MEMORY.md 224KiB、ad hoc 32KiB 等），自动整合被 park 为 blocked(capacity)（6h 退避，不烧失败预算），rule 写不下的 remember 被 defer 并计数。按 `capacity.softWarnings` 与 status 的 `consolidation.repairHint`（审计 `consolidate.capacity_repair`，同一文本存在 meta `consolidation_capacity_repair_hint`）手工压缩对应文档；回到 hard 以下会自动清退避并审计 `consolidate.capacity_repaired`。>1MiB 的手改托管文档无法进入生成协议，需要手工拆分/裁剪（审计 `consolidate.oversized` 给出文件名）。
 - **搜索/读记忆返回 degraded 或空结果？** store 里存在未完成的 generation 或未解决冲突（`state/recovery_pending.json`），读面主动降级而不是给半应用内容。重启/下一次采纳会先跑恢复；仍 pending 时看审计 `recovery.pending`，用 `memcurio-restore conflicts list|resolve` 收敛冲突泊位后即可恢复。
 - **`blocked(recovery)` 是什么意思？** 自动整合在恢复无法证明 store 安全时 park（kind=recovery，不烧 attempts），与 `blocked(capacity)` 同属确定性等待态；修好恢复后下一轮用户活动即重试。
+- **`searchBackend: fts5` 的检索结果和默认不同？** fts5 用 `memory_fts` 派生索引取候选：二字 CJK 与 ASCII 词前缀能命中（`deploy` 命中 `deployment`），但故意不复现 lexical 的「任意 ASCII 中缀子串」召回，所以默认仍是 `lexical`。索引在 MEMORY.md / rollout summaries / skills 变化后按 revision 重建（首次搜索会付出一次构建成本，超 32MiB/250k 行会截断并标 `truncated`）；查询无法被索引语法表示或索引异常时自动回退 lexical，审计 `search.backend_fallback`，搜索本身不会失败。
+- **怎么确认安全动作的账本没被改？** `state/security/ledger-<yyyy-mm>.jsonl` 是 sha256 链（`seq` 连续、`prevHash` 链接前一条）：在源码检出内用 `api.verifySecurityLedger(root)` 重算整链，或看 `memory_status.securityLedger.chainOk`。它只证明「本地文件未被局部改写/裁剪」，不抗有写权限者的整链重算（见本文「安全账本」与 Known limitations）。
 
 ### 从源码开发
 
@@ -165,7 +170,10 @@ bun run typecheck     # src/tests/scripts/client 全覆盖
 bun run lint          # biome lint（格式化器有意禁用）
 bun run build         # tsc → dist/ + esbuild → lib/client.js
 bun run pack:check    # 构建 + tarball 白名单门禁
-bun run eval:lexical  # 确定性检索/安全基线
+bun run eval:lexical  # 确定性检索/安全基线（v1）
+bun run eval:retrieval      # v1 harness 全量（retrieval/legacy/extraction 指标 + baseline 回归）
+bun run eval:retrieval:v2   # 真实数据 fixture（evals/quality/v2）
+bun run eval:collect verify # v2 fixture 隐私/consent/provenance + 离线 rebuild 一致性
 ```
 
 详细设计原则与提交规范见 [CONTRIBUTING.md](../CONTRIBUTING.md)。
@@ -223,10 +231,14 @@ bun scripts/memcurio-restore.ts apply --root <store> --rel memory_summary.md --s
 bun scripts/memcurio-restore.ts conflicts list --root <store> [--json]
 bun scripts/memcurio-restore.ts conflicts resolve --root <store> --id <bundle-id> \
     --resolution rollback-to-before|accept-current [--actor ops] [--json]
+# ad-hoc note 的来源/撤销（B7）：列出全部 note（含 applied/revoked），撤销一个从未应用的 note
+bun scripts/memcurio-restore.ts notes list --root <store> [--json]
+bun scripts/memcurio-restore.ts notes revoke --root <store> --id <note-id> [--reason ops] [--actor ops]
 ```
 
-**本地信任边界（重要）**：这个 CLI 不是认证过的运维通道，就是源码树里的普通 `bun` 脚本——任何能写 store 的本地进程（包括被宿主允许执行 bash、且对 store 有写权限的模型会话）都能运行它。`state/history/` 条目身份只按文件名识别（无 HMAC），`--actor` 由调用者自报（默认 `operator`），所以审计行证明「发生了什么」，不证明「谁授权的」。把宿主/沙箱的 store 写权限当作这条运维面的真实边界。
+**本地信任边界（重要）**：这个 CLI 不是认证过的运维通道，就是源码树里的普通 `bun` 脚本——任何能写 store 的本地进程（包括被宿主允许执行 bash、且对 store 有写权限的模型会话）都能运行它。`state/history/` 条目身份只按文件名识别（无 HMAC），`--actor` 由调用者自报（默认 `operator`），所以审计行证明「发生了什么」，不证明「谁授权的」；restore/purge 等安全动作另镜像到 `state/security` 哈希链（同样不是 HMAC，见「安全账本」）。把宿主/沙箱的 store 写权限当作这条运维面的真实边界。
 
+`notes list` 每行输出 id/kind/applied/revoked/file/session/origin（`--json` 输出原始 JSON，含 `fileExists`/`fileBytes`）；`notes revoke` 只写 tombstone（`revoked_at`）：行与文件保留、永远不再合并/采纳；`applied` 的 note 拒绝撤销（exit 1，提示走 forget/purge），合法撤销/被拒尝试分别审计 `notes.revoked` / `notes.revoke_rejected` 并镜像到 security ledger。
 `conflicts list` 输出每个泊位的 `{ id, path, blocking, reason?, at? }`；`conflicts resolve` 由 DB marker 决定合法方向（未提交的 generation 只能 `rollback-to-before`，已提交的只能 `accept-current`，反向会被拒绝而不是静默损坏），只重写仍在预期侧的 target（手改 target 保留并计入 `kept`），成功删 bundle、刷新降级标记并审计 `recovery.conflict_resolved`；语义等价于 `api.integrationResolveConflict`。`clearRecoveryConflict` 已从 `api.ts` 导出面移除（它只删 bundle 不回滚）；唯一入口是 `conflicts resolve` / `api.integrationResolveConflict`。
 
 - `--root` 省略时用 `MEMCURIO_ROOT` / `~/.memcurio`；plan 打印当前文件 sha256 前 12 位作为 `confirm` 与 provenance 结论；apply 必须回传同一个 confirm。plan 之后文件被手改/整合改写 → `cas-mismatch`（TOCTOU 拒绝），重新 plan 即可。
@@ -237,11 +249,25 @@ bun scripts/memcurio-restore.ts conflicts resolve --root <store> --id <bundle-id
 - 限制：只覆盖两个文档（rollout summaries/skills 不在此面）；history 环只含写者实际改动前的版本（restore / 整合提交 / hard purge），rollout 证据的删除副本在 `state/pruned` + `prune_ledger`，不在 history；符号链接的 history 目录/条目一律拒绝；恢复后 `.baseline` 故意不推进，下一次整合把恢复内容当手动编辑重新折入（不会覆盖恢复结果）。
 - 回退一次坏整合/硬 purge：先 `list` 找 `origin=consolidate` 或 `origin=purge` 的条目，再 `plan`/`apply`（若旧手册引用已删证据，plan 会 `provenance-blocked`——这是有意的安全语义，不要用 `--allow-degraded` 绕过）。
 
+### 安全账本（state/security）
+
+SQLite `audit` 表只保留最新 20k 行（读流量会把旧行挤出），所以必须长期留存的安全决策另写一份按月追加、哈希链接的 JSONL：
+
+```text
+<store>/state/security/ledger-<yyyy-mm>.jsonl   # 每行一个事件；同目录 .append.lock 串行化跨进程追加
+```
+
+- **事件形状**：`{v:1, seq, at, action, ns, detail, prevHash, hash}`；`hash = sha256(prevHash + "\n" + v + "\n" + seq + "\n" + at + "\n" + action + "\n" + ns + "\n" + detail)`；`seq` 跨月连续，`prevHash` 链接前一条（首条链接 64 个 0），改写/删除中间事件都会在校验时暴露。字段先脱敏、去掉换行/控制符并截断（action 120 / ns 200 / detail 600）。
+- **动作表（12）**：`security.repaired`（残尾修复）、`restore.applied` / `restore.applied_unsafe` / `restore.refused` / `restore.rollback` / `restore.rollback_failed`、`recovery.conflict_resolved`、`purge.hard`、`write.approval`、`history.failed`、`notes.revoked`、`notes.revoke_rejected`；`security.*` 保留给账本自身状态。
+- **fail-soft**：只读 store、抢不到 `.append.lock`、`state/` 围栏失败时事件直接丢弃（返回 `undefined`），绝不让 purge/restore/note 写失败或回滚；事件写入是 `O_APPEND` + `fsync`。崩溃在「写事件」与「写换行」之间留下的残尾，由下一次 append 截断到最后一个换行并先记 `security.repaired`；完整但非法的行**绝不重写**（可能是篡改，留给校验报告）。
+- **查看/校验**：`api.verifySecurityLedger(root)`（整链重算，返回全部 errors）、`api.securityLedgerSummary(root)`（count/last/chainOk/files；`memory_status.securityLedger` 同源）、`api.listSecurityEvents(root, { limit, action })`（新→旧，`action` 支持 `restore.*` 前缀）。这三者只在 `src/api.ts`（无独立 CLI/bin）。
+- **限制**：账本是追加式完整性证据，**不是 HMAC、也没有存外锚点**——能重写整个 `state/security/` 的本地写者可以重算整条链；月度文件只增不删、没有大小上限，长期部署需自行轮转/外送；`SECURITY_EVENT_ACTIONS` 之外的诊断动作（`warn.promptware` / `recovery.*` / `store_gc` 等）仍只在有界 audit 表。
+
 ### 修剪归档（state/pruned）与备份口径
 
 删除是两阶段的：整合提交事务只把待删文件登记进 `prune_outbox`，COMMIT 之后才逐个复制到 `state/pruned/<stamp>/<rel>`、unlink、并写 `prune_ledger`（bytes + archiveRel，幂等）。因此：
 
-- **备份/迁移一个 store 时，除 `memory/`、`index.sqlite`、`config.json` 外，还要带上 `state/pruned/`**（唯一可恢复的删除副本）与 `state/history/`（文档回退环）。只复制 `memory/` 会丢掉这两类可恢复副本；`state/consolidation/`、`state/conflicts/`、`state/recovery_pending.json` 属于运行中状态，停机备份时可不带，带上的话恢复后按 pending 处理（读面先降级、下一次 run 恢复）。
+- **备份/迁移一个 store 时，除 `memory/`、`index.sqlite`、`config.json` 外，还要带上 `state/pruned/`**（唯一可恢复的删除副本）、`state/history/`（文档回退环）、`state/snap/`（v11→v12 迁移前整库快照，降级/重升级的唯一回滚镜像）与 `state/security/`（哈希链安全账本，属于 append-only 证据）。只复制 `memory/` 会丢掉这些可恢复/可审计副本；`state/consolidation/`、`state/conflicts/`、`state/recovery_pending.json`、`state/migration.lock`、`state/security/.append.lock` 属于运行中状态，停机备份时可不带，带上的话恢复后按 pending/锁处理（读面先降级、下一次 run 恢复）。
 - 归档按保留期清理（`resourceRetentionDays`，最少 1 天）；`prune_ledger` 有 2 万行上限的自动裁剪。清理归档不会影响记忆正文，只失去该批删除的副本。
 - 崩溃/失败时 outbox 行保留，下一次 run 开头自动 drain（审计 `prune.recovered`/`prune.done`/`prune.failed`）；不会出现「行已删、文件还在」的无声泄漏。
 - 冲突泊位 `state/conflicts/<id>/` 携带完整快照，收敛前不要手工删目录（会失去可恢复的 before 侧）。
@@ -253,7 +279,7 @@ bun scripts/memcurio-restore.ts conflicts resolve --root <store> --id <bundle-id
 - DSH exposes no compaction-prompt injection seam, so DSH compaction summaries are produced without memcurio context; the plugin consumes the summary as evidence instead.
 - The worker model route follows the session's own log — the last route event in order (`model/selection`, or the last applied `request/header`) — or the pinned `provider`/`model`; `AgentOptions` only seed a route when the session has none yet, so the deployment default (`deepseek-official`) never overrides the model the session actually runs. In multi-tenant gateway deployments the session owner can steer the worker's model route (evidence is redacted before it leaves).
 - `memory_summary.md` restores have no provenance check: only `MEMORY.md` citations are validated against surviving/tombstoned rollouts, so restoring an `origin=purge` summary entry can reintroduce summary text a hard purge removed. `state/history/` and `state/pruned/` are retention-bounded copies, not an erasable-delete guarantee; for an irreversible purge, delete the matching history/pruned entries (and the summary rows) as well.
-- The SQLite `audit` table is bounded evidence, not a tamper-evident ledger: automatic pruning keeps the newest 20,000 rows, there is no append-only copy or HMAC, and `memory_read` writes an `integration.read` row per call, so heavy read traffic can evict older `restore.*`/`purge.*`/`recovery.*`/`write.approval` rows. The lifecycle `dsh/.gc/audit.jsonl` is only rotated one generation (1 MiB). Treat both as operational diagnostics; ship rows to an external sink if durable evidence is required.
+- The SQLite `audit` table is bounded evidence, not a tamper-evident ledger: automatic pruning keeps the newest 20,000 rows and `memory_read` writes an `integration.read` row per call, so heavy read traffic can evict older `restore.*`/`purge.*`/`recovery.*`/`write.approval` rows. The security-relevant actions are mirrored into `state/security/ledger-<yyyy-mm>.jsonl` (append-only sha256 chain with contiguous seq), but that chain is **not HMAC-anchored outside the store**: a local writer who can rewrite the whole directory can recompute it, and the monthly files have no size cap (rotate/ship them yourself). Actions outside `SECURITY_EVENT_ACTIONS` (`warn.promptware`, `recovery.*`, `store_gc`) remain in the bounded table only. The lifecycle `dsh/.gc/audit.jsonl` is only rotated one generation (1 MiB). Treat all of these as operational diagnostics; ship rows to an external sink if durable evidence is required.
 
 ### Settings integration
 
@@ -316,6 +342,7 @@ ci.yml       push main + tags v* + pull_request + workflow_dispatch
              → compat matrix (SUPPORTED_HOSTS = 0.2.2-rc.5 + 0.2.3-alpha.2)
 nightly.yml  schedule (03:23 UTC) + workflow_dispatch
              → deterministic R1 eval harness（retrieval-v1 / legacy-retrieval-v1 / extraction-v1；不调模型、无 secret）
+             → 真实数据 fixture v2：eval:collect verify（隐私/consent/provenance + 离线 rebuild 一致性）+ retrieval-v2/extraction-v2
              → 与 committed baseline 比较 + manifest 不变量；live-extraction 只手动 dispatch 且需 secrets（趋势，不 gate）
 release.yml  tag v* or workflow_dispatch(version, dry_run)
              → same gate (含 test:coverage 与 smoke:node)
@@ -346,6 +373,10 @@ bun install --frozen-lockfile
 bun run build && bun run typecheck && bun run lint && bun run test:coverage
 bun run pack:check          # rebuild + allowlist + dist reverse check
 bun run smoke:node          # node:sqlite driver (needs node on PATH)
+bun run eval:lexical        # deterministic retrieval/safety baseline (v1)
+bun run eval:retrieval      # v1 harness (retrieval/legacy/extraction + baseline)
+bun run eval:retrieval:v2   # real-data fixture v2 (evals/quality/v2)
+bun run eval:collect verify # v2 privacy/consent/provenance + offline rebuild
 bun run verify:workflows    # action pins + release structure
 bun pm pack --dry-run       # tarball content dry-run
 bun run pack:tgz            # → .smoke/memcurio-dsh-plugin-<version>.tgz (dist + lib/client.js)

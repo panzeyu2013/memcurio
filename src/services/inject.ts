@@ -22,6 +22,11 @@ export interface SimulateResult {
    *  engine's exact hit block so the budget bar matches what
    *  buildDynamicContext would actually inject. */
   budgetTokens: number;
+  /** R4C-3: the preview ran against a degraded read face (crash recovery
+   *  pending): "no hits" means "unknown", never "the model would see nothing". */
+  degraded: boolean;
+  /** The search cut its candidate set on a budget: the preview is partial. */
+  truncated: boolean;
 }
 
 /** Budget-capped summary plus read-path instructions, separately — the two
@@ -65,5 +70,9 @@ export async function simulate(root: string, query: string, topK = 8): Promise<S
     hits,
     blocked: result.blocked,
     budgetTokens: estimateTokens(renderHitBlock(result.hits)),
+    // R4C-3: forward the core gate verdict so the workbench can say "memory is
+    // recovering" instead of rendering an empty injection as a clean preview.
+    degraded: result.degraded === true,
+    truncated: result.truncated === true,
   };
 }

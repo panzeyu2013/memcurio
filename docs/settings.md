@@ -24,18 +24,19 @@
 ## 2. memcurio 的落点
 
 - **命名空间 = profile entry id = `memcurio`**：`src/plugin/settings.ts:35`（`SETTINGS_NAMESPACE`）与 `client/settings/controller.ts:27`（`NAMESPACE`）同值，且与 `cordis.patch.yml` 的条目 id 一致。
-- **schema**：`Config`（`src/plugin/settings.ts`）就是该命名空间。`.volatile()`：`scope`/`injectContext`/`registerTools`/`injectBudgetTokens`/`provider`/`model`/`writeApproval`/`subagentExtraction`/`defaultWorkspaceEnabled`/`workspaceOverrides`；`root` 非 volatile → 不进表单（部署数据位置）。
+- **schema**：`Config`（`src/plugin/settings.ts`）就是该命名空间。`.volatile()`：`scope`/`injectContext`/`registerTools`/`injectBudgetTokens`/`provider`/`model`/`writeApproval`/`subagentExtraction`/`searchBackend`/`defaultWorkspaceEnabled`/`workspaceOverrides`；`root` 非 volatile → 不进表单（部署数据位置）。
 - **写审批与子会话（Unreleased 新增）**：`writeApproval`（`off` | `once-per-window`（默认） | `always`）控制 `memory_remember` 写前是否向宿主审批服务要授权；`subagentExtraction`（`keep`（默认） | `skip`）控制子会话对话是否进入 Phase-1 抽取。两者都进 `settingsView`，在面板 advanced 区渲染为两组 radio，并与预算/范围/模型/工具同属一个原子 Save 计划（也可继续用 profile patch 写）。语义细节见 contract 的「插件」与 engine 的「审批」条目；默认值即历史行为，升级不改变现有部署行为。
-- **生命周期字段**：storeRetentionDays（默认 0.5 = 12 小时；0 = 关闭）与 storeTrashDays（默认 7 天）是 volatile；前者只决定“多久没活动的孤儿 store 可被隔离”，后者决定隔离后可恢复的保留期。两者都不影响注入与会话行为。本包自带面板不渲染这两个字段（破坏性开关，按部署配置处理）；通过 profile patch 设置，Loader 仍按 volatile 语义支持运行时改写。另有四个 profile 级键：storeGcScope（dsh-home | all，默认 all）、storeEmptyStoreHours（空店回收阈值，默认 3 小时；0 = 关闭）、storeSweepIntervalMs（稳态 sweep 周期，默认 300000 ms，供测试/运维调优）、root（数据位置）。可见度：storeRetentionDays/storeTrashDays 进 settingsView 但面板不渲染（破坏性），storeGcScope/storeEmptyStoreHours 只在 Config（profile patch）；四个键都不影响注入与会话。面板的「恢复配置默认」只覆盖**表单域设置键**（预算、范围、provider、model、工具，以及 advanced 区的 writeApproval/subagentExtraction）；不含注入开关（它有独立的即时恢复），也不含隐藏的 retention 覆盖；隐藏项通过 `hiddenOverridden` 在页脚提示。（`storeSweepIntervalMs` 与 `root` 同样只走部署配置。）
+- **检索后端（Unreleased 新增）**：`searchBackend`（`lexical`（默认，原全量扫描行为） | `fts5`）控制 `memory_search` 的候选收集后端。fts5 走 `memory_fts` 派生索引（CJK bigram + ASCII 词前缀），索引按 workspace revision 自动重建，构建有 32MiB/250k 行预算；索引异常/查询无法表示时自动回退 lexical 并审计 `search.backend_fallback`（搜索不失败）。两者共享排序/去重/注入过滤/usage 契约，切换只影响召回范围；默认 lexical 保证升级行为不变。面板 advanced 区可改（与预算/范围/模型/工具同一原子 Save 计划），也继续支持 profile patch。
+- **生命周期字段**：storeRetentionDays（默认 0.5 = 12 小时；0 = 关闭）与 storeTrashDays（默认 7 天）是 volatile；前者只决定“多久没活动的孤儿 store 可被隔离”，后者决定隔离后可恢复的保留期。两者都不影响注入与会话行为。本包自带面板不渲染这两个字段（破坏性开关，按部署配置处理）；通过 profile patch 设置，Loader 仍按 volatile 语义支持运行时改写。另有四个 profile 级键：storeGcScope（dsh-home | all，默认 all）、storeEmptyStoreHours（空店回收阈值，默认 3 小时；0 = 关闭）、storeSweepIntervalMs（稳态 sweep 周期，默认 300000 ms，供测试/运维调优）、root（数据位置）。可见度：storeRetentionDays/storeTrashDays 进 settingsView 但面板不渲染（破坏性），storeGcScope/storeEmptyStoreHours 只在 Config（profile patch）；四个键都不影响注入与会话。面板的「恢复配置默认」只覆盖**表单域设置键**（预算、范围、provider、model、工具，以及 advanced 区的 writeApproval/subagentExtraction/searchBackend）；不含注入开关（它有独立的即时恢复），也不含隐藏的 retention 覆盖；隐藏项通过 `hiddenOverridden` 在页脚提示。（`storeSweepIntervalMs` 与 `root` 同样只走部署配置。）
 - **自带页面**：`installMemcurioSettings`（`src/plugin/settings.ts（installMemcurioSettings）`）用官方形状注册 `configure({ auto: false }, ctx.fiber)`，并订阅 `settings/document-updated` 只处理本命名空间。`settings` 是可选依赖（插件 `inject: [tools, llm, sessions]` 不变）：无该服务时记忆功能照常，只是没有配置页；settings 服务迟加载/被替换/被卸载都不重挂本插件。
 - **浏览器侧**：`ctx.configForms.get<MemcurioSettingsView>('memcurio')`（`client/entry.ts`）。控制器读 `status`/`value`/`base`/`user`/`writable`，由 `user` 值与 decoded base 的**比较**判定“已覆盖”（存在且不等于 base；Host 对 lower-layer unset 会改写成等值 set）；值等于 composition base 时发 `unset`（恢复继承）而不是钉一个相同值。面板分两个提交域（`client/settings/section.tsx`）：
   - **即时域**：`injectContext` 开关经 `controller.writeField`/`unsetField` 单字段写，乐观更新、单字段 pending、成功 5s 撤销、失败回滚并就近报错；控制器没有全局 busy/error，`client/settings/instant.ts` 管理自己的 pending/error/undo generation。成功写后回调 `formModel.rebase()` 把暂存域的 fence 前移到新 revision，避免同页「先改表单、再开关、再保存」的自冲突；表单保存期间开关/撤销禁用，开关 pending 期间 Save 禁用。panel 卸载（切换 Settings section 或关闭对话框）时，未提交草稿由 `formModel.discard()` 丢弃；在途 Save 允许结算，成功清草稿，失败保留错误和草稿供下次打开。立即生效的开关不在这个契约里，它已经落盘。
-  - **暂存域**：预算/范围/模型/工具以及 advanced 区的 writeApproval/subagentExtraction 由 `SettingsFormModel`（`client/settings/draft.ts`）持有草稿；`save()` 把所有变更合并成一次 `scope.mutate(ops, baselineRevision)`（`controller.writeOps`），成功后才清草稿，失败/冲突保留草稿；`provider`/`model` 永远成对原子写，半对在客户端校验层就不可达。
+  - **暂存域**：预算/范围/模型/工具以及 advanced 区的 writeApproval/subagentExtraction/searchBackend 由 `SettingsFormModel`（`client/settings/draft.ts`）持有草稿；`save()` 把所有变更合并成一次 `scope.mutate(ops, baselineRevision)`（`controller.writeOps`），成功后才清草稿，失败/冲突保留草稿；`provider`/`model` 永远成对原子写，半对在客户端校验层就不可达。
   - `writeOps` 按 `user` 层逐项回读校验；`expectedRevision` 用第一次编辑时读到的 revision 作栅栏。控制器只保留 `writeField`/`unsetField`/`writeOps` 三条写路径；旧的 `save/reset/resetAll/saveRoute` 兼容路径已删除，face 不再有全局 error/busy。
 - **低层继承与冲突恢复**：Host 对 lower-layer 提供的字段执行 unset 时会改写成 `set(inherited)`（README:74），因此客户端把「user 值 == decoded base」视为未覆盖，并接受这种等值 set 作为 reset 成功；否则所有 `scope`/`injectContext`/`registerTools` 的恢复都会被误报失败。冲突（revision 变化）后 form baseline 推进到当前 revision，Save 可显式重试；inline 的 Discard draft 丢草稿并采用 host 值。invalid 时 Save 仍可点，但只展开高级区并聚焦首错、不写 host；保存期间字段 disabled，结束后焦点回到 footer 状态区；panel 卸载时若没有在途保存则 `formModel.discard()` 丢弃草稿（页面上有 configHint 提示）；在途 Save 会继续结算，成功清草稿，失败保留错误和草稿供下次打开。rebase 只在开关写入恰好把 revision 推进 1 且 baseline 等于开关前 revision 时发生，否则保留旧 fence 让 Save 报 conflict。
 - **无 secret 字段**：本插件没有 secret 类配置，上游"表单保留 secret 值"这条在此无适用对象。
 - **持久化**：写经由 ui-settings 的共享镜像与写队列落到活动 profile patch；磁盘上的外部改动由该镜像重载，本插件不再多接一个 remote 监听。
-- **生效语义**：`injectContext`/`injectBudgetTokens`/`provider`/`model` 即时（volatile 引用原地更新，不重挂插件）；`scope` 只对新会话生效；`registerTools` 需要重启（volatile 写入不重跑 `apply`）。
+- **生效语义**：`injectContext`/`injectBudgetTokens`/`provider`/`model`/`writeApproval`/`subagentExtraction`/`searchBackend` 即时（volatile 引用原地更新，不重挂插件）；`scope` 只对新会话生效；`registerTools` 需要重启（volatile 写入不重跑 `apply`）。
 - **worker 路由**：`provider`/`model` 是可选的固定 worker 路由（固定优先）；省略则跟随会话自身路由——**按日志顺序取最后一个路由事件**（`model/selection`，或已应用的 `request/header`；后者代表该轮实际使用的路由），与上游投影 `next = pending ?? lastUsed` 在正常序列下等价。`AgentOptions` 只在日志里没有任何路由事件时作种子（上游 controller 此时回落"当前部署默认"；差异只在部署默认随后变更且会话从未发过请求时可见，worker 调用不可达）。见 [contract.md](contract.md) 的模型通道条目。
 
 ### 2.1 按工作区开关记忆（workspace gate）
@@ -87,8 +88,8 @@
 | A10 审批策略表（mode × kind × 通道/策略/子会话/窗口） | `tests/plugin-approval.test.ts`（remember→forget 不复用授权、无通道时破坏性写 fail closed） |
 | 自带页面 + 按命名空间过滤的条目变化事件 | `tests/settings.test.ts`「suppresses the generated page and reports post-commit changes for memcurio only」 |
 | 浏览器侧快照/覆盖判定/set-unset 语义 | `tests/client-settings.test.ts`（base-aware overridden、revert、host 拒绝/继承回写、`writeField`/`writeOps` revision 栅栏、隐藏 retention） |
-| 暂存表单草稿/校验/原子计划/失败保留/冲突 | `tests/client-settings-form.test.ts`（预算/路由/范围/工具的 plan、base 值=unset、revision/conflict） |
-| 面板注册与两域渲染/路由成对/可访问性 | `tests/client-settings-panel.test.ts`（即时开关 pending/undo/rollback、预算内联错误、单次 mutate、隐藏生命周期提示、loading/unavailable/read-only） |
+| 暂存表单草稿/校验/原子计划/失败保留/冲突 | `tests/client-settings-form.test.ts`（预算/路由/范围/工具以及 searchBackend（lexical/fts5）的 plan、base 值=unset、revision/conflict） |
+| 面板注册与两域渲染/路由成对/可访问性 | `tests/client-settings-panel.test.ts`（即时开关 pending/undo/rollback、预算内联错误、单次 mutate、隐藏生命周期提示、loading/unavailable/read-only）；searchBackend 的草稿键/字段往返（默认 lexical、切到 fts5、重置为 unset）见 `tests/client-settings-form.test.ts` 与 `tests/client-settings-panel.test.ts` |
 | 导航标记的对话框范围/行重建 | `tests/client-nav-mark.test.ts` |
 | 无 settings 服务时照常运行（install 只在服务存在时接线） | `tests/settings.test.ts`（无 provider 的 harness）+ `src/plugin/settings.ts（apply 的 undefined 守卫）` ；**迟到/替换/卸载场景无测试**（结构证据：`src/plugin/index.ts:121` 的 inject 不含 settings） |
 | 客户端 bundle 纯净性与白名单 | `bun run pack:check`、`tests/gates/bundle-drift.test.ts` |
@@ -96,6 +97,7 @@
 ## 5. 运维要点
 
 - `writeApproval`/`subagentExtraction` 也是 volatile：面板 advanced 区或手写 patch 都热生效（下一次 `memory_remember`/子会话采纳即按新值），无需重启。
+- `searchBackend` 同样 volatile：下一次 `memory_search` 即按新后端执行（插件把它作为 live 值传给 `integrationSearch`）；切换到 fts5 后的首次搜索会构建/重建派生索引，失败自动回退 lexical 并审计 `search.backend_fallback` 到 bounded audit 表。
 - UI 写入**热生效**（volatile 原地提交）。手改 YAML 默认也热生效：默认组合在存在 `profileContext` 时插入并启用 `dsh-hmr`（`dsh-base/cordis.patch.yml` "Profile configuration reloads by default"），它监视 `profiles/<profile>/cordis.patch.yml` 与 home patch 两份用户 patch，改动即时 `reconcileProfilePatches`（volatile 字段原地提交、普通字段重挂条目）；只有组合禁用或不含 HMR 时，手改才需要下次启动。
 - 被 home patch 或命令行 overlay 覆盖的字段，表单写入会被拒（上游行为）——先移除更高优先级的覆盖再改。
 - 从 0.1.5 世代升级：旧的 `<DSH home>/settings.yaml` 由 DSH 一次性导入并改名为 `settings.yaml.imported`；memcurio 不再有独立的设置文件，写入落到活动 profile patch。

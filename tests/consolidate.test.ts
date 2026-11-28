@@ -2309,6 +2309,91 @@ describe("v12 block-source keep-set (B4)", () => {
     expect(after.pruned.map((row) => row.rolloutKey)).not.toContain("test|pinned-sameblock");
     expect(after.keptReferenced?.map((row) => row.rolloutKey)).toContain("test|pinned-sameblock");
   });
+
+  test("a provider rewrite may not drop an existing pinned: user flag (R4C-1)", async () => {
+    const pinnedFile = await seedRestoredRow("test|pinned-flag-drop", { sourceUpdatedAt: daysAgo(400) });
+    const replacementFile = await seedRestoredRow("test|pinned-flag-replacement", { sourceUpdatedAt: daysAgo(1) });
+    writeRolloutSummary(dir, pinnedFile, "pinned recap");
+    writeRolloutSummary(dir, replacementFile, "replacement recap");
+    writeWorkspaceText(
+      dir,
+      "MEMORY.md",
+      handbookCiting("pinned", pinnedFile).replace("scope: test\n", "scope: test\npinned: user\n"),
+    );
+    await syncBlocks();
+    const provider: ConsolidateProvider = {
+      name: "echo",
+      async consolidate(): Promise<ConsolidateResult> {
+        // Same block header + a valid citation move, but the operator's
+        // "pinned: user" header line is silently gone. Accepting this would read
+        // as an explicit unpin on the next drain and prune the pinned row.
+        return {
+          edits: [{ rel: "MEMORY.md", content: handbookCiting("pinned", replacementFile) }],
+          report: "ok",
+          rejected: [],
+          completed: true,
+        };
+      },
+    };
+    await expect(runConsolidation(dir, provider, { execute: true })).rejects.toThrow(/changes its pinned: user flag/);
+    // The refused commit wrote nothing: the operator's pin and its evidence stay.
+    expect(readWorkspaceText(dir, "MEMORY.md")).toContain("pinned: user");
+    expect(existsSync(join(dir, "memory", "rollout_summaries", pinnedFile))).toBe(true);
+    const plan = await planConsolidation(dir);
+    expect(plan.pruned.map((row) => row.rolloutKey)).not.toContain("test|pinned-flag-drop");
+    expect(plan.keptReferenced?.map((row) => row.rolloutKey)).toContain("test|pinned-flag-drop");
+
+    // A HAND edit is still the explicit unpin path: it bypasses the commit
+    // validator by design (the operator owns retention flags).
+    writeWorkspaceText(dir, "MEMORY.md", handbookCiting("pinned", replacementFile));
+    await syncBlocks();
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.blockKeepFilenames().pinned).toEqual([]);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("a provider rewrite may not clear an existing stale: true flag (R4C-1)", async () => {
+    const staleFile = await seedRestoredRow("test|stale-flag-drop", { sourceUpdatedAt: daysAgo(400) });
+    writeRolloutSummary(dir, staleFile, "stale recap");
+    const flags = (line: string): string =>
+      handbookCiting("stale", staleFile).replace("scope: test\n", line === "" ? "scope: test\n" : `scope: test\n${line}\n`);
+    writeWorkspaceText(dir, "MEMORY.md", flags("stale: true"));
+    await syncBlocks();
+    const provider: ConsolidateProvider = {
+      name: "echo",
+      async consolidate(): Promise<ConsolidateResult> {
+        // Body-only edit of the same block: the stale classification must survive
+        // the rewrite instead of resurrecting the evidence as live memory.
+        return {
+          edits: [{ rel: "MEMORY.md", content: flags("").replace("- a durable fact", "- an edited durable fact") }],
+          report: "ok",
+          rejected: [],
+          completed: true,
+        };
+      },
+    };
+    await expect(runConsolidation(dir, provider, { execute: true })).rejects.toThrow(/changes its stale: true flag/);
+    expect(readWorkspaceText(dir, "MEMORY.md")).toContain("stale: true");
+
+    // The symmetric direction: a provider-issued `stale: true` would demote
+    // live evidence into the prune set without the operator asking for it.
+    const demoting: ConsolidateProvider = {
+      name: "echo",
+      async consolidate(): Promise<ConsolidateResult> {
+        return {
+          edits: [{ rel: "MEMORY.md", content: flags("stale: false") }],
+          report: "ok",
+          rejected: [],
+          completed: true,
+        };
+      },
+    };
+    await expect(runConsolidation(dir, demoting, { execute: true })).rejects.toThrow(/changes its stale: true flag/);
+    expect(readWorkspaceText(dir, "MEMORY.md")).not.toContain("stale: false");
+  });
 });
 
 describe("engine block backfill hook (B3)", () => {

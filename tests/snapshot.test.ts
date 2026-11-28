@@ -16,6 +16,7 @@ import { addAdHocNote } from "../src/core/adhoc.js";
 import { MEMORY_HARD_BYTES, MEMORY_SOFT_BYTES } from "../src/core/capacity.js";
 import { Index } from "../src/core/db.js";
 import { LlmExtractProvider, processExtractionQueue, queueExtraction } from "../src/core/extract.js";
+import { markRecoveryPending } from "../src/core/generation.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
 import { buildSnapshot } from "../src/services/snapshot.js";
@@ -476,6 +477,30 @@ describe("capacity and notesQuota projection (R3-D8 / R3-S2, task3b)", () => {
     expect(snapshot.capacity?.bytes).toBeGreaterThan(0);
     expect(snapshot.notesQuota).toBeDefined();
     expect(snapshot.notesQuota?.maxFiles).toBe(512);
+  });
+});
+
+describe("recovery projection (R4C-3)", () => {
+  test("a pending recovery marker projects onto the snapshot and explains the empty injection", async () => {
+    const root = makeStore("recovery-face");
+    ensureLayout(root);
+    writeWorkspaceText(root, "memory_summary.md", "v1\n\n## User Profile\n\n- hydrated only after recovery\n");
+    const healthy = await buildSnapshot({ root });
+    expect(healthy.recovery).toEqual({ pending: null, degraded: false, generation: { seq: 0 }, conflicts: [] });
+    expect(healthy.injection.staticSummary).toContain("hydrated only after recovery");
+
+    markRecoveryPending(root, {
+      id: "0123456789abcdef",
+      seq: 2,
+      at: new Date().toISOString(),
+      stage: "prepared",
+    });
+    const snapshot = await buildSnapshot({ root });
+    expect(snapshot.recovery.degraded).toBe(true);
+    expect(snapshot.recovery.pending).toMatchObject({ id: "0123456789abcdef", stage: "prepared" });
+    // The injected preview is empty while recovery is pending (the same read
+    // gate), so the client must not render that as "no memory yet".
+    expect(snapshot.injection.staticSummary).toBe("");
   });
 });
 

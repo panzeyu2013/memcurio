@@ -1272,6 +1272,48 @@ export class Index {
     return { cited, pinned };
   }
 
+  /** Hard-purge cascade into the v12 derived stores (R4C-2). Callers own the
+   *  transaction: the purge commit runs this next to the stage-row deletion so a
+   *  crash rolls the derived cleanup back with the rest of the purge.
+   *
+   *  A hard purge deletes a rollout's artifact file and its stage row, but the
+   *  derived stores still describe the pre-purge workspace:
+   *  - the artifact's `memory_fts` rows keep its body matchable (and readable
+   *    through a LIKE over the index body), even though the file is gone;
+   *  - `memory_fts_meta` keeps a revision/row count that no longer describes the
+   *    file set (it heals on the next fts5 search, but a purge must not depend on
+   *    a later read to stop exposing the deleted body);
+   *  - `memory_blocks_content_hash` keeps the pre-purge block mirror "fresh" and
+   *    `memory_block_sources` rows keep the deleted artifact filename in the
+   *    pinned keep-set. A hard purge outranks a pin: the pin protects evidence
+   *    from retention, not from an explicit destruction request.
+   *  All three derived meta keys are dropped, so the next backfill/search rebuilds
+   *  from the post-purge workspace instead of trusting the stale token/revision. */
+  purgeArtifactDerivedState(artifactFilenames: readonly string[]): { ftsRows: number; blockSources: number } {
+    const names = [...new Set(artifactFilenames.filter((name) => typeof name === "string" && name.length > 0))];
+    if (names.length === 0) {
+      return { ftsRows: 0, blockSources: 0 };
+    }
+    let ftsRows = 0;
+    let blockSources = 0;
+    const chunkSize = 400;
+    for (let start = 0; start < names.length; start += chunkSize) {
+      const chunk = names.slice(start, start + chunkSize);
+      const rels = chunk.map((name) => `rollout_summaries/${name}`);
+      this.driver.run(`DELETE FROM memory_fts WHERE rel IN (${rels.map(() => "?").join(",")})`, rels);
+      ftsRows += this.driver.get<{ c: number }>("SELECT changes() AS c")?.c ?? 0;
+      this.driver.run(
+        `DELETE FROM memory_block_sources WHERE artifact_filename IN (${chunk.map(() => "?").join(",")})`,
+        chunk,
+      );
+      blockSources += this.driver.get<{ c: number }>("SELECT changes() AS c")?.c ?? 0;
+    }
+    this.metaDelete("memory_fts_meta");
+    this.metaDelete("memory_blocks_content_hash");
+    this.metaDelete("memory_blocks_synced_at");
+    return { ftsRows, blockSources };
+  }
+
   // -------------------------------------------------------------- sessions
 
   /** Close session rows left open by a crashed/terminated process. When `host`

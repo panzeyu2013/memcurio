@@ -8,12 +8,14 @@
  * keep every draft instead of resetting the inputs.
  */
 import {
+  DEFAULT_SEARCH_BACKEND,
   DEFAULT_SUBAGENT_EXTRACTION,
   DEFAULT_WRITE_APPROVAL,
   ERROR_KEYS,
   type HiddenSettingsField,
   type MemcurioSettingsController,
   type SaveOutcome,
+  type SearchBackendChoice,
   type SettingsErrorCode,
   type SubagentExtractionChoice,
   type WriteApprovalChoice,
@@ -75,6 +77,14 @@ export interface SubagentExtractionFace {
   dirty: boolean;
 }
 
+/** B5 retrieval backend face (advanced zone). */
+export interface SearchBackendFace {
+  value: SearchBackendChoice;
+  baseValue: SearchBackendChoice;
+  overridden: boolean;
+  dirty: boolean;
+}
+
 export interface FormShell {
   writable: boolean;
   dirty: boolean;
@@ -100,7 +110,15 @@ type RouteDraft = { kind: "route"; mode: RouteMode; provider: string; model: str
 type ToolsDraft = { kind: "tools"; value: boolean };
 type WriteApprovalDraft = { kind: "writeApproval"; value: WriteApprovalChoice };
 type SubagentExtractionDraft = { kind: "subagentExtraction"; value: SubagentExtractionChoice };
-type Draft = BudgetDraft | ScopeDraft | RouteDraft | ToolsDraft | WriteApprovalDraft | SubagentExtractionDraft;
+type SearchBackendDraft = { kind: "searchBackend"; value: SearchBackendChoice };
+type Draft =
+  | BudgetDraft
+  | ScopeDraft
+  | RouteDraft
+  | ToolsDraft
+  | WriteApprovalDraft
+  | SubagentExtractionDraft
+  | SearchBackendDraft;
 
 type DraftKey =
   | "injectBudgetTokens"
@@ -108,7 +126,8 @@ type DraftKey =
   | "route"
   | "registerTools"
   | "writeApproval"
-  | "subagentExtraction";
+  | "subagentExtraction"
+  | "searchBackend";
 
 const DRAFT_KEYS: readonly DraftKey[] = [
   "injectBudgetTokens",
@@ -117,6 +136,7 @@ const DRAFT_KEYS: readonly DraftKey[] = [
   "registerTools",
   "writeApproval",
   "subagentExtraction",
+  "searchBackend",
 ];
 
 interface Plan {
@@ -287,6 +307,21 @@ export class SettingsFormModel {
     };
   }
 
+  /** B5 retrieval backend (advanced zone). */
+  searchBackend(): SearchBackendFace {
+    const face = this.controller.face();
+    const draft = this.drafts.get("searchBackend");
+    const plan = this.plan();
+    const baseValue = face.base.searchBackend ?? DEFAULT_SEARCH_BACKEND;
+    const value = draft?.kind === "searchBackend" ? draft.value : (face.value.searchBackend ?? baseValue);
+    return {
+      value,
+      baseValue,
+      overridden: plan.overridden.has("searchBackend"),
+      dirty: plan.dirty.has("searchBackend"),
+    };
+  }
+
   route(): RouteFace {
     const face = this.controller.face();
     const draft = this.drafts.get("route");
@@ -362,6 +397,14 @@ export class SettingsFormModel {
     this.stage({ kind: "subagentExtraction", value });
   }
 
+  editSearchBackend(value: SearchBackendChoice): void {
+    // The union IS the wire contract: a defensive guard for an untyped caller
+    // keeps a bogus literal out of the atomic plan (the schema would refuse it
+    // at Save, and one bad op would refuse the whole plan).
+    if (value !== "lexical" && value !== "fts5") return;
+    this.stage({ kind: "searchBackend", value });
+  }
+
   editRouteMode(mode: RouteMode): void {
     const current = this.route();
     this.stage({ kind: "route", mode, provider: current.provider, model: current.model });
@@ -402,6 +445,10 @@ export class SettingsFormModel {
     }
     if (key === "subagentExtraction") {
       this.stage({ kind: "subagentExtraction", value: face.base.subagentExtraction ?? DEFAULT_SUBAGENT_EXTRACTION });
+      return;
+    }
+    if (key === "searchBackend") {
+      this.stage({ kind: "searchBackend", value: face.base.searchBackend ?? DEFAULT_SEARCH_BACKEND });
       return;
     }
     const base = routePair(face.base.provider, face.base.model);
@@ -669,6 +716,29 @@ export class SettingsFormModel {
       }
     } else if (face.overridden.includes("subagentExtraction")) {
       plan.overridden.add("subagentExtraction");
+    }
+
+    // B5 retrieval backend: same base-value reset rule as the A10/A11 selects
+    // (inheriting the deployment default is an unset, never a pinned copy).
+    const searchBackendDraft = this.drafts.get("searchBackend");
+    if (searchBackendDraft?.kind === "searchBackend") {
+      const stored = face.overridden.includes("searchBackend");
+      const baseValue = face.base.searchBackend ?? DEFAULT_SEARCH_BACKEND;
+      const value = searchBackendDraft.value;
+      if (value === baseValue) {
+        if (stored) {
+          plan.ops.push({ op: "unset", path: ["searchBackend"] });
+          plan.dirty.add("searchBackend");
+        }
+      } else if (value !== (face.value.searchBackend ?? baseValue)) {
+        plan.ops.push({ op: "set", path: ["searchBackend"], value });
+        plan.dirty.add("searchBackend");
+        plan.overridden.add("searchBackend");
+      } else if (stored) {
+        plan.overridden.add("searchBackend");
+      }
+    } else if (face.overridden.includes("searchBackend")) {
+      plan.overridden.add("searchBackend");
     }
 
     const routeDraft = this.drafts.get("route");

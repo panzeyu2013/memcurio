@@ -9,6 +9,13 @@ import { integrationContext, integrationRequeueDeadExtractions, integrationRevok
 import { listSecurityEvents, recordSecurityEvent, verifySecurityLedger } from "../src/core/security-ledger.js";
 import { Index } from "../src/core/db.js";
 import { LlmExtractProvider, processExtractionQueue, queueExtraction } from "../src/core/extract.js";
+import {
+  clearRecoveryPending,
+  hasPendingRecovery,
+  isRecoveryPending,
+  markRecoveryPending,
+  prepareGeneration,
+} from "../src/core/generation.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
 import { count as auditCount, list as auditList } from "../src/services/audit.js";
@@ -17,6 +24,7 @@ import { list as queueList, consolidation } from "../src/services/queue.js";
 import { draft } from "../src/services/intent.js";
 import { simulate, staticContext } from "../src/services/inject.js";
 import { list as memoryList, read as memoryRead, search as memorySearch, status as memoryStatus } from "../src/services/memory.js";
+import { buildSnapshot } from "../src/services/snapshot.js";
 import { byKey, list as usageList } from "../src/services/usage.js";
 import * as services from "../src/services/index.js";
 
@@ -650,6 +658,75 @@ describe("read-only / degraded store surface (R2-P5, task3b)", () => {
     expect(refused).toMatchObject({ revoked: false, reason: "applied", suggestedActions: ["forget", "purge"] });
     expect(listSecurityEvents(root, { action: "notes.revoke_rejected" })).toHaveLength(1);
     expect(verifySecurityLedger(root).ok).toBe(true);
+  });
+});
+
+describe("recovery degradation parity (R4C-3)", () => {
+  test("a marker-only pending recovery degrades status/search/simulate/snapshot consistently", async () => {
+    const root = makeStore("recovery-marker");
+    ensureLayout(root);
+    writeWorkspaceText(root, "MEMORY.md", "# Task Group: t\nscope: t\n\n## Task 1: x\n\n- a fact\n");
+    writeWorkspaceText(root, "memory_summary.md", "v1\n\n## User Profile\n\n- hydrated after recovery\n");
+    const healthy = await memoryStatus(root);
+    expect(healthy.recovery).toEqual({ pending: null, degraded: false, generation: { seq: 0 }, conflicts: [] });
+    const healthySnapshot = await buildSnapshot({ root });
+    expect(healthySnapshot.injection.staticSummary).toContain("hydrated after recovery");
+    markRecoveryPending(root, {
+      id: "0123456789abcdef",
+      seq: 3,
+      at: new Date().toISOString(),
+      stage: "prepared",
+    });
+
+    const state = await memoryStatus(root);
+    expect(state.recovery.degraded).toBe(true);
+    expect(state.recovery.pending).toMatchObject({ id: "0123456789abcdef", stage: "prepared" });
+    // Store access is still healthy: the degradation is recovery-specific.
+    expect(state.store.degraded).toBe(false);
+    expect(state.degraded).toBe(false);
+
+    const api = await integrationStatus(root);
+    expect(api.recovery.degraded).toBe(true);
+    expect(api.recovery.pending).toMatchObject({ id: "0123456789abcdef" });
+
+    // The workbench faces must forward the core gate verdict instead of
+    // rendering an empty answer as "no memory matches".
+    expect(await memorySearch(root, "durable fact")).toEqual({ hits: [], blocked: 0, degraded: true, truncated: false });
+    const simulated = await simulate(root, "durable fact");
+    expect(simulated).toMatchObject({ hits: [], degraded: true });
+
+    const snapshot = await buildSnapshot({ root });
+    expect(snapshot.recovery.degraded).toBe(true);
+    expect(snapshot.recovery.pending).toMatchObject({ id: "0123456789abcdef" });
+    // The real injection preview is empty during recovery (same gate): the
+    // client can now tell "recovering" apart from "no memory yet".
+    expect(snapshot.injection.staticSummary).toBe("");
+  });
+
+  test("a leftover generation manifest without the marker still reports degraded (R4C-3)", async () => {
+    const root = makeStore("recovery-manifest");
+    ensureLayout(root);
+    writeWorkspaceText(root, "MEMORY.md", "old handbook\n");
+    prepareGeneration(
+      root,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      { "MEMORY.md": { present: true, content: "old handbook\n" } },
+      { "MEMORY.md": { present: true, content: "new handbook\n" } },
+      {},
+      {},
+      { owner: "r4c-test-owner", seq: 1 },
+    );
+    // The crash window the two predicates disagreed on: the marker is gone (or
+    // was never re-asserted) while the durable manifest is still parked.
+    clearRecoveryPending(root);
+    expect(isRecoveryPending(root)).toBe(false);
+    expect(hasPendingRecovery(root)).toBe(true);
+
+    const state = await memoryStatus(root);
+    expect(state.recovery.pending).toBeNull();
+    expect(state.recovery.degraded).toBe(true);
+    const api = await integrationStatus(root);
+    expect(api.recovery.degraded).toBe(true);
   });
 });
 
