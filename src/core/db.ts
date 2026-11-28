@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, statSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, statSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, relative } from "node:path";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "./artifacts.js";
 import type { MemoryBlockDraft } from "./capacity.js";
@@ -2537,6 +2537,9 @@ function backupPreV12Snapshot(driver: DbDriver, dbPath: string, fromVersion: num
     try {
       driver.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
       verifySnapshotCopy(snapshotPath);
+      // The snapshot contains the same rollout bodies as the store index: keep
+      // it owner-only instead of inheriting the process umask (security R4S P1).
+      chmodSync(snapshotPath, 0o600);
       return snapshotPath;
     } catch (err) {
       lastError = err;

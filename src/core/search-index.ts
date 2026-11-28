@@ -66,6 +66,22 @@ export const SEARCH_INDEX_MAX_CANDIDATES = 20_000;
  *  snapshot itself stays in memory (one transaction owns the whole replace). */
 const INSERT_CHUNK_ROWS = 1_000;
 const MAX_SKIPPED_DETAILS = 20;
+/** Wall-clock ceiling for one full index build. A rebuild holds the event loop
+ *  (the whole row snapshot is in memory) and the first fts5 search after every
+ *  consolidation would otherwise scan the entire workspace; past the ceiling
+ *  the backend falls back to lexical for the current revision (the same
+ *  revision is not retried until a file changes). */
+export const SEARCH_INDEX_BUILD_BUDGET_MS = 2_000;
+const SEARCH_INDEX_BUILD_ABORTED_KEY = "memory_fts_build_aborted";
+
+/** Thrown when one build exceeds {@link SEARCH_INDEX_BUILD_BUDGET_MS}. The
+ *  backend converts it into a lexical answer + `search.backend_fallback`. */
+export class SearchIndexBuildBudgetError extends Error {
+  constructor(readonly revision: string) {
+    super(`fts index build exceeded ${String(SEARCH_INDEX_BUILD_BUDGET_MS)}ms (revision ${revision})`);
+    this.name = "SearchIndexBuildBudgetError";
+  }
+}
 const MAX_GRAM_TOKENS_PER_TERM = 32;
 /** Matches search.ts's expanded-term ceiling (MAX_SEARCH_QUERY_WORDS * 4), so a
  *  long CJK query can still surface lines that only share its later bigrams.
@@ -108,6 +124,8 @@ export interface SearchIndexBuildOptions {
   maxBytes?: number;
   maxLines?: number;
   maxFileBytes?: number;
+  /** Wall-clock build ceiling; tests set 1ms to exercise the fallback. */
+  maxBuildMs?: number;
 }
 
 export interface SearchIndexOptions extends SearchIndexBuildOptions {
@@ -319,16 +337,24 @@ function gatherSearchIndexRows(
   root: string,
   files: readonly IndexedSearchFile[],
   options: SearchIndexBuildOptions,
+  revision: string,
 ): GatheredIndex {
   const maxBytes = options.maxBytes ?? SEARCH_INDEX_BUDGET_BYTES;
   const maxLines = options.maxLines ?? SEARCH_INDEX_BUDGET_LINES;
   const maxFileBytes = options.maxFileBytes ?? MAX_WORKSPACE_FILE_BYTES;
+  const deadline = Date.now() + (options.maxBuildMs ?? SEARCH_INDEX_BUILD_BUDGET_MS);
+  const checkDeadline = (): void => {
+    if (Date.now() > deadline) {
+      throw new SearchIndexBuildBudgetError(revision);
+    }
+  };
   const rows: SearchIndexRow[] = [];
   const skipped: string[] = [];
   let lineCount = 0;
   let scannedBytes = 0;
   let truncated = false;
   fileLoop: for (const file of files) {
+    checkDeadline();
     // A6: one hand-edited >1 MiB file must not wedge the index build; the
     // lexical scan skips exactly the same entries.
     if (file.bytes > maxFileBytes) {
@@ -351,6 +377,7 @@ function gatherSearchIndexRows(
     const lines = text.split("\n");
     for (let index = 0; index < lines.length; index += 1) {
       lineCount += 1;
+      if ((lineCount & 2047) === 0) checkDeadline();
       if (lineCount > maxLines) {
         skipped.push(`${file.rel} (index line budget ${String(maxLines)})`);
         truncated = true;
@@ -438,7 +465,21 @@ function ensureWithIndex(index: Index, root: string, options: SearchIndexOptions
   if (options.force !== true && current !== undefined && indexIsCurrent(index, current, revision)) {
     return { rebuilt: false, meta: current };
   }
-  const gathered = gatherSearchIndexRows(root, files, options);
+  // A previous build for the same file revision hit the wall-clock ceiling:
+  // do not burn the budget again on every fts5 search. The marker clears when
+  // one file changes (new revision) or an explicit refresh is requested.
+  if (options.force !== true && index.metaGet(SEARCH_INDEX_BUILD_ABORTED_KEY) === revision) {
+    throw new SearchIndexBuildBudgetError(revision);
+  }
+  let gathered: GatheredIndex;
+  try {
+    gathered = gatherSearchIndexRows(root, files, options, revision);
+  } catch (error) {
+    if (error instanceof SearchIndexBuildBudgetError) {
+      index.metaSet(SEARCH_INDEX_BUILD_ABORTED_KEY, revision);
+    }
+    throw error;
+  }
   const meta: SearchIndexMeta = {
     format: SEARCH_INDEX_FORMAT,
     revision,
@@ -475,6 +516,7 @@ function ensureWithIndex(index: Index, root: string, options: SearchIndexOptions
       );
     }
     index.metaSet(SEARCH_INDEX_META_KEY, JSON.stringify(meta));
+    index.metaSet(SEARCH_INDEX_BUILD_ABORTED_KEY, "");
     rebuilt = true;
     result = meta;
   });

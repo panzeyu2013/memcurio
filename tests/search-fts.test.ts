@@ -35,6 +35,7 @@ import {
   SEARCH_INDEX_FORMAT,
   SEARCH_INDEX_MAX_CANDIDATES,
   SEARCH_INDEX_META_KEY,
+  SearchIndexBuildBudgetError,
   searchIndexGrams,
   searchIndexQueryExpression,
   searchIndexQueryPlan,
@@ -61,6 +62,30 @@ async function withStore<T>(run: (index: Index) => T | Promise<T>): Promise<T> {
     index.close();
   }
 }
+
+describe("build budget", () => {
+  test("an over-budget build falls back to lexical and is not retried for the same revision", async () => {
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: budget\n\n- budget-token fact\n");
+    await expect(ensureSearchIndex(dir, { force: true, maxBuildMs: -1 })).rejects.toBeInstanceOf(
+      SearchIndexBuildBudgetError,
+    );
+    // Same file revision: the abort marker prevents paying the budget again.
+    await expect(ensureSearchIndex(dir, { maxBuildMs: 5_000 })).rejects.toBeInstanceOf(
+      SearchIndexBuildBudgetError,
+    );
+    const fallback = await searchMemory(dir, "budget-token", 10, { backend: "fts5" });
+    expect(fallback.hits.length).toBeGreaterThan(0);
+    await withStore((index) => {
+      const rows = index.rawAll<{ action: string }>("SELECT action FROM audit WHERE action = 'search.backend_fallback'");
+      expect(rows.length).toBeGreaterThan(0);
+    });
+    // A changed workspace is a new revision and builds normally again.
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: budget\n\n- budget-token fact\n- second fact\n");
+    const rebuilt = await ensureSearchIndex(dir, { maxBuildMs: 5_000 });
+    expect(rebuilt.rebuilt).toBe(true);
+    expect(rebuilt.meta.rows).toBeGreaterThan(0);
+  });
+});
 
 describe("backend selection", () => {
   test("the default backend is the lexical scan and equals the explicit lexical opt-in", async () => {

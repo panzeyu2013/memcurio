@@ -10,7 +10,7 @@
  *   build can still open it (no snapshot, no version bump).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -128,6 +128,8 @@ describe("v11 -> v12 migration", () => {
     const snaps = snapshotFiles(dir);
     expect(snaps).toHaveLength(1);
     const snapPath = join(dir, "state", "snap", snaps[0] as string);
+    // The snapshot carries the same rollout bodies as the store: owner-only.
+    expect(statSync(snapPath).mode & 0o777).toBe(0o600);
     const snap = openDbSync(snapPath, true);
     try {
       expect(snap.get<{ integrity_check: string }>("PRAGMA integrity_check")?.integrity_check).toBe("ok");

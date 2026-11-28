@@ -25,6 +25,7 @@ import {
   RuleConsolidateProvider,
   withWorkspaceWriteLease,
 } from "./consolidate.js";
+import { listMigrationSnapshots, removeMigrationSnapshots } from "./paths.js";
 import { recordSecurityEvent } from "./security-ledger.js";
 import { atomicWrite } from "./transaction.js";
 import { diffWorkspace, listWorkspaceFiles, loadBaseline, readWorkspaceText } from "./workspace.js";
@@ -256,6 +257,9 @@ export async function purgeRollout(
       // managed documents had no rollback version at all; snapshot them before
       // the generation writes (origin=purge). Best effort, audited on failure.
       const historyEntries = await recordPreWriteHistory(root, idx, beforeWorkspace, afterWorkspace, "purge");
+      // Count the pre-v12 rollback images before the transaction; they are
+      // removed after COMMIT (a hard purge retires them, security R4S P1).
+      const snapshotPaths = listMigrationSnapshots(root);
       const generation = prepareGeneration(
         root,
         randomUUID().replaceAll("-", ""),
@@ -300,11 +304,18 @@ export async function purgeRollout(
           idx.metaSet("consolidation_generation", generation.id);
           idx.metaSet("consolidation_generation_seq", String(generation.seq));
           // Record the operation without re-introducing any purged identifier.
-          idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}; history=${String(historyEntries.length)}; derived_fts=${derivedFtsRows}; derived_sources=${derivedBlockSources}`);
+          idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}; history=${String(historyEntries.length)}; derived_fts=${derivedFtsRows}; derived_sources=${derivedBlockSources}; snapshots=${String(snapshotPaths.length)}`);
         });
         const committed = markGenerationCommitted(root, generation);
         discardGeneration(root, committed.id);
         generationId = undefined;
+        // A pre-v12 migration snapshot is a full copy of the old index and can
+        // still contain the purged stage row/body. A hard purge is an
+        // irreversible privacy deletion, so it also retires those snapshots
+        // (security R4S P1). The live v12 store is already committed at this
+        // point; only the rollback images are removed.
+        const snapshotsRemoved = removeMigrationSnapshots(root).length;
+        void snapshotPaths;
         // A hard purge is irreversible evidence destruction: mirror it into the
         // hash-chained ledger so the 20k audit window (which the purge itself
         // also trims) cannot erase the record. The detail repeats the audit row
@@ -312,7 +323,7 @@ export async function purgeRollout(
         recordSecurityEvent(root, {
           action: "purge.hard",
           ns: "-",
-          detail: `exports=${String(exportRecords)}; jobs=${String(extractionJobs)}; sessions=${String(sessionRows)}; audit=${String(auditRows)}; skills=${String(skillsRemoved)}; history=${String(historyEntries.length)}; derived_fts=${String(derivedFtsRows)}; derived_sources=${String(derivedBlockSources)}`,
+          detail: `exports=${String(exportRecords)}; jobs=${String(extractionJobs)}; sessions=${String(sessionRows)}; audit=${String(auditRows)}; skills=${String(skillsRemoved)}; history=${String(historyEntries.length)}; derived_fts=${String(derivedFtsRows)}; derived_sources=${String(derivedBlockSources)}; snapshots=${String(snapshotsRemoved)}`,
         });
         return {
           rolloutKey,

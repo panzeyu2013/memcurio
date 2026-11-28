@@ -899,6 +899,8 @@ export async function collectCandidates(root, query, budgets, requested = DEFAUL
 
 ### src/core/search-index.ts（B5，FTS5 派生索引）
 
+> 构建预算：32 MiB / 250k 行 / 2s 墙钟（`SEARCH_INDEX_BUILD_BUDGET_MS`）。超时或截断时后端回退 lexical 并在同一 revision 上不再重试（文件变化/显式 refresh 才重试），避免每次 fts5 搜索重复支付构建成本。
+
 ```ts
 export const SEARCH_INDEX_META_KEY = "memory_fts_meta";
 export const SEARCH_INDEX_FORMAT = 1;                 // 分词/grammar/df 策略版本；不匹配即重建，不服务旧索引

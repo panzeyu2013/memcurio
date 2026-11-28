@@ -66,6 +66,7 @@ export declare const MIGRATION_SNAPSHOT_KEEP = 3;
 export declare function listMigrationSnapshots(root: string): string[];
 /** Bound the snapshot directory to its newest `keep` images. Returns the
  *  store-relative paths it deleted (for the migration audit line). */
+export declare function removeMigrationSnapshots(root: string): string[];
 export declare function pruneMigrationSnapshots(root: string, keep?: number): string[];
 /** Absolute, fenced path of one pre-migration snapshot file. The `state/snap`
  *  directory is created (and re-validated) first: a symlinked state/ tree

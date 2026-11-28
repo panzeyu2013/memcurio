@@ -329,6 +329,19 @@ export function listMigrationSnapshots(root: string): string[] {
 
 /** Bound the snapshot directory to its newest `keep` images. Returns the
  *  store-relative paths it deleted (for the migration audit line). */
+export function removeMigrationSnapshots(root: string): string[] {
+  const removed: string[] = [];
+  for (const path of listMigrationSnapshots(root)) {
+    try {
+      unlinkSync(path);
+      removed.push(relative(root, path));
+    } catch {
+      // best effort: a hard purge must not fail because a snapshot is busy
+    }
+  }
+  return removed;
+}
+
 export function pruneMigrationSnapshots(root: string, keep = MIGRATION_SNAPSHOT_KEEP): string[] {
   const kept = Math.max(1, Math.floor(keep));
   const removed: string[] = [];

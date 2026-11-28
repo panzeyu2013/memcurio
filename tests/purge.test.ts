@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -275,7 +275,15 @@ describe("hard purge", () => {
       before.close();
     }
 
+    // A pre-v12 migration snapshot is a full copy of the old index and may
+    // still contain the purged body; a hard purge must retire it too.
+    const snapshotDir = join(root, "state", "snap");
+    mkdirSync(snapshotDir, { recursive: true });
+    const staleSnapshot = join(snapshotDir, "pre-v12-purge-test.sqlite");
+    writeFileSync(staleSnapshot, "snapshot");
+
     await purgeRollout(root, key);
+    expect(existsSync(staleSnapshot)).toBe(false);
 
     const after = await Index.create(indexDb(root));
     try {
@@ -307,6 +315,7 @@ describe("hard purge", () => {
       const receipt = after.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'purge.hard'");
       expect(receipt[0]?.detail).toMatch(/derived_fts=[1-9]/);
       expect(receipt[0]?.detail).toMatch(/derived_sources=[1-9]/);
+      expect(receipt[0]?.detail).toMatch(/snapshots=1/);
       expect(receipt[0]?.detail).not.toContain(artifactFilename);
     } finally {
       after.close();

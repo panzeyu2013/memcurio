@@ -16,6 +16,18 @@ export declare const SEARCH_INDEX_BUDGET_LINES = 250000;
  *  a large corpus, and the reranker must stay bounded. Hitting it surfaces
  *  `truncated` instead of silently dropping matches. */
 export declare const SEARCH_INDEX_MAX_CANDIDATES = 20000;
+/** Wall-clock ceiling for one full index build. A rebuild holds the event loop
+ *  (the whole row snapshot is in memory) and the first fts5 search after every
+ *  consolidation would otherwise scan the entire workspace; past the ceiling
+ *  the backend falls back to lexical for the current revision (the same
+ *  revision is not retried until a file changes). */
+export declare const SEARCH_INDEX_BUILD_BUDGET_MS = 2000;
+/** Thrown when one build exceeds {@link SEARCH_INDEX_BUILD_BUDGET_MS}. The
+ *  backend converts it into a lexical answer + `search.backend_fallback`. */
+export declare class SearchIndexBuildBudgetError extends Error {
+    readonly revision: string;
+    constructor(revision: string);
+}
 /** Matches search.ts's expanded-term ceiling (MAX_SEARCH_QUERY_WORDS * 4), so a
  *  long CJK query can still surface lines that only share its later bigrams.
  *  Exported so the query path can report the ceiling it fell back on. */
@@ -51,6 +63,8 @@ export interface SearchIndexBuildOptions {
     maxBytes?: number;
     maxLines?: number;
     maxFileBytes?: number;
+    /** Wall-clock build ceiling; tests set 1ms to exercise the fallback. */
+    maxBuildMs?: number;
 }
 export interface SearchIndexOptions extends SearchIndexBuildOptions {
     /** Rebuild even when the revision already matches (explicit refresh). */
