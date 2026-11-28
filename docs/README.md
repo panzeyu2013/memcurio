@@ -15,6 +15,7 @@
 | [operations.md](operations.md) | 安装、运行/升级与发布操作、Restore/conflicts/notes revoke、安全账本、修剪归档与备份、DSH 集成面、FAQ、源码开发 | 运维/部署 |
 | [../evals/quality/v1/README.md](../evals/quality/v1/README.md) | R1 eval v1：确定性检索/抽取回归 harness 的指标定义、baseline、门禁与数据策略 | 评测/回归贡献者 |
 | [../evals/quality/v2/README.md](../evals/quality/v2/README.md) | R1 eval v2：去标识真实会话 fixture（retrieval-v2 / extraction-v2）的 collect/verify、隐私与 consent 策略、baseline | 评测/回归贡献者 |
+| [fts-preview-eval.md](fts-preview-eval.md) | FTS5 后端 `lexical` vs `fts5` 的 A/B 评估、转正门槛与最小变更集（默认仍 lexical） | 检索/评测/发布贡献者 |
 | [todo.md](todo.md) | 未完成待办（Release Gate R1）、集成/UI 遗留、开放决策 | 所有人（开放工作唯一入口） |
 | [settings-panel-redesign.md](settings-panel-redesign.md) | 设置页双提交域重构的**设计记录**（2026-10，非契约）：问题盘点、方案取舍、交互与可访问性规格 | 客户端/设置面贡献者 |
 
@@ -34,4 +35,4 @@
 
 - 一个事实只写一处：架构不重复契约细节，契约不重复 UI 面描述，UI 不重复安装步骤；跨文档只放链接。
 - 轮次流水不进文档：逐轮历史看 `git log` 与 `CHANGELOG.md`；[todo.md](todo.md) 只保留未完成待办与开放决策，完成即删除。
-- 一次性验证报告不随仓库分发：证据留在提交信息里，不进文档。
+- 一次性验证报告不随仓库分发：证据留在提交信息里，不进文档；唯一常驻例外是 [fts-preview-eval.md](fts-preview-eval.md)（它承载后端转正决策，需要随代码演进复跑）。

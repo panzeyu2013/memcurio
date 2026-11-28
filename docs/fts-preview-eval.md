@@ -2,7 +2,7 @@
 
 > 范围：B5 检索后端 `lexical`（默认、参考行为）与 `fts5`（`memory_fts` 派生索引）在确定性 eval harness 上的 A/B。
 > 数据：`evals/quality/v2`（de-identified real-session 切片，单操作者；125 queries / 27 holdout，语料 258 行）。v2 manifest 明确该 fixture 是「harness validation + single-operator baseline，不是一般化质量结论」，本文所有数字只在这一范围内成立。
-> 复跑：`bun run scripts/eval-retrieval.ts --quality-dir evals/quality/v2 --backend lexical|fts5 --no-gate --out <dir>`（harness 默认仍是 lexical；`--update-baseline` 与 `--backend fts5` 组合被拒绝，exit 2）。
+> 复跑：`bun run scripts/eval-retrieval.ts --quality-dir evals/quality/v2 --backend lexical|fts5 --no-gate --out <dir>`（`--no-gate` 只放行 exit code，report.status 仍为 fail；harness 默认仍是 lexical；`--update-baseline` 与 `--backend fts5` 组合被拒绝，exit 2）。
 
 ## 方法
 
@@ -29,7 +29,7 @@
 | leakageCount | 0 | 0 | 0 |
 | secretPatternHits | 0 | 0 | 0 |
 
-配对比较（candidate=fts5 vs committed lexical baseline，bootstrap 2000 resamples / seed 20261128）：其余指标 delta 全 0、95% CI 全 [0,0]、McNemar p=1；唯一非零是 `hitTokens`。
+配对比较（candidate=fts5 vs committed lexical baseline，bootstrap 2000 resamples / seed 20261128）：其余指标 delta 全 0；恒等/样本不足项的 95% CI 为 null，McNemar p 为 null 或 1；唯一非零是 `hitTokens`。
 
 ## 结果：成本与输出形状
 
@@ -39,7 +39,7 @@
 | hitTokens 均值 (holdout) | 188.2609 | 189.3478 | Δ +1.0870，95% CI [-2.8261, 5.6554]（含 0） |
 | hitTokensP95 | 229.5 | 233 | 单条 query 的命中块大 1 token（见下） |
 | latency p50 / p95 | 4.19ms / 10.96ms | 3.88ms / 8.52ms | 同机交替各 3 次的中位数；运行间波动与差值同量级（见下） |
-| 索引构建 | — | 14–27ms（258 行语料；v1 fixture 12ms） | 一次构建，revision 未变不复建 |
+| 索引构建 | — | 14–27ms 空闲口径（258 行语料；v1 fixture 12ms；并发覆盖率下实测约 34ms） | 一次构建，revision 未变不复建 |
 | backend fallback | — | 0 / 125 | fts5 全部真正走索引 |
 
 延迟只在同机交替运行的 3 组里取中位数：lexical p50 4.19ms / p95 10.96ms（p95 单次 7.55–11.41ms），fts5 p50 3.88ms / p95 8.52ms（p95 单次 6.77–10.21ms）。差值（约 8%/22%）小于 run-to-run 波动，且在 258 行的小语料上本就不该期待索引收益；**延迟与构建耗时在本文不作为转正依据**。

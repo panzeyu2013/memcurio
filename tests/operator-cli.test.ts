@@ -738,13 +738,14 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     expect(human.stdout).toContain("security ledger head repair applied");
     expect(human.stdout).not.toContain("nothing to do");
     expect(human.stdout).toContain("security.repaired");
+    expect(human.stdout).toContain("torn tail");
     const verify = await runCli(["security", "verify", "--root", root]);
     expect(verify.code).toBe(0);
     expect(verify.stdout).toContain("chain       ok");
     expect(verify.stdout).toContain("checkpoint  ok");
 
     // A second crash artifact of the same shape: the JSON face exposes the new
-    // result field (the human hint needs a scripts/ change, see report).
+    // result field (the human face prints the torn-tail hint above).
     writeFileSync(file, readFileSync(file, "utf8") + torn);
     const jsonRun = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm", "--json"]);
     expect(jsonRun.code).toBe(0);
