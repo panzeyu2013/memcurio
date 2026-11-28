@@ -6,6 +6,7 @@
  * headline property: a 20k audit prune cannot erase a security event.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,6 +73,17 @@ function readEvents(): SecurityEvent[] {
     }
   }
   return events;
+}
+
+/** Chain hash exactly as the module computes it: an attacker who rewrites the
+ *  tail can recompute it, so only the head checkpoint sees the rewrite. */
+function chainHashFor(event: SecurityEvent): string {
+  return createHash("sha256")
+    .update(
+      [event.prevHash, String(event.v), String(event.seq), event.at, event.action, event.ns, event.detail].join("\n"),
+      "utf8",
+    )
+    .digest("hex");
 }
 
 describe("security ledger chain", () => {
@@ -289,6 +301,42 @@ describe("security ledger chain", () => {
     expect(events[1]?.at).toBe(future);
     expect(verifySecurityLedger(root).ok).toBe(true);
   });
+
+  test("future-first events keep the newest file: file order equals chain order", () => {
+    const future = new Date(Date.now() + 62 * 24 * 60 * 60 * 1000).toISOString();
+    const now = new Date().toISOString();
+    // A clock running ahead chains into a later month file; the next event's own
+    // `at` is back in the past, so a head.at-only stamp would create an older
+    // file and fork the chain (review P1-2).
+    expect(recordSecurityEvent(root, { action: "restore.applied", at: future, ns: "MEMORY.md", detail: "clock ahead" })?.seq).toBe(1);
+    expect(recordSecurityEvent(root, { action: "purge.hard", at: now, ns: "-", detail: "clock corrected" })?.seq).toBe(2);
+    expect(recordSecurityEvent(root, { action: "notes.revoked", at: now, ns: "remember", detail: "after correction" })?.seq).toBe(3);
+    expect(ledgerFiles()).toHaveLength(1);
+    const events = readEvents();
+    expect(events.map((event) => event.seq)).toEqual([1, 2, 3]);
+    expect(events[1]?.at).toBe(now);
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(true);
+    expect(verification.checkpoint).toMatchObject({ ok: true, expected: { seq: 3, count: 3 } });
+  });
+
+  test("two backfilled months do not create a file older than the head", () => {
+    const older = new Date(Date.now() - 62 * 24 * 60 * 60 * 1000).toISOString();
+    const newer = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "today" });
+    // Both replays land in the current month file: a backdated event never
+    // creates a month file that sorts before the chain head's file (review P1-2).
+    recordSecurityEvent(root, { action: "purge.hard", at: older, ns: "-", detail: "replay-1" });
+    recordSecurityEvent(root, { action: "purge.hard", at: newer, ns: "-", detail: "replay-2" });
+    expect(ledgerFiles()).toHaveLength(1);
+    const events = readEvents();
+    expect(events.map((event) => event.seq)).toEqual([1, 2, 3]);
+    expect(events[1]?.at).toBe(older);
+    expect(events[2]?.at).toBe(newer);
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(true);
+    expect(verification.checkpoint.ok).toBe(true);
+  });
 });
 
 describe("security ledger is independent of the bounded audit window", () => {
@@ -468,7 +516,7 @@ describe("security ledger head checkpoint (tail-loss detection)", () => {
     expect(securityLedgerSummary(root)).toMatchObject({ chainOk: true, checkpointOk: false, files: 1 });
   });
 
-  test("trimmed tail lines are detected even though the remaining chain verifies", () => {
+  test("trimmed tail lines leave security.head_mismatch evidence and are never healed silently", () => {
     recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
     recordSecurityEvent(root, { action: "restore.refused", ns: "MEMORY.md", detail: "two" });
     recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "three" });
@@ -492,12 +540,130 @@ describe("security ledger head checkpoint (tail-loss detection)", () => {
     expect(verification.checkpoint.expected?.hash).not.toBe(verification.checkpoint.actual?.hash);
     expect(securityLedgerSummary(root)).toMatchObject({ chainOk: true, checkpointOk: false });
 
-    // The next append re-baselines the head from the files, so the recoverable
-    // state does not linger forever.
+    // The next append FIRST records the mismatch (expected vs actual claim) and
+    // only then re-baselines the head: ordinary activity can no longer launder a
+    // trimmed ledger into a healthy checkpoint (review P1-1).
     const healed = recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "after trim" });
-    expect(healed?.seq).toBe(3);
-    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 3, count: 3 } });
+    expect(healed?.seq).toBe(4);
+    const mismatchEvents = listSecurityEvents(root, { action: "security.head_mismatch" });
+    expect(mismatchEvents).toHaveLength(1);
+    expect(mismatchEvents[0]?.seq).toBe(3);
+    expect(mismatchEvents[0]?.ns).toBe(SECURITY_HEAD_REL);
+    expect(mismatchEvents[0]?.detail).toContain("reason=count-mismatch");
+    expect(mismatchEvents[0]?.detail).toContain("expected=seq=3 count=3");
+    expect(mismatchEvents[0]?.detail).toContain("actual=seq=2 count=2");
+    expect(SECURITY_EVENT_ACTIONS).toContain("security.head_mismatch");
+    // The checkpoint is consistent again, but the evidence of WHAT was lost
+    // stays in the chain.
+    const afterHeal = verifySecurityLedger(root);
+    expect(afterHeal.ok).toBe(true);
+    expect(afterHeal.count).toBe(4);
+    expect(afterHeal.checkpoint).toMatchObject({ ok: true, expected: { seq: 4, count: 4 } });
     expect(securityLedgerSummary(root).checkpointOk).toBe(true);
+    // A second ordinary append does not repeat the incident.
+    recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after heal" });
+    expect(listSecurityEvents(root, { action: "security.head_mismatch" })).toHaveLength(1);
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 5, count: 5 });
+  });
+
+  test("a rewritten tail event leaves security.head_mismatch evidence when healed", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "evidence" });
+    const file = ledgerFile();
+    const events = readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as SecurityEvent);
+    const rewritten = events[1] as SecurityEvent;
+    // Attacker rewrites the destructive event into a benign one and recomputes
+    // its hash: the surviving chain is internally consistent.
+    rewritten.action = "write.approval";
+    rewritten.detail = "benign";
+    rewritten.hash = chainHashFor(rewritten);
+    const rewrittenHash = rewritten.hash;
+    writeFileSync(file, `${events.map((event) => JSON.stringify(event)).join("\n")}\n`);
+    const tampered = verifySecurityLedger(root);
+    expect(tampered.ok).toBe(true);
+    expect(tampered.checkpoint).toMatchObject({ ok: false, reason: "hash-mismatch" });
+
+    recordSecurityEvent(root, { action: "write.approval", ns: "other", detail: "ordinary activity" });
+    const healed = verifySecurityLedger(root);
+    expect(healed.ok).toBe(true);
+    expect(healed.checkpoint.ok).toBe(true);
+    // The rewritten tail is gone, but WHAT it replaced is now part of the chain:
+    // the mismatch event pins the expected (original) and actual (rewritten) hash.
+    const evidence = listSecurityEvents(root, { action: "security.head_mismatch" });
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0]?.detail).toContain("reason=hash-mismatch");
+    expect(evidence[0]?.detail).toContain("expected=seq=2 count=2 hash=");
+    expect(evidence[0]?.detail).toContain(rewrittenHash);
+  });
+
+  test("a deleted NEWEST month file leaves security.head_mismatch evidence before the re-baseline", () => {
+    const files = seedTwoMonths();
+    rmSync(join(ledgerDir(), files[1] as string));
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({
+      reason: "count-mismatch",
+      expected: { seq: 3, count: 3 },
+      actual: { seq: 1, count: 1 },
+    });
+
+    const appended = recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "after loss" });
+    // seq 2/3 were lost with the file; the mismatch event takes seq 2 and the
+    // real event seq 3, so the surviving chain stays contiguous.
+    expect(appended?.seq).toBe(3);
+    const evidence = listSecurityEvents(root, { action: "security.head_mismatch" });
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0]?.seq).toBe(2);
+    expect(evidence[0]?.detail).toContain("expected=seq=3 count=3");
+    expect(evidence[0]?.detail).toContain("actual=seq=1 count=1");
+    expect(verifySecurityLedger(root).ok).toBe(true);
+    expect(verifySecurityLedger(root).checkpoint.ok).toBe(true);
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
+  });
+
+  test("a tampered head.count is evidence, not truth: the append rebuilds it from disk", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "a" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "b" });
+    const saved = JSON.parse(readFileSync(headPath(), "utf8")) as Record<string, unknown>;
+    saved.count = 7;
+    writeFileSync(headPath(), JSON.stringify(saved));
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({
+      reason: "count-mismatch",
+      expected: { count: 7 },
+      actual: { count: 2 },
+    });
+
+    // The mismatch event takes seq 3 and the real event seq 4.
+    const appended = recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "next" });
+    expect(appended?.seq).toBe(4);
+    const evidence = listSecurityEvents(root, { action: "security.head_mismatch" });
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0]?.detail).toContain("expected=seq=2 count=7");
+    expect(evidence[0]?.detail).toContain("actual=seq=2 count=2");
+    // Rebuilt from the ledger files: count 4, not the tampered 7 -> 8 drift.
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 4, count: 4 } });
+    recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "later" });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 5, count: 5 });
+    // The incident is reported once, not on every later append.
+    expect(listSecurityEvents(root, { action: "security.head_mismatch" })).toHaveLength(1);
+  });
+
+  test("an unwritable (symlinked) head path is fail-soft and its mismatch is recorded", () => {
+    const outside = join(root, "outside-head.json");
+    writeFileSync(outside, "do-not-touch");
+    symlinkSync(outside, headPath());
+    const event = recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "append" });
+    // The head could not be written (fenced), so the append records the mismatch
+    // and still persists the evidence line.
+    expect(event?.seq).toBe(2);
+    expect(readFileSync(outside, "utf8")).toBe("do-not-touch");
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(true);
+    expect(verification.checkpoint).toMatchObject({ present: true, ok: false, reason: "head-invalid" });
+    expect(securityLedgerHead(root)).toBeNull();
+    const evidence = listSecurityEvents(root, { action: "security.head_mismatch" });
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0]?.detail).toContain("reason=head-invalid");
+    expect(evidence[0]?.detail).toContain("not a safe state path");
   });
 
   test("head deletion is reported and the next append recreates it", () => {
@@ -522,6 +688,9 @@ describe("security ledger head checkpoint (tail-loss detection)", () => {
     expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
     expect(verifySecurityLedger(root).checkpoint.ok).toBe(true);
     expect(securityLedgerSummary(root).checkpointOk).toBe(true);
+    // An absent head cannot be told apart from an R4 store's first append under
+    // this version, so it is the one non-crash case re-baselined silently.
+    expect(listSecurityEvents(root, { action: "security.head_mismatch" })).toHaveLength(0);
   });
 
   test("a head-behind checkpoint (crash window) is detected and healed by the next append", () => {
@@ -549,6 +718,9 @@ describe("security ledger head checkpoint (tail-loss detection)", () => {
     recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "four" });
     expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
     expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 4, count: 4 } });
+    // A provable crash window (the chain strictly advanced past the checkpoint)
+    // is not a tamper finding: it heals without a head_mismatch event.
+    expect(listSecurityEvents(root, { action: "security.head_mismatch" })).toHaveLength(0);
   });
 
   test("a corrupted head checkpoint is reported, then replaced by the next append", () => {
@@ -563,7 +735,12 @@ describe("security ledger head checkpoint (tail-loss detection)", () => {
     expect(securityLedgerSummary(root).checkpointOk).toBe(false);
 
     recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "three" });
-    expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
+    const evidence = listSecurityEvents(root, { action: "security.head_mismatch" });
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0]?.seq).toBe(3);
+    expect(evidence[0]?.detail).toContain("reason=head-invalid");
+    expect(evidence[0]?.detail).toContain("not valid JSON");
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
     expect(verifySecurityLedger(root).checkpoint.ok).toBe(true);
   });
 

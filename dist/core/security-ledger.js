@@ -24,6 +24,12 @@
  *   and `verifySecurityLedger` compares the recomputed tail with it:
  *   head-behind (crash window, recoverable), count-mismatch (deleted files /
  *   trimmed lines), hash-mismatch (rewritten tail), or a missing/invalid head.
+ *   Only a provable crash artifact (head-behind) or a store that never had a
+ *   head (an R4 store's first append under this version) is re-baselined
+ *   silently; every other disagreement is first recorded as
+ *   `security.head_mismatch` (reason plus the expected/actual seq/count/hash),
+ *   so ordinary activity can never launder a tampered ledger into a healthy
+ *   checkpoint.
  * - Files are created 0600 inside a 0700 directory, one append per event with
  *   O_APPEND + fsync. A per-ledger lock file serializes read-head/append across
  *   processes (the append is a read-compute-write, so O_APPEND alone is not
@@ -69,15 +75,15 @@ export const SECURITY_LEDGER_LOCK_STALE_MS = 15_000;
 const LOCK_NAME = ".append.lock";
 const LOCK_TIMEOUT_MS = 5_000;
 const LOCK_RETRY_MS = 10;
-const HASH_TAIL_BYTES = 256 * 1024;
 const SUMMARY_CACHE_LIMIT = 64;
 /** Security actions mirrored into the ledger. Kept as data so docs/tests can
  *  assert the surface without importing every call site. `security.*` stays
- *  reserved for the ledger's own state (torn-tail repair, rotation/tamper
- *  incidents); unknown dotted actions are accepted so a future operator action
- *  needs no module change, but the shape is validated. */
+ *  reserved for the ledger's own state (torn-tail repair, head-checkpoint
+ *  mismatch/tamper incidents); unknown dotted actions are accepted so a future
+ *  operator action needs no module change, but the shape is validated. */
 export const SECURITY_EVENT_ACTIONS = [
     "security.repaired",
+    "security.head_mismatch",
     "restore.applied",
     "restore.applied_unsafe",
     "restore.refused",
@@ -168,6 +174,19 @@ function fileStamp(at) {
 function maxStamp(left, right) {
     return left >= right ? left : right;
 }
+/** "yyyy-mm" encoded in a `ledger-<yyyy-mm>.jsonl` file name. */
+function fileStampOfName(name) {
+    return name.slice("ledger-".length, "ledger-".length + 7);
+}
+/** Month of the NEWEST ledger file on disk ("" when the ledger is empty).
+ *  An append never targets a month older than this: a backfilled or
+ *  clock-skewed event can live in a later file than its own `at`, so only the
+ *  newest file name guarantees that lexicographic file order equals chain
+ *  order (review P1-2). */
+function latestLedgerStamp(files) {
+    const newest = files[files.length - 1];
+    return newest === undefined ? "" : fileStampOfName(newest.name);
+}
 /** Chain hash: every field of the event plus the previous hash, joined by a
  *  byte the JSON/sanitizer can never leave inside a field. */
 function chainHash(prevHash, event) {
@@ -224,7 +243,7 @@ function readFileEvents(path) {
         text = readFileSync(path, "utf8");
     }
     catch (err) {
-        return { events: [], errors: [`cannot read security ledger file: ${String(err)}`] };
+        return { events: [], errors: [`cannot read security ledger file: ${String(err)}`], unreadable: true };
     }
     const events = [];
     const errors = [];
@@ -240,88 +259,28 @@ function readFileEvents(path) {
         }
         events.push(event);
     }
-    return { events, errors };
+    return { events, errors, unreadable: false };
 }
-/** Read every event of the store's ledger, oldest first. */
+/** Read every event of the store's ledger, oldest first. `unreadable` marks
+ *  files that could not be read at all (as opposed to lines that are merely
+ *  unparseable tamper evidence), so a writer can refuse to fork the chain. */
 function readAllEvents(root) {
     const listed = ledgerFiles(root);
     if (listed.error !== undefined) {
-        return { events: [], errors: [listed.error] };
+        return { events: [], errors: [listed.error], unreadable: true };
     }
     const events = [];
     const errors = [];
+    let unreadable = false;
     for (const file of listed.files) {
         const read = readFileEvents(file.path);
         events.push(...read.events);
         errors.push(...read.errors.map((error) => `${file.name}: ${error}`));
-    }
-    return { events, errors };
-}
-/** Last event of the ledger (newest file, newest line), used as the chain head.
- *  Reads only files that exist; a corrupt tail is skipped backwards. */
-function readHeadEvent(root) {
-    const listed = ledgerFiles(root);
-    if (listed.error !== undefined) {
-        return null;
-    }
-    for (let index = listed.files.length - 1; index >= 0; index -= 1) {
-        const file = listed.files[index];
-        if (file === undefined || file.size === 0) {
-            continue;
-        }
-        const event = readHeadOfFile(file);
-        if (event !== null) {
-            return event;
+        if (read.unreadable) {
+            unreadable = true;
         }
     }
-    return null;
-}
-function readHeadOfFile(file) {
-    const scanTail = (bytes) => {
-        const start = Math.max(0, file.size - bytes);
-        let buffer;
-        try {
-            const fd = openSync(file.path, "r");
-            try {
-                buffer = Buffer.allocUnsafe(file.size - start);
-                let offset = 0;
-                while (offset < buffer.length) {
-                    const read = readSync(fd, buffer, offset, buffer.length - offset, start + offset);
-                    if (read === 0) {
-                        break;
-                    }
-                    offset += read;
-                }
-                buffer = buffer.subarray(0, offset);
-            }
-            finally {
-                closeSync(fd);
-            }
-        }
-        catch {
-            return null;
-        }
-        const lines = buffer.toString("utf8").split("\n");
-        for (let lineIndex = lines.length - 1; lineIndex >= 0; lineIndex -= 1) {
-            const line = lines[lineIndex];
-            if (line === undefined || !line.trim()) {
-                continue;
-            }
-            const event = parseEventLine(line);
-            if (event !== null) {
-                return event;
-            }
-        }
-        return null;
-    };
-    const tail = scanTail(Math.min(file.size, HASH_TAIL_BYTES));
-    if (tail !== null) {
-        return tail;
-    }
-    // A torn/corrupt tail larger than the scan window: read the whole file so the
-    // chain head is still the last *valid* event (the corruption itself is
-    // reported by verifySecurityLedger, not silently chained into a new event).
-    return scanTail(file.size);
+    return { events, errors, unreadable };
 }
 // --------------------------------------------------------- head checkpoint
 /** Raw content of `state/security-head.json`. Never follows a symlink: the
@@ -449,9 +408,15 @@ function compareHeadCheckpoint(read, actual, hashAtSeq, ledgerError) {
         return { present: true, ok: true, expected, actual };
     }
     // Crash between the ledger fsync and the head write: every event the
-    // checkpoint knew is still in the chain and the chain has advanced past it.
-    const prefixOk = expected !== null && (expected.seq === 0 ? actual.count >= expected.count : hashAtSeq === expected.hash);
-    if (prefixOk && expected !== null && actual.seq >= expected.seq && actual.count >= expected.count) {
+    // checkpoint knew is still in the chain and the chain has advanced STRICTLY
+    // past it. A checkpoint sitting at the same seq but with a different
+    // count/hash is not a crash artifact (a crash never rewrites a checkpoint), so
+    // it must fall through to the tamper reasons instead of being re-baselined
+    // silently (review P1-1/P2-3). A seq-0 claim is never written by this module,
+    // so it cannot be a head-behind window either.
+    const prefixOk = expected !== null
+        && (expected.seq === 0 ? actual.count === 0 : hashAtSeq === expected.hash);
+    if (prefixOk && expected !== null && actual.seq > expected.seq && actual.count >= expected.count) {
         return { present: true, ok: false, reason: "head-behind", expected, actual };
     }
     if (expected !== null && actual.count !== expected.count) {
@@ -461,6 +426,15 @@ function compareHeadCheckpoint(read, actual, hashAtSeq, ledgerError) {
         return { present: true, ok: false, reason: "seq-mismatch", expected, actual };
     }
     return { present: true, ok: false, reason: "hash-mismatch", expected, actual };
+}
+/** One-line evidence detail for `security.head_mismatch`: the checkpoint's
+ *  claim (expected) and the claim recomputed from the ledger files (actual), so
+ *  a later re-baseline cannot erase WHAT disagreed (the lost seq/count/hash). */
+function headMismatchDetail(comparison) {
+    const claim = (value) => value === null ? "absent" : `seq=${String(value.seq)} count=${String(value.count)} hash=${value.hash}`;
+    const reason = comparison.reason ?? "unknown";
+    const error = comparison.error === undefined ? "" : `; error=${comparison.error}`;
+    return `reason=${reason}; expected=${claim(comparison.expected)}; actual=${claim(comparison.actual)}${error}; head re-baselined from the ledger files`;
 }
 /**
  * Truncate a torn last line (one that does not end in "\n") and return how many
@@ -607,6 +581,10 @@ function prepareLedgerDir(root) {
  * Fail-soft by contract: returns the persisted event, or `undefined` when the
  * ledger could not be written (read-only store, lock contention, symlinked
  * state tree). Never throws, never partially appends.
+ *
+ * A head-checkpoint disagreement that is not a provable crash artifact is
+ * recorded as `security.head_mismatch` BEFORE the head is re-baselined, so
+ * tampering stays visible after the next ordinary append.
  */
 export function recordSecurityEvent(root, input) {
     const action = cleanAction(input.action);
@@ -639,27 +617,50 @@ export function recordSecurityEvent(root, input) {
                 repairs.push({ file: file.name, droppedBytes });
             }
         }
-        const head = readHeadEvent(root);
+        // Read the whole ledger under the lock: the next seq/prevHash and the total
+        // event count come from the files that are actually on disk. The count must
+        // NOT be carried over from the last checkpoint (review P2-3): a checkpoint
+        // whose count was edited would otherwise be trusted forever and the drift
+        // could never be detected again.
+        const ledger = readAllEvents(root);
+        if (ledger.unreadable) {
+            // A ledger file cannot be read, so the chain head cannot be proven and the
+            // append would fork the chain. Drop the event (fail-soft contract).
+            return undefined;
+        }
+        const headCandidate = ledger.events[ledger.events.length - 1];
+        const head = headCandidate === undefined ? null : headCandidate;
         const nowAt = new Date().toISOString();
-        // Head checkpoint written by the previous append (may be missing or stale:
-        // the previous writer can have crashed between the ledger fsync and the
-        // head write, or an operator deleted it). A matching checkpoint lets the
-        // new head carry the total count without re-reading every month file; a
-        // missing/stale one re-baselines from the ledger files themselves.
         const priorHead = readHeadCheckpoint(root);
-        const ledgerHeadSeq = head?.seq ?? 0;
-        const ledgerHeadHash = head?.hash ?? SECURITY_LEDGER_GENESIS;
-        let baseCount;
-        if (priorHead.head !== null && priorHead.head.seq === ledgerHeadSeq && priorHead.head.hash === ledgerHeadHash) {
-            baseCount = priorHead.head.count;
-        }
-        else {
-            baseCount = readAllEvents(root).events.length;
-        }
+        const actualClaim = {
+            seq: head?.seq ?? 0,
+            hash: head?.hash ?? SECURITY_LEDGER_GENESIS,
+            count: ledger.events.length,
+        };
+        const checkpointSeq = priorHead.head?.seq;
+        const hashAtCheckpointSeq = checkpointSeq === undefined
+            ? null
+            : (ledger.events.find((event) => event.seq === checkpointSeq)?.hash ?? null);
+        const comparison = compareHeadCheckpoint(priorHead, actualClaim, hashAtCheckpointSeq);
+        // ONLY provable crash artifacts may be re-baselined without leaving
+        // evidence: the ledger is ahead of its checkpoint (head-behind), or the
+        // store has no checkpoint at all (an R4 store's first append under this
+        // version / a deleted head). Every other disagreement — deleted month file,
+        // trimmed or rewritten tail, corrupt head, tampered count — is recorded as
+        // `security.head_mismatch` first, so one ordinary append can never launder
+        // tampering into a healthy checkpoint (review P1-1).
+        const silentRebaseline = comparison.ok
+            || comparison.reason === "head-behind"
+            || comparison.reason === "head-missing";
         const appends = [];
-        let seq = head?.seq ?? 0;
-        let prevHash = head?.hash ?? SECURITY_LEDGER_GENESIS;
-        let lastStamp = head === null ? "" : fileStamp(head.at);
+        let seq = actualClaim.seq;
+        let prevHash = actualClaim.hash;
+        // Never append to a month older than the newest ledger FILE on disk (not
+        // just the month of the chain head's own `at`): a backfilled or
+        // clock-skewed event can live in a later file than its timestamp, and only
+        // the newest file name keeps lexicographic file order equal to chain order
+        // (review P1-2).
+        let lastStamp = maxStamp(head === null ? "" : fileStamp(head.at), latestLedgerStamp(listed.files));
         const next = (fields) => {
             seq += 1;
             const event = {
@@ -676,9 +677,9 @@ export function recordSecurityEvent(root, input) {
             prevHash = event.hash;
             // Appends are strictly monotonic even when a caller backdates an event (a
             // clock skew, an operator replaying an incident): the target file is never
-            // older than the head's month, so lexicographic file order stays chain
-            // order and verification never sees seq out of order across files. The
-            // event's own `at` keeps the real timestamp.
+            // older than the newest existing ledger file, so lexicographic file order
+            // stays chain order and verification never sees seq out of order across
+            // files. The event's own `at` keeps the real timestamp.
             const stamp = lastStamp === "" ? fileStamp(event.at) : maxStamp(lastStamp, fileStamp(event.at));
             lastStamp = stamp;
             appends.push({ event, stamp });
@@ -690,6 +691,14 @@ export function recordSecurityEvent(root, input) {
                 action: "security.repaired",
                 ns: repair.file,
                 detail: `dropped=${String(repair.droppedBytes)}B; torn tail without a trailing newline truncated to the last newline before append`,
+            });
+        }
+        if (!silentRebaseline) {
+            next({
+                at: nowAt,
+                action: "security.head_mismatch",
+                ns: SECURITY_HEAD_REL,
+                detail: headMismatchDetail(comparison),
             });
         }
         const event = next({ at, action, ns, detail });
@@ -718,13 +727,15 @@ export function recordSecurityEvent(root, input) {
                     version: SECURITY_HEAD_VERSION,
                     seq: finalEvent.seq,
                     hash: finalEvent.hash,
-                    count: baseCount + appends.length,
+                    // The real number of events on disk after this append, never a value
+                    // carried over from the previous checkpoint (review P2-3).
+                    count: actualClaim.count + appends.length,
                     updatedAt: nowAt,
                 });
             }
             catch {
                 // The ledger line is the evidence; a stale/missing head is reported by
-                // verifySecurityLedger (head-behind, recoverable) and re-baselined by
+                // verifySecurityLedger (head-behind / head-invalid) and re-baselined by
                 // the next append.
             }
         }

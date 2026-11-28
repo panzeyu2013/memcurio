@@ -229,7 +229,7 @@ memoryFtsSearch(expression, limit) / memoryFtsMatchCount(expression)
 
 audit(action, ns, detail) / auditRecent(limit) / auditCount() / auditPrune(maxRows = 20000) / purgeAuditMatches(values) / purgeAuditExact(values)
 // audit 是 BEST-EFFORT 证据：每 256 次写入触发 auditPrune（只留最新 20k 行），读流量可把旧行挤出；它本身不是防篡改账本。
-// 必须长期留存的安全动作另镜像到 state/security 哈希链（见「security-ledger.ts」段；链也不是 HMAC/外部锚定）。
+// 必须长期留存的安全动作另镜像到 state/security 哈希链 + state/security-head.json 检查点（见「security-ledger.ts」段；链与 head 都不是 HMAC/外部锚定）。
 metaGet(key) / metaSet(key, value) / metaDelete(key)
 consolidationGeneration(): { id?: string; seq: number }    // 已提交 (id, seq) 标记：recovery 前滚/回滚的唯一权威
 withTransaction(work: () => void)                          // BEGIN IMMEDIATE + busy 有界重试；禁止嵌套
@@ -448,31 +448,48 @@ history 的边界（契约）：环只覆盖 `MEMORY.md` / `memory_summary.md`�
 
 ```ts
 export const SECURITY_LEDGER_DIR = "state/security";
+export const SECURITY_HEAD_REL = "state/security-head.json";  // head 检查点；刻意放在 state/security/ 之外
 export const SECURITY_LEDGER_VERSION = 1;
+export const SECURITY_HEAD_VERSION = 1;
 export const SECURITY_LEDGER_GENESIS = "0".repeat(64);       // 首事件 prevHash
 export const SECURITY_LEDGER_FILE_RE = /^ledger-\d{4}-\d{2}\.jsonl$/;   // UTC 月分文件
 export const SECURITY_LEDGER_LOCK_STALE_MS = 15_000;         // .append.lock 的陈旧判定
-export const SECURITY_EVENT_ACTIONS = [security.repaired, restore.applied, restore.applied_unsafe, restore.refused,
-  restore.rollback, restore.rollback_failed, recovery.conflict_resolved, purge.hard, write.approval, history.failed,
-  notes.revoked, notes.revoke_rejected] as const;            // 12 项；`security.*` 保留给账本自身状态
+export const SECURITY_EVENT_ACTIONS = [security.repaired, security.head_mismatch, restore.applied, restore.applied_unsafe,
+  restore.refused, restore.rollback, restore.rollback_failed, recovery.conflict_resolved, purge.hard, write.approval,
+  history.failed, notes.revoked, notes.revoke_rejected] as const;   // 13 项；`security.*` 保留给账本自身状态
 export interface SecurityEvent { v: 1; seq: number; at: string; action: string; ns: string; detail: string; prevHash: string; hash: string }
-export interface SecurityLedgerSummary { count; last: { seq; at; action; ns } | null; chainOk: boolean; files: number; error? }
-export interface SecurityLedgerVerification { ok: boolean; count: number; files: string[]; last: SecurityEvent | null; errors: string[] }
+export interface SecurityHeadCheckpoint { version: 1; seq: number; hash: string; count: number; updatedAt: string }
+export interface SecurityLedgerHeadClaim { seq: number; hash: string; count: number }
+export type SecurityLedgerCheckpointReason = "head-missing" | "head-invalid" | "head-behind"
+  | "count-mismatch" | "hash-mismatch" | "seq-mismatch" | "unreadable"
+export interface SecurityLedgerCheckpoint { present: boolean; ok: boolean; reason?: SecurityLedgerCheckpointReason;
+  expected: SecurityLedgerHeadClaim | null; actual: SecurityLedgerHeadClaim | null; error?: string }
+export interface SecurityLedgerSummary { count; last: { seq; at; action; ns } | null; chainOk: boolean; checkpointOk: boolean; files: number; bytes: number; error? }
+export interface SecurityLedgerVerification { ok: boolean; count: number; files: string[]; last: SecurityEvent | null; errors: string[];
+  checkpoint: SecurityLedgerCheckpoint }
 export function recordSecurityEvent(root, { action, ns?, detail?, at? }): SecurityEvent | undefined
-  // fail-soft：写不进（只读 store/锁竞争/state 围栏）返回 undefined，绝不抛错、绝不回滚业务动作；
-  // 单条 append：O_APPEND + fsync，字段先 redactSecrets + 去换行/控制符 + 长度上限（action 120 / ns 200 / detail 600）
+  // fail-soft：写不进（只读 store/锁竞争/state 围栏/账本文件不可读）返回 undefined，绝不抛错、绝不回滚业务动作；
+  // 单条 append：O_APPEND + fsync，字段先 redactSecrets + 去换行/控制符 + 长度上限（action 120 / ns 200 / detail 600）；
+  // 持锁读完整账本后写事件行；事件行 fsync 之后才原子重写 head（0600）
 export function listSecurityEvents(root, { limit = 200, action? }): SecurityEvent[]   // 新→旧；action 支持 "restore.*" 前缀
-export function verifySecurityLedger(root): SecurityLedgerVerification               // 重算整链：hash/prevHash/连续 seq，收集全部问题
-export function securityLedgerSummary(root): SecurityLedgerSummary                   // 状态投影；验证结果按 (file,size,mtime) 缓存，append 失效
+export function verifySecurityLedger(root): SecurityLedgerVerification
+  // 重算整链（hash/prevHash/连续 seq，收集全部问题）；ok 只反映链，head 检查在 checkpoint 字段
+export function securityLedgerSummary(root): SecurityLedgerSummary
+  // count/last/chainOk/checkpointOk/files/bytes；验证缓存键 = 各月文件 (name,size,mtime) + head 内容 sha256，append/改 head 即失效
+export function securityLedgerHead(root): SecurityHeadCheckpoint | null              // head 原文投影；缺失或非法 → null
 ```
 
 不变式与边界：
 - `hash = sha256(prevHash + "\n" + v + "\n" + seq + "\n" + at + "\n" + action + "\n" + ns + "\n" + detail)`；`seq` 跨文件连续，`prevHash` 链接前一条（首条链接 GENESIS），因此改写/删除中间事件都会在 verify 时暴露。
-- 跨进程 append 用 `state/security/.append.lock`（`O_EXCL` + fsync；≥15s 视为崩溃遗留可回收；5s 内抢不到锁就丢弃该事件，绝不乱序追加）串行化「读链头 → 计算 hash → 追加」。
+- 跨进程 append 用 `state/security/.append.lock`（`O_EXCL` + fsync；≥15s 视为崩溃遗留可回收；5s 内抢不到锁就丢弃该事件，绝不乱序追加）串行化「读整份账本 → 计算 hash/新 seq → 追加事件行 → 重写 head」。
 - 崩溃在写事件与写换行之间留下「无尾换行的残尾」：下一次 append 持锁时把残尾截到最后一个换行并先记 `security.repaired`；**完整但非法**的行绝不重写（可能是篡改，留给 verify 报告）。
-- 事件时间可回填，但追加目标文件不允许早于链头月份（`maxStamp`），保证文件名序 = 链序。
-- **信任边界**：能重写整份账本的本地写者也能重算整条链；这是对意外/局部篡改与保留期裁剪的完整性证据，**不是** HMAC、也不是锚定在 store 之外的防篡改账本（与 history 的信任边界相同）。
-- **无大小上限**：每月一个文件、只增不删，长期运行需运维自行轮转/外送；`SECURITY_EVENT_ACTIONS` 之外的诊断动作（`warn.promptware` / `recovery.*` / `store_gc` 等）仍只在有界 audit 表里。
+- **head 写入（`state/security-head.json`）**：形状为 `{version:1, seq, hash, count, updatedAt}`（`SecurityHeadCheckpoint`）。append 在同一把锁内、事件行 fsync **之后**用 `atomicWrite`（临时文件 0600 + fsync + rename + 目录 fsync）整体替换并 chmod 0600；写失败是 fail-soft（事件已落盘，head 保持旧值或缺失 → verify 报 `head-behind`/`head-missing`，下一次 append 重算）。因此崩溃窗口只会留下 head-behind，不会出现「head 声称一条尚未写入的事件」。head 走 `assertStatePath` 围栏（不跟随 `state/` 内的符号链接/越界组件）。
+- **checkpoint 语义**：`verifySecurityLedger().checkpoint = { present, ok, reason?, expected, actual, error? }`。`ok` 是链的结果（尾被裁掉但幸存链仍自洽时仍为 true），`checkpoint` 是 head 与「从账本文件重算的链尾/总数」的比较：`present` 表示 head 文件存在（哪怕非法），`expected`/`actual` 各带 `{seq, hash, count}`。7 种 `reason`：`head-missing`（账本非空但没有 head）、`head-invalid`（不可读/非 JSON/形状非法）、`head-behind`（账本**严格**领先 head：崩溃窗口，可恢复）、`count-mismatch`（事件数不一致：删月文件/裁掉尾部完整行）、`hash-mismatch`（count/seq 相同而链尾 hash 不同：尾改写）、`seq-mismatch`（count 相同而链尾 seq 不同：重排/合并）、`unreadable`（账本目录不可读）。
+- **静默 re-baseline 的边界**：只有可证明的崩溃窗口（`head-behind`）和「没有 head」的场景（首次 append / R4 升级店）会被下一次 append 静默重算；其余不一致（`head-invalid`/`count-mismatch`/`hash-mismatch`/`seq-mismatch`）先在账本追加一条 `security.head_mismatch`（detail 带 reason/expected/actual），再按账本重算 head —— 一次无关 append 不能把篡改变成健康，证据在之后的 verify 里仍可见。append 计算新 head 的 `count`/`seq` 总是从磁盘账本重算，不沿用旧 head 的值。
+- 事件时间可回填，但追加目标文件月份 = max(链头事件的 `at` 月, 现存最新账本文件名月)：回填/时钟回拨事件不会写进比现有文件更早的月，保证文件名序 = 链序（事件自身的 `at` 保留真实时间）。
+- **信任边界**：head 与账本同受 store 写权限约束——能写 store 的本地写者既能重写整份账本，也能改/删 `state/security-head.json`。这是对意外/局部篡改与保留期裁剪的完整性证据，**不是** HMAC、也没有 store 外的锚点（与 history 的信任边界相同）。删掉**单个**文件（只删 head / 只删某月账本 / 裁尾）会让 verify 报对应的 checkpoint 原因；把 `state/security/` 与 `state/security-head.json` **一起**删掉后，verify 会把 store 当作从未写过账本的健康空账本（`present:false`、`ok:true`）——这个边界本地无法检测，只有外送/外部锚定才能防整体删除。
+- **升级与归档**：R4 store（有账本、无 head）升级后第一次 `security verify` 报 `head-missing` 且 exit 1，这是可恢复的升级态：下一次安全事件按账本写出 head 后恢复正常。不要单独删除/移走旧月文件（会让 `seq` 不连续 + `count` 与 head 不一致，`security verify` 判失败）；外送=复制，确需归档时把整个 `state/security/` 连同 `state/security-head.json` 一起移走（等价于从空账本重新开始）。
+- **无大小上限**：每月一个文件、只增不删，长期运行需运维自行外送（本地体积只能整目录归档，见上）；`SECURITY_EVENT_ACTIONS` 之外的诊断动作（`warn.promptware` / `recovery.*` / `store_gc` 等）仍只在有界 audit 表里。
 
 ### src/api.ts（稳定宿主集成边界）
 
@@ -480,11 +497,12 @@ export function securityLedgerSummary(root): SecurityLedgerSummary              
 
 ```ts
 // 读写入口（全部接受可选的 isPaused 门；写入口另有 trackUsage:false 供 UI 预览）
-integrationSearch(root, query, topK = 10, opts?)      // → searchMemory；返回 hits/blocked/truncated
+integrationSearch(root, query, topK = 10, opts?)      // → searchMemory；返回 hits/blocked/truncated/degraded/reason（见下「读面降级」）
 integrationList(root, opts?) / integrationRead(root, opts?) / integrationRemember(root, content, kind?, opts?)
-integrationCite(root, refs)                            // memory_cite 的块映射 + integration.cite 审计；返回实际计入 key
+  // list/read 在 store 打不开时返回降级空/占位形状（见下）；integrationRemember 是写面，打开失败照常抛（fail-closed）
+integrationCite(root, refs)                            // memory_cite 的块映射 + integration.cite 审计；返回实际计入 key（降级时 counted:[] + degraded:true）
 export { registerMemoryUsage, resolveCitationUsage, renderMemoryContext, renderReadPathInstructions }
-integrationContext(root, budgetTokens?)                // summary + read-path 指引（空库两者皆空）
+integrationContext(root, budgetTokens?)                // summary + read-path 指引（空库两者皆空；store 打不开 → 空形状 + degraded:true）
 integrationStatus(root)                                // 见下；memory_status 工具直接返回它
 integrationRequeueDeadExtractions(root, jobId?)       // operator revive dead-letter（审计 extract.requeued）
 
@@ -498,8 +516,8 @@ export async function revokeNote(root, id, options?: RevokeNoteOptions & { actor
 export const integrationRevokeNote = revokeNote      // integration 前缀别名
 
 // security ledger 面（G4）：哈希链证据的读写/校验入口
-export { listSecurityEvents, recordSecurityEvent, securityLedgerSummary, verifySecurityLedger } from "./core/security-ledger.js"
-export type { SecurityEvent, SecurityLedgerSummary, SecurityLedgerVerification } from "./core/security-ledger.js"
+export { listSecurityEvents, recordSecurityEvent, securityLedgerHead, securityLedgerSummary, verifySecurityLedger } from "./core/security-ledger.js"
+export type { SecurityEvent, SecurityHeadCheckpoint, SecurityLedgerCheckpoint, SecurityLedgerSummary, SecurityLedgerVerification } from "./core/security-ledger.js"
 // isPendingNote：note 「仍待整合」的唯一谓词（未 applied 且未 revoked），status/search/engine 共用
 export { isPendingNote } from "./services/memory.js"
 // StoreAccess / probeStoreAccess：store 读写可达性探针（integrationStatus.store 的来源）
@@ -549,10 +567,28 @@ export function integrationStoreGcRestore(baseRoot, key, now = Date.now())
   // degraded = isRecoveryPending(marker) || hasPendingRecovery(残留 manifest/无效 manifest/未解决冲突)，两者取 OR（R4C-3）；
   // services/memory.status 与 workbench snapshot 的 recovery 投影（services/memory.recoveryStatus）与此同源；
   auditCount,
-  store: { root, exists, readable, writable, readOnly, degraded, reason? },  // R2-P5：store 读写可达性；不可读时 SQLite 半侧报零值并 degraded:true，文件系统可测量项（notesQuota/capacity）保持真实
-  securityLedger: { count, last, chainOk, files, error? },      // G4：state/security 哈希链账本摘要（验证结果按 (file,size,mtime) 缓存）
+  store: { root, exists, readable, writable, readOnly, degraded, reason? },  // R2-P5：store 读写可达性；不可读时 SQLite 半侧报零值并 degraded:true，文件系统可测量项（notesQuota/capacity）与 securityLedger 保持真实；reason 是脱敏类别（见下「读面降级」），不含绝对路径
+  securityLedger: { count, last, chainOk, checkpointOk, bytes, files, error? },   // G4：state/security 哈希链账本摘要；checkpointOk = state/security-head.json 与账本一致（验证缓存键 = 各月文件 (name,size,mtime) + head 内容 sha256）
 }
 ```
+
+#### 读面降级（R5：坏 store 不抛）
+
+六个读面（search/list/read/context/cite/status）在 **store 打不开**时返回形状完整的降级答案，不把 SQLite/文件系统错误抛给模型工具；写面与 `isPaused` 门保持 fail-closed（照常抛）：
+
+| 读面 | 降级返回值 |
+|---|---|
+| `integrationSearch` | `{ hits: [], blocked: 0, degraded: true, reason }` |
+| `integrationList` | `{ path, entries: [], truncated: false, degraded: true }` |
+| `integrationRead` | `{ path, startLineNumber, content: "(memory store unavailable)", truncated: true, blocked: true, degraded: true }` |
+| `integrationContext` | `{ summary: "", instructions: "", degraded: true }` |
+| `integrationCite` | `{ counted: [], degraded: true }` |
+| `integrationStatus` | 完整 shape + `store.degraded: true`/`store.reason`；SQLite 半侧归零，`notesQuota`/`capacity`/`securityLedger` 仍为真实值 |
+
+- 触发条件：`ensureLayout` 或 `Index.create` 失败（root 不存在/是普通文件、`index.sqlite` 是目录或非 SQLite 字节、`state/` 含越界/符号链接组件等）。降级**不覆盖**打开成功后的查询/结构错误（如 `memory_summary.md` 是目录时 context、`MEMORY.md` 是目录时 read 仍会抛；见 todo.md）。
+- `reason` 形状：`store layout is unavailable: <category>` 或 `store database is unavailable: <category>`。`<category>` 只取 SQLite 主结果码（`SQLITE_*`：bun:sqlite 的 `code` 与 node:sqlite 的数字 `errcode` 归一为同名）、文件系统错误码（`E*`）、错误类名（如 `StateLayoutError`）或 `unclassified store error`；绝不携带 store 绝对路径或原始驱动消息。`integrationStatus` 在 store 探针判定不可读时用同一 `openIndex` 重新推导 reason。
+- 写面：`integrationRemember`/`integrationRequeueDeadExtractions` 不降级——打开失败照常 reject（`withIndex`），确认写动作不会因读面降级而静默成功。
+- recovery pending 的降级是 core 读面的独立语义（search 空、list 仍给名称、read 占位、cite 不计）；`integrationContext` 目前返回空 summary/instructions 但**不带** `degraded` 标记（与其它读面不同，见 todo.md）。
 
 写路径动作集合（`src/services/write-path.ts` 与 `client/ui/model.ts` 两处同步，`tests/write-path.test.ts` 钉住）：
 写回执 = `extract.*` / `adhoc.*` / `consolidate.*` / `prune.*` / `purge.*` / `restore.applied` / `restore.applied_unsafe` / `restore.rollback` / `recovery.conflict_resolved`；
@@ -1022,13 +1058,13 @@ export interface Config {
 ## 原生工具契约（7 个，插件注册为 DSH 工具）
 
 ```
-memory_search { query, topK? }        → searchMemory；topK 默认 10、clamp [1,50]；按 live 插件设置 searchBackend 选后端（默认 lexical；fts5 失败自动回退并审计 search.backend_fallback）；touch 关联 stage1；注入扫描过滤；扫描预算耗尽时结果带 truncated
-memory_list { path?, maxResults?, cursor? }   → listMemory（codex memories/list 语义：隐藏条目/符号链接跳过、整数 cursor 分页、目录/文件条目；recovery pending 时 degraded:true 空结果）
-memory_read { path, lineOffset?, maxLines?, maxTokens? } → readMemory（codex memories/read 语义：1-based 行偏移、行数/token 截断、截断时返回 `nextLineOffset` 续读（等于 lineOffset 表示单行超 maxTokens，需提高上限）、读取时重新脱敏；blocked/degraded 占位不计 usage）
+memory_search { query, topK? }        → searchMemory；topK 默认 10、clamp [1,50]；按 live 插件设置 searchBackend 选后端（默认 lexical；fts5 失败自动回退并审计 search.backend_fallback）；touch 关联 stage1；注入扫描过滤；扫描预算耗尽时结果带 truncated；store 打不开时返回 `hits: [], degraded: true, reason`（脱敏类别）
+memory_list { path?, maxResults?, cursor? }   → listMemory（codex memories/list 语义：隐藏条目/符号链接跳过、整数 cursor 分页、目录/文件条目；recovery pending 时 degraded:true 空结果；store 打不开时空页 + degraded:true）
+memory_read { path, lineOffset?, maxLines?, maxTokens? } → readMemory（codex memories/read 语义：1-based 行偏移、行数/token 截断、截断时返回 `nextLineOffset` 续读（等于 lineOffset 表示单行超 maxTokens，需提高上限）、读取时重新脱敏；blocked/degraded 占位不计 usage；store 打不开时返回 blocked+degraded 的占位，不抛）
 memory_remember { content, kind? }    → ad-hoc note（返回 filename；kind 默认 remember，forget/update 由 LLM 整合 agent 应用）；description 与 codex ad_hoc_note 一致：仅在用户明确要求 remember/forget/update 时使用（软门槛，handler 只校验 kind 枚举）；写入前过 A10 审批表
-memory_status {}                      → pipeline 状态（integrationStatus：stage1/notes{total,pending,deferred}/notesQuota{files,bytes,maxFiles,maxBytes,overQuota}/extraction/consolidation{...,blocked,deferredNotes,repairHint?}/capacity/recovery{pending,degraded,generation,conflicts}/auditCount/store{readable,writable,readOnly,degraded}/securityLedger{count,last,chainOk,files,error?}）
-memory_context {}                     → renderMemoryContext + read path 指引（模型自行检索入口；recovery pending 时降级为空）
-memory_cite { entries[], rolloutIds? } → registerMemoryUsage（文件定位符 + 裸 rollout key）；工具输出 `{ counted: <条数> }`，审计 integration.cite；recovery pending 时输出 `{ counted: 0, degraded: true }` 且不计 usage（api.integrationCite 对应返回 `{ counted: [] }`）
+memory_status {}                      → pipeline 状态（integrationStatus：stage1/notes{total,pending,deferred}/notesQuota{files,bytes,maxFiles,maxBytes,overQuota}/extraction/consolidation{...,blocked,deferredNotes,repairHint?}/capacity/recovery{pending,degraded,generation,conflicts}/auditCount/store{readable,writable,readOnly,degraded,reason?}/securityLedger{count,last,chainOk,checkpointOk,bytes,files,error?}；store 打不开时仍是同一 shape，SQLite 半侧归零、store.degraded/reason 标出）
+memory_context {}                     → renderMemoryContext + read path 指引（模型自行检索入口；recovery pending 时降级为空；store 打不开时空形状 + degraded:true）
+memory_cite { entries[], rolloutIds? } → registerMemoryUsage（文件定位符 + 裸 rollout key）；工具输出 `{ counted: <条数> }`，审计 integration.cite；recovery pending 或 store 打不开时输出 `{ counted: 0, degraded: true }` 且不计 usage（api.integrationCite 对应返回 `{ counted: [] }`）
 ```
 
 ## 宿主集成契约（src/engine.ts + DSH 插件）
@@ -1133,7 +1169,7 @@ export class MemcurioAdapter {
 - 跨进程：sqlite-open-busy.test.ts（双进程同 store 的打开/写入回归，ready/go 握手保证并发）；transaction.test.ts（文件锁/原子写的跨进程语义）。
 - services：services.test.ts、snapshot.test.ts、projector.test.ts、write-path.test.ts（host/client 过滤器一致性 + 精确写动作集合）。
 - client：client-settings.test.ts（controller）、client-settings-form.test.ts（staged form；含 searchBackend lexical/fts5 往返）、client-settings-panel.test.ts（真实 react-dom 面板 + 已构建 bundle）、client-settings-renderer.test.ts（真实 renderer slot）、client-nav-mark.test.ts、client-toast.test.ts、client-ui-core.test.ts（model/wire/transport）、client-ui-components.test.ts（组件渲染）、client-workspaces.test.ts、client-workspace-panel.test.ts、guide-row.test.ts。
-- 门禁/仓库（tests/gates）：bundle-drift.test.ts（已构建 bundle 漂移）、compat-matrix.test.ts（ci.yml 矩阵）、lock-closure.test.ts（bun.lock 闭包：dsh 单版本与 Cordis 生态）、release-integrity.test.ts（pack allowlist 与 release 拒绝规则）；eval-harness.test.ts（确定性 eval harness 的指标/门禁，见 evals/quality/v1/README.md）、eval-collect.test.ts（v2 collector：隐私扫描/consent/provenance、离线 rebuild 逐字节一致、v2 fixture 的 manifest 不变量与 baseline）。
+- 门禁/仓库（tests/gates）：bundle-drift.test.ts（已构建 bundle 漂移）、compat-matrix.test.ts（ci.yml 矩阵）、lock-closure.test.ts（bun.lock 闭包：dsh 单版本与 Cordis 生态）、release-integrity.test.ts（pack allowlist 与 release 拒绝规则）；eval-harness.test.ts（确定性 eval harness 的指标/门禁，见 evals/quality/v1/README.md）、eval-collect.test.ts（v2 collector：隐私扫描覆盖 sessions/gold/manifest/README/baselines、consent/provenance、离线 rebuild 逐字节一致、v2 fixture 的 manifest 不变量与 baseline、pinned/stale 块标志与 gold line 重钉）。
 - Node 运行时：bun 测试永远走 bun:sqlite；`bun run smoke:node` 在 CI 的 node 22 与 node 24 上都执行真实的打开/建表/写入/读取，并跑两个 node 进程对同一 store 的打开/写入竞态（ready/go 握手），覆盖 node:sqlite 驱动的跨进程 bootstrap/retry。
 - support（测试专用，不被发布代码引用）：host.ts（生产同构 host + executeOne）、settings-fake.ts（Host 写入语义，由 settings-host-contract.test.ts 钉住）、settings-port.ts（统一 fake port）、consolidate-fixtures.ts（scripted native channel + 回合渲染）、temp.ts（临时根注册表）、dom.ts（jsdom + 全局恢复）、async.ts（waitFor/sleep）、clock.ts（daysAgo/withTimeZone）、adhoc-writer-process.ts（跨进程 ad-hoc writer 子进程，ready/go 握手）。
 

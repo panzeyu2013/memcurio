@@ -49,7 +49,7 @@ Harness 层          DeepSeek Harness（唯一宿主；Cordis 生命周期）
                                      #   history/<origin>-<ts>-<rel>（A8 回退环形，每 rel 5 份；写者 restore/consolidate/purge；.baseline 不是备份）
                                      #   pruned/<stamp>/<rel>（A2 物理删除前的归档副本，至少保留一个保留期）
                                      #   snap/pre-v12-<stamp>.sqlite（v11→v12 前的整库快照，保留 3 份）＋ migration.lock（快照+DDL 临界区）
-                                     #   security/ledger-<yyyy-mm>.jsonl（G4 安全动作哈希链，只增不改；+ .append.lock）
+                                     #   security/ledger-<yyyy-mm>.jsonl（G4 安全动作哈希链，只增不改；+ .append.lock）＋ security-head.json（head 检查点：最新 seq/hash/count + updatedAt；0600、原子写）
 ```
 
 现状约束：cwd 由 MEMORY.md 块的 `applies_to: cwd=...` 承载，不使用命名空间（ns）、`§` 条目格式、INDEX.md、SESSION.md、COMPACT.md、USER.md。模型访问仅来自宿主注入的 `ctx.llm` 通道；`MEMCURIO_LLM_PROVIDER=none` 保留为 Phase-2 熔断门禁（`src/engine.ts`）。memcurio 只作为 DeepSeek Harness 的 Cordis 插件分发（仓库根单包 `@memcurio/dsh-plugin`），没有独立 CLI/MCP/HTTP LLM 通道。
@@ -103,7 +103,7 @@ src/
 │   ├── generation.ts   A1 提交协议：generation manifest v2（id/seq/owner 认证）、before/after 快照、提交标记、
 │   │                   崩溃恢复（前滚/回滚）、state/conflicts 冲突泊位与 rollback-to-before / accept-current 收敛
 │   ├── restore.ts      A8 运维回退：state/history 环形 → MEMORY.md / memory_summary.md（CAS + provenance 阻断；不进模型工具）
-│   ├── security-ledger.ts  G4 安全动作账本：state/security/ledger-<yyyy-mm>.jsonl 哈希链（12 动作、残尾修复、fail-soft；非 HMAC）
+│   ├── security-ledger.ts  G4 安全动作账本：state/security/ledger-<yyyy-mm>.jsonl 哈希链 + state/security-head.json 检查点（13 动作、残尾修复、head 不一致证据、fail-soft；非 HMAC）
 │   ├── capacity.ts     A12/A13 容量模型：软/硬字节、组数、ad hoc 组、summary index 预算收紧、write/commit 闸
 │   ├── lenient.ts      超限读面：>1MiB 文件 head+tail / 流式行窗口，读路径不再因手改大文件整体抛错
 │   ├── workspace.ts    工作区读写/快照/diff/baseline（MEMORY_DOCS / snapshot / diffTexts / saveBaseline）
@@ -239,11 +239,15 @@ prune（引擎内自动执行，无 CLI；两阶段、可恢复）：
    信任边界：CLI 是源码检出脚本（tarball 不含 scripts/），任何能写 store 的进程都能执行；history 不认证、--actor 自报；
    audit 是 20k 行裁剪的 best-effort 证据，不是防篡改账本（安全动作另镜像到 state/security 哈希链，见下）
    不推进 .baseline、不写 generation marker：恢复内容等价一次手工编辑，下次整合按 diff 重新折入
-安全账本（G4，state/security/ledger-<yyyy-mm>.jsonl）
-  12 个必须长期留存的动作（restore.* / recovery.conflict_resolved / purge.hard / write.approval / history.failed /
-  notes.revoked / notes.revoke_rejected）以 sha256 链 + 连续 seq 追加；O_APPEND+fsync、跨进程 .append.lock、
-  残尾截断记 security.repaired；fail-soft（写不进不影响业务动作）；能重写整份文件的本地写者可重算整链，
-  故非 HMAC/外部锚定；无大小上限（月度文件只增）
+安全账本（G4，state/security/ledger-<yyyy-mm>.jsonl + state/security-head.json）
+  13 个必须长期留存的动作（security.repaired / security.head_mismatch / restore.* / recovery.conflict_resolved /
+  purge.hard / write.approval / history.failed / notes.revoked / notes.revoke_rejected）以 sha256 链 + 连续 seq 追加；
+  O_APPEND+fsync、跨进程 .append.lock、残尾截断记 security.repaired；事件 fsync 之后原子写 head（seq/hash/count，0600），
+  「链仍自洽但尾被裁/最新月被删」由 head 检查点发现（verify.checkpoint 7 种 reason；summary.checkpointOk/bytes）；
+  operator 入口 scripts/memcurio-restore.ts security verify|list（exit 0 clean / 1 finding / 2 usage）；
+  非崩溃类 head 不一致先记 security.head_mismatch 再重建头（head-behind 崩溃窗口除外）；
+  fail-soft（写不进不影响业务动作）；head 与账本同受 store 写权限约束，能重写整份文件的本地写者可重算链与 head，
+  两者一起删除会退化成健康空账本，故非 HMAC/外部锚定；无大小上限（月度文件只增）
 ```
 
 ### 容量（A12/A13）与 deferred
@@ -279,7 +283,7 @@ memory_remember 写入 → A10 审批策略表（writeApproval：off | once-per-
 
 - **检索** —— 带排序的词法检索（IDF + 短语奖励、CJK bigram），不是 Codex 的子串匹配；另提供可选的 FTS5 派生索引后端（`searchBackend`，默认 lexical；见 contract 的 search-backend/search-index 段），没有 `match_mode`/`context_lines`/`normalized` 参数。
 - **引用** —— 原生 `memory_cite` 工具，不是 `<oai-mem-citation>` 文本块。
-- **安全证据** —— memcurio 另把 restore/purge/recovery/approval/note-revoke 决策镜像到 `state/security` 的哈希链账本（Codex 只有日志）；链不抗全量重写，见 contract 的 security-ledger 段。
+- **安全证据** —— memcurio 另把 restore/purge/recovery/approval/note-revoke 决策镜像到 `state/security` 的哈希链账本（Codex 只有日志），并用 `state/security-head.json` 检查点发现链自身看不见的尾裁剪/删月；链与 head 都不抗有 store 写权限者的全量重写，见 contract 的 security-ledger 段。
 - **注入面** —— 插件来源 user message + system prompt 指南（DSH 没有 developer 角色注入缝）；Codex 把两部分渲染进同一个 developer 片段。两边都在 store 无摘要时什么都不发。
 - **Token 估算** —— CJK 感知 estimator（CJK 1 token/字、ASCII 0.25），不是 Codex 的固定 4 bytes/token。
 - **工具参数越界** —— 直接报错，不 clamp 到上限。

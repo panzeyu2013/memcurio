@@ -577,6 +577,43 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     expect(human.stdout).toContain("trimmed");
   });
 
+  test("tamper evidence survives the healing append (security.head_mismatch, exit 0)", async () => {
+    appendEvents(3);
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+    writeFileSync(file, `${lines.slice(0, -1).join("\n")}\n`);
+
+    // One ordinary append: records the mismatch, then re-baselines the head.
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "ordinary" });
+    const verify = await runCli(["security", "verify", "--root", root]);
+    expect(verify.code).toBe(0);
+    expect(verify.stdout).toContain("checkpoint  ok");
+
+    const list = await runCli(["security", "list", "--root", root, "--action", "security.*", "--json"]);
+    expect(list.code).toBe(0);
+    const evidence = JSON.parse(list.stdout) as Array<{ seq: number; action: string; ns: string; detail: string }>;
+    expect(evidence.map((event) => event.action)).toEqual(["security.head_mismatch"]);
+    expect(evidence[0]?.ns).toBe("state/security-head.json");
+    expect(evidence[0]?.detail).toContain("reason=count-mismatch");
+    expect(evidence[0]?.detail).toContain("expected=seq=3 count=3");
+  });
+
+  test("a tampered head.count cannot drift the checkpoint into a permanent mismatch", async () => {
+    appendEvents(2);
+    const headPath = join(root, "state", "security-head.json");
+    const head = JSON.parse(readFileSync(headPath, "utf8")) as { count: number };
+    head.count = 7;
+    writeFileSync(headPath, JSON.stringify(head));
+    expect((await runCli(["security", "verify", "--root", root])).code).toBe(1);
+
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "heal" });
+    const healed = await runCli(["security", "verify", "--root", root]);
+    expect(healed.code).toBe(0);
+    expect(healed.stdout).toContain("checkpoint  ok");
+    // The count comes from the ledger files, not from the tampered checkpoint.
+    expect(JSON.parse(readFileSync(headPath, "utf8")) as { seq: number; count: number }).toMatchObject({ seq: 4, count: 4 });
+  });
+
   test("a head-behind crash window exits 1 and says the next event heals it", async () => {
     appendEvents(2);
     const checkpointAfterTwo = readFileSync(join(root, "state", "security-head.json"), "utf8");

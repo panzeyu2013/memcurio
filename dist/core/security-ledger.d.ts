@@ -17,10 +17,10 @@ export declare const SECURITY_LEDGER_FILE_RE: RegExp;
 export declare const SECURITY_LEDGER_LOCK_STALE_MS = 15000;
 /** Security actions mirrored into the ledger. Kept as data so docs/tests can
  *  assert the surface without importing every call site. `security.*` stays
- *  reserved for the ledger's own state (torn-tail repair, rotation/tamper
- *  incidents); unknown dotted actions are accepted so a future operator action
- *  needs no module change, but the shape is validated. */
-export declare const SECURITY_EVENT_ACTIONS: readonly ["security.repaired", "restore.applied", "restore.applied_unsafe", "restore.refused", "restore.rollback", "restore.rollback_failed", "recovery.conflict_resolved", "purge.hard", "write.approval", "history.failed", "notes.revoked", "notes.revoke_rejected"];
+ *  reserved for the ledger's own state (torn-tail repair, head-checkpoint
+ *  mismatch/tamper incidents); unknown dotted actions are accepted so a future
+ *  operator action needs no module change, but the shape is validated. */
+export declare const SECURITY_EVENT_ACTIONS: readonly ["security.repaired", "security.head_mismatch", "restore.applied", "restore.applied_unsafe", "restore.refused", "restore.rollback", "restore.rollback_failed", "recovery.conflict_resolved", "purge.hard", "write.approval", "history.failed", "notes.revoked", "notes.revoke_rejected"];
 export interface SecurityEvent {
     v: 1;
     /** 1-based, contiguous across files (a gap means a deleted event). */
@@ -54,8 +54,9 @@ export type SecurityLedgerCheckpointReason =
 "head-missing"
 /** The checkpoint is unreadable, not JSON, or has an invalid shape. */
  | "head-invalid"
-/** The ledger is AHEAD of the checkpoint: a crash between the ledger fsync
- *  and the head write. Recoverable: the next append re-baselines the head. */
+/** The ledger has STRICTLY advanced past the checkpoint: a crash between
+ *  the ledger fsync and the head write. Recoverable: the next append
+ *  re-baselines the head. */
  | "head-behind"
 /** The ledger holds fewer / inconsistent events than the checkpoint
  *  recorded: a monthly file was deleted or trailing lines were trimmed. */
@@ -145,6 +146,10 @@ export declare function securityLedgerHead(root: string): SecurityHeadCheckpoint
  * Fail-soft by contract: returns the persisted event, or `undefined` when the
  * ledger could not be written (read-only store, lock contention, symlinked
  * state tree). Never throws, never partially appends.
+ *
+ * A head-checkpoint disagreement that is not a provable crash artifact is
+ * recorded as `security.head_mismatch` BEFORE the head is re-baselined, so
+ * tampering stays visible after the next ordinary append.
  */
 export declare function recordSecurityEvent(root: string, input: RecordSecurityEventInput): SecurityEvent | undefined;
 /** Ledger events, NEWEST first. Malformed lines are skipped (they are reported
