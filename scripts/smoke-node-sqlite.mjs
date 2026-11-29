@@ -12,6 +12,12 @@
  * connection bootstrap / busy retry path is exercised at the release gate and
  * not only by the bun-driven regression suite.
  *
+ * P2-4 (todo:33) closes the "planner/snapshot suites are bun-only" gap: a
+ * focused store-gc plan and workbench-snapshot slice also runs here against a
+ * temp store, so both read surfaces are proven under node:sqlite at the gate.
+ * There is no silent skip: a runtime that cannot load these modules fails the
+ * script (exit 1) with the reason printed.
+ *
  * Under bun this script still runs (useful locally) but only asserts the
  * generic driver contract; the node-specific name check is node-only.
  */
@@ -25,6 +31,10 @@ import { addAdHocNote } from "../dist/core/adhoc.js";
 import { Index } from "../dist/core/db.js";
 import { ensureLayout } from "../dist/core/paths.js";
 import { openDb, openDbSync } from "../dist/core/sqlite.js";
+import { planStoreGc } from "../dist/core/store-gc.js";
+import { recordStoreOrigin } from "../dist/core/store-meta.js";
+import { writeWorkspaceText } from "../dist/core/workspace.js";
+import { buildSnapshot } from "../dist/services/snapshot.js";
 
 const SELF = fileURLToPath(import.meta.url);
 const underBun = process.versions.bun !== undefined;
@@ -107,6 +117,62 @@ async function crossProcessRace() {
   }
 }
 
+/** P2-4: planner + snapshot subset under the real runtime.
+ *
+ * Both surfaces are read-mostly and runtime-agnostic by design (filesystem
+ * + the same SQLite driver the sections above already exercised under node),
+ * so the release gate proves them here instead of trusting the bun suite:
+ *  - store-gc plan: an orphan store (dead workdir, old activity stamp) is a
+ *    reclamation candidate with the expected reason, and the plan stays a
+ *    read-only preview;
+ *  - workbench snapshot: a temp store with the managed summary + handbook
+ *    round-trips its manual layer, injection preview and receipt array.
+ */
+async function plannerAndSnapshot() {
+  const dir = mkdtempSync(join(tmpdir(), "memcurio-node-plan-"));
+  try {
+    const base = join(dir, "base");
+    const home = join(dir, "home");
+    mkdirSync(home, { recursive: true });
+    const store = join(base, "dsh", "node000000000001");
+    mkdirSync(store, { recursive: true });
+    openDbSync(join(store, "index.sqlite")).close();
+    recordStoreOrigin(store, join(home, "worktrees", "repo", "gone"), "2020-01-01T00:00:00.000Z");
+    const plan = planStoreGc(
+      base,
+      { retentionDays: 30, trashDays: 30, scope: "dsh-home", dshHomeRoot: home, maxPerRun: 8, emptyStoreHours: 0 },
+      { dryRun: true },
+    );
+    const candidate = plan.candidates.find((entry) => entry.key === "node000000000001");
+    if (candidate === undefined) {
+      throw new Error(`node store-gc plan missed the orphan store (skipped=${JSON.stringify(plan.skipped)})`);
+    }
+    if (!candidate.reasons.includes("workdir-missing")) {
+      throw new Error(`node store-gc plan lost the workdir-missing reason (${candidate.reasons.join(",")})`);
+    }
+
+    ensureLayout(store);
+    writeWorkspaceText(store, "memory_summary.md", "# node summary\n\n- node snapshot fact\n");
+    writeWorkspaceText(store, "MEMORY.md", "# Handbook\n\n- node snapshot handbook fact\n");
+    const snapshot = await buildSnapshot({ root: store });
+    if (snapshot.store?.root !== store) {
+      throw new Error("node snapshot did not report the store root");
+    }
+    const manual = snapshot.entries.find((entry) => entry.kind === "manual" && entry.id === "MEMORY.md");
+    if (!manual?.summary?.includes("node snapshot handbook fact")) {
+      throw new Error("node snapshot dropped the MEMORY.md manual entry");
+    }
+    if (!snapshot.injection?.staticSummary?.includes("node snapshot fact")) {
+      throw new Error("node snapshot dropped the static injection preview");
+    }
+    if (!Array.isArray(snapshot.receipts)) {
+      throw new Error("node snapshot has no write-path receipt array");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const dir = mkdtempSync(join(tmpdir(), "memcurio-node-sqlite-"));
   try {
@@ -150,7 +216,10 @@ async function main() {
   }
 
   await crossProcessRace();
-  console.log(`sqlite smoke ok (${underBun ? "bun" : "node"}) incl. cross-process store open`);
+  await plannerAndSnapshot();
+  console.log(
+    `sqlite smoke ok (${underBun ? "bun" : "node"}) incl. cross-process store open and planner/snapshot subset`,
+  );
 }
 
 if (process.argv[2] === "child") {

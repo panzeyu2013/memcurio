@@ -1,4 +1,5 @@
 import type { ExtractProvider, EvidenceInput } from "./core/extract.js";
+import type { SearchBackendKind } from "./core/search-backend.js";
 import type { LlmChannel } from "./core/channel.js";
 /** Structured log sink shared by the engine and its embedding plugin. */
 export type AdapterLog = (level: "debug" | "info" | "warn" | "error", message: string, extra?: Record<string, unknown>) => void;
@@ -92,6 +93,28 @@ export interface AdapterOptions {
      *  global-scope adapters omit it so one workspace cannot cancel the shared
      *  store's consolidation. */
     consolidatePaused?: () => boolean;
+    /** B5 preview parity: the retrieval backend for the reserved
+     *  {@link MemcurioAdapter.buildDynamicContext} host API. A LIVE accessor (the
+     *  plugin passes the volatile Settings value) so flipping the setting is
+     *  honored without rebuilding the adapter; omitted defaults to the core
+     *  default (lexical). */
+    searchBackend?: () => SearchBackendKind;
+}
+/** Outcome of one MEMORY.md block-table backfill (B3/B4). */
+export interface MemoryBlocksBackfillResult {
+    /** missing: no MEMORY.md; degraded: unreadable-in-full (nothing rebuilt);
+     *  fresh: the content token already matches; rebuilt: tables rewritten. */
+    status: "missing" | "degraded" | "fresh" | "rebuilt";
+    /** sha256 content token of the handbook that is now mirrored. */
+    token?: string;
+    /** Block drafts parsed from the handbook (rebuilt only). */
+    blocks?: number;
+    /** Source edges written (rebuilt only). */
+    sources?: number;
+    /** Blocks whose content changed since the previous backfill. */
+    reinforced?: number;
+    /** Blocks that vanished from the handbook and were soft-deleted. */
+    softDeleted?: number;
 }
 export declare class MemcurioAdapter {
     #private;
@@ -131,6 +154,10 @@ export declare class MemcurioAdapter {
     private paused;
     private readonly pauseWhen;
     private readonly consolidatePaused;
+    /** B5: live retrieval backend accessor for buildDynamicContext (undefined =
+     *  core default). Read on every build, never cached: a volatile Settings
+     *  change must apply to the next retrieval. */
+    private readonly searchBackend;
     constructor(opts?: AdapterOptions);
     state(sessionId: string): SessionState | undefined;
     /** Stop this adapter's autonomous work. Harness adapters call this when the
@@ -189,6 +216,15 @@ export declare class MemcurioAdapter {
     /** Workspace listing with a short TTL so a burst of tool events reuses one
      *  walk; the listing only feeds usage counts and refreshes within 5s. */
     private workspaceFiles;
+    /** A4/R1P2: ONE usage registration per interaction for a set of memory
+     *  workspace rels. MEMORY.md is NOT a stage-1 key: a native read/grep of the
+     *  handbook reuses the Task Group blocks it contains, so it goes through the
+     *  same block→citation resolver core/read.ts uses (per-call block cap) and the
+     *  result is merged into a SINGLE registerMemoryUsage call — the same rollout
+     *  named both directly (a rollout_summaries/ read) and by a block citation
+     *  then counts once per interaction. memory_summary.md stays derived routing
+     *  data and never counts. */
+    private registerReadUsage;
     /** Map a read-path file (or citation-bearing text) to stage-1 usage. Paths
      *  must be absolute workspace paths; text is scanned for rollout_summaries/
      *  citations. A directory read (grep/list on a memory folder) counts every
@@ -282,8 +318,71 @@ export declare class MemcurioAdapter {
      *  test distinguish "merged into the in-flight run" from "lost the workspace
      *  lease downstream". */
     maybeConsolidate(): Promise<void>;
+    /** A1-extra: entry-side retention cleanup. Pruned-but-never-selected
+     *  stage-1 rows are dead weight; without this, a consolidation that never
+     *  succeeds (or never runs) grows stage1_outputs unbounded. Idempotent with
+     *  the same call inside the consolidation commit transaction. Deleted rows
+     *  are returned so their summary artifacts go through the A2 prune outbox
+     *  (archive + ledger) instead of being unlinked directly.
+     *  R2-1: callers MUST gate this behind entryRetentionSafety(); it must never
+     *  run over a store whose crash recovery has not converged. */
+    private pruneEntryRetention;
+    /** R3-S6: the destructive entry-side retention step runs INSIDE the
+     *  workspace write lease, after recovery has converged. Without it the prune
+     *  could delete an artifact/orphan while another process holds the lease
+     *  (e.g. a restore re-checking provenance under it), which contract.md used
+     *  to deny by claiming the entry path was serialized.
+     *
+     *  Deliberately SYNCHRONOUS on the caller's Index connection: the step was
+     *  synchronous before the lease was added, and making it async (an extra
+     *  Index.open + await inside the turn/end event handler) shifted the event
+     *  ordering — a dispose-time pause could land before the retire-time
+     *  extraction drain, turning a routed-provider failure into a paused release
+     *  (plugin-telemetry regression). The lease acquire/prune/release sequence
+     *  never yields, so the caller's ordering is unchanged. */
+    private pruneEntryRetentionWithLease;
+    /**
+     * Content-token driven backfill of the v12 block mirror (memory_blocks +
+     * memory_block_sources). CALLERS ARE THE MOAT: only adoption/bootstrap and
+     * the engine drain invoke this — never `Index.create` and never a search hot
+     * path (an open must not pay for a handbook parse, and a read must never
+     * rebuild tables as a side effect; that was the review's explicit condition).
+     *
+     * Guards:
+     * - MEMORY.md is read LENIENTLY. Missing means "nothing to mirror"; a
+     *   TRUNCATED read means the middle of the file is unknown, so the mirror is
+     *   NOT rebuilt from partial content (that would soft-delete live blocks and
+     *   drop their citation protection). The skip is audited once per size.
+     * - The sha256 content token (memory_blocks_content_hash) makes the steady
+     *   path a single read + compare.
+     * - A handbook edit is picked up by the next boot/drain, exactly the
+     *   "rebuild on the next boot after MEMORY.md changed" requirement.
+     */
+    private syncMemoryBlocksWithIndex;
+    /** Public backfill entry point for the plugin's adoption/bootstrap and
+     *  dormant-sweep hooks. Opens its own connection; the drain path reuses the
+     *  connection it already holds via the private variant. */
+    syncMemoryBlocks(options?: {
+        reason?: string;
+    }): Promise<MemoryBlocksBackfillResult>;
+    /** R2-1: the entry-side retention prune may only run on a recovered store.
+     *  A pending generation's ROLLBACK side may still cite evidence the prune
+     *  would delete; the recovery then restores the citation to a file that is
+     *  already gone and every later model-backed consolidation fails
+     *  deterministically on provenance validation (round-2 review P1-1).
+     *  Recovery runs first (under its own workspace lease); only a store that is
+     *  clean afterwards may be pruned. pending/skipped/error means "unknown",
+     *  never "safe": the destructive step is skipped this pass and the rest of
+     *  the pipeline still runs — runConsolidation's own recovery then parks the
+     *  store as blocked(recovery) exactly as before. */
+    private entryRetentionSafety;
     private runMaybeConsolidate;
     buildStaticContext(workdir: string, budgetTokens?: number): Promise<string>;
+    /** P2-3: write ONE bounded audit row naming the degraded static-context
+     *  phase and a sanitized failure category, at most once per cooldown. Never
+     *  throws: the read-only store that caused the degradation is also the store
+     *  that cannot record it. */
+    private recordStaticContextDegraded;
     /** Reserved engine API (v2.1): the plugin no longer injects per-turn hits;
      *  kept for host integrations and the workbench's manual simulator. */
     buildDynamicContext(workdir: string, query: string, budgetTokens?: number): Promise<string>;
@@ -292,8 +391,6 @@ export declare class MemcurioAdapter {
      *  matches" in the audit tail. Reserved engine API (v2.1): the plugin no
      *  longer runs a per-turn retrieval, so only host integrations call this. */
     recordDynamicMiss(workdir: string, query: string): Promise<void>;
-    buildCompactionContext(sessionId: string, workdir: string): Promise<string>;
-    buildReplacePrompt(sessionId: string, context: string): string;
     private addEvidence;
     private snapshotFor;
     private enqueueSnapshot;

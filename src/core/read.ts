@@ -2,9 +2,12 @@ import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import type { Dirent } from "node:fs";
 import { join, relative } from "node:path";
 
+import { auditRecoveryDegrade } from "./generation.js";
+import { isReadFaceRecoveryPending } from "./inject.js";
+import { readLenientLineWindow } from "./lenient.js";
 import { memoryWorkspace } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
-import { registerMemoryUsage } from "./search.js";
+import { registerMemoryUsage, resolveMemoryUsage, usageRefsOfPlan } from "./search.js";
 import { MAX_WORKSPACE_FILE_BYTES } from "./workspace.js";
 import { estimateTokens } from "./budget.js";
 
@@ -12,6 +15,10 @@ import { estimateTokens } from "./budget.js";
 // default read tokens (ext/memories/src/lib.rs).
 const MAX_LIST_RESULTS = 2_000;
 const DEFAULT_READ_MAX_TOKENS = 20_000;
+/** Safe placeholder returned instead of file content while a crash-interrupted
+ * generation is being recovered: a half-applied file must never reach the
+ * model (read-face degradation, review P1-1). */
+const RECOVERY_PENDING_READ = "(memcurio memory is temporarily unavailable: crash recovery is pending)";
 
 export interface MemoryListEntry {
   path: string;
@@ -23,6 +30,10 @@ export interface MemoryListResult {
   entries: MemoryListEntry[];
   nextCursor?: string;
   truncated: boolean;
+  /** Crash recovery is pending: the listing is still served (names are not
+   *  memory content), but the caller must not treat it as a healthy store
+   *  (review R2-P3). */
+  degraded?: boolean;
 }
 
 export interface MemoryReadResult {
@@ -34,6 +45,13 @@ export interface MemoryReadResult {
    *  Equal to `startLineNumber` only when the first returned line alone exceeds
    *  `maxTokens` (retry with a larger cap). */
   nextLineOffset?: number;
+  /** The content was WITHHELD by the injection scan: `content` is a
+   *  placeholder, never real memory. Callers that count reuse (usage)
+   *  telemetry must not count this read. */
+  blocked?: boolean;
+  /** Crash recovery is pending and `content` is a degradation placeholder, not
+   *  file content. Usage telemetry must not count this read either. */
+  degraded?: boolean;
 }
 
 /** Resolve a workspace-relative memory path the codex way: no parent/root
@@ -87,6 +105,14 @@ export async function listMemory(
 ): Promise<MemoryListResult> {
   const maxResults = Math.min(opts.maxResults ?? MAX_LIST_RESULTS, MAX_LIST_RESULTS);
   const rel = opts.path ?? "";
+  // R2-P3: the read face degrades on a pending recovery, list did not even look
+  // at the marker. Keep serving names (no half-applied CONTENT leaks through a
+  // directory listing) but flag it and audit the degradation once per face.
+  // C7 P2-3: the verdict is the shared read-face predicate (marker OR durable
+  // manifest/conflict scan), so a manifest-only crash window is flagged here
+  // exactly like injection/search/read/context.
+  const degraded = isReadFaceRecoveryPending(root);
+  if (degraded) auditRecoveryDegrade(root, "list");
   const resolved = resolveStrictPath(root, rel);
   const meta = lstatSync(resolved);
 
@@ -130,6 +156,7 @@ export async function listMemory(
     entries: page,
     nextCursor: truncated ? String(endIndex) : undefined,
     truncated,
+    ...(degraded ? { degraded: true } : {}),
   };
 }
 
@@ -153,24 +180,48 @@ export async function readMemory(
   if (opts.maxLines === 0) {
     throw new Error("max_lines must be >= 1 when provided");
   }
+  if (isReadFaceRecoveryPending(root)) {
+    auditRecoveryDegrade(root, "read");
+    return {
+      path: opts.path,
+      startLineNumber: Math.max(1, opts.lineOffset ?? 1),
+      content: RECOVERY_PENDING_READ,
+      truncated: true,
+      degraded: true,
+    };
+  }
   const resolved = resolveStrictPath(root, opts.path);
   const meta = lstatSync(resolved);
   if (!meta.isFile()) {
     throw new Error(`memory path is not a file: ${JSON.stringify(opts.path)}`);
   }
-  if (meta.size > MAX_WORKSPACE_FILE_BYTES) {
-    throw new Error(`memory file exceeds ${MAX_WORKSPACE_FILE_BYTES} byte limit`);
-  }
-  const raw = readFileSync(resolved, "utf-8");
-  const lines = raw.split("\n");
   const start = Math.max(1, opts.lineOffset ?? 1);
-  if (start > lines.length) {
-    throw new Error(`line offset ${start} exceeds file length`);
+  let content: string;
+  let truncated: boolean;
+  if (meta.size > MAX_WORKSPACE_FILE_BYTES) {
+    // A6: a hand-edited >1 MiB file must not wedge the read face. Stream a
+    // bounded line window out of it (the same line semantics as the small-file
+    // path) instead of throwing on every read.
+    const window = readLenientLineWindow(root, opts.path, {
+      startLine: start,
+      ...(opts.maxLines === undefined ? {} : { maxLines: opts.maxLines }),
+    });
+    if (window.totalLines > 0 && start > window.totalLines) {
+      throw new Error(`line offset ${start} exceeds file length`);
+    }
+    content = window.lines.join("\n");
+    truncated = window.truncated;
+  } else {
+    const raw = readFileSync(resolved, "utf-8");
+    const lines = raw.split("\n");
+    if (start > lines.length) {
+      throw new Error(`line offset ${start} exceeds file length`);
+    }
+    let end = opts.maxLines === undefined ? lines.length : start - 1 + Math.max(1, opts.maxLines);
+    end = Math.min(end, lines.length);
+    content = lines.slice(start - 1, end).join("\n");
+    truncated = end < lines.length;
   }
-  let end = opts.maxLines === undefined ? lines.length : start - 1 + Math.max(1, opts.maxLines);
-  end = Math.min(end, lines.length);
-  let content = lines.slice(start - 1, end).join("\n");
-  let truncated = end < lines.length;
 
   const maxTokens = (opts.maxTokens ?? 0) > 0 ? opts.maxTokens ?? 0 : DEFAULT_READ_MAX_TOKENS;
   const contentLines = content.split("\n");
@@ -223,13 +274,27 @@ export async function readMemory(
   // Usage counts a genuine memory REUSE: a read whose content the injection
   // scan blocks never reaches the model, so it must not inflate telemetry.
   // UI previews opt out explicitly (trackUsage:false).
+  //
+  // A4: a MEMORY.md read is real reuse of the Task Group blocks its returned
+  // line range falls into, so it counts those blocks' cited rollout summaries;
+  // a rollout summary read counts itself; the derived memory_summary.md never
+  // counts. Without this mapping MEMORY.md reads were invisible to the
+  // selection window and their sources aged out unused.
   if (
     verdict.safe &&
-    rel.startsWith("rollout_summaries/") &&
+    content !== "" &&
+    (rel === "MEMORY.md" || rel.startsWith("rollout_summaries/")) &&
     opts.trackUsage !== false &&
     opts.isPaused?.() !== true
   ) {
-    await registerMemoryUsage(root, [rel], { isPaused: opts.isPaused });
+    const returnedLines = content.split("\n").length;
+    const plan = resolveMemoryUsage(root, [
+      { rel, line: start, lineEnd: start + Math.max(0, returnedLines - 1) },
+    ]);
+    const refs = usageRefsOfPlan(plan);
+    if (refs.length > 0) {
+      await registerMemoryUsage(root, refs, { isPaused: opts.isPaused });
+    }
   }
   if (!verdict.safe) {
     return {
@@ -237,6 +302,7 @@ export async function readMemory(
       startLineNumber: start,
       content: "(memcurio memory read blocked by injection scan)",
       truncated: true,
+      blocked: true,
     };
   }
   return {

@@ -16,8 +16,10 @@ import { basename } from "node:path";
 
 import { DEFAULT_CONFIG, loadConfig, pipelineConfig } from "../core/config.js";
 import { AUTO_CONSOLIDATE_COOLDOWN_MS } from "../engine.js";
-import type { ReadResult } from "./memory.js";
-import { list as memoryList, read as memoryRead } from "./memory.js";
+import type { AdHocNotesUsage } from "../core/adhoc.js";
+import type { CapacityStatus, ReadResult } from "./memory.js";
+import { list as memoryList, read as memoryRead, recoveryStatus, status as memoryStatus } from "./memory.js";
+import type { RecoveryStatus } from "./memory.js";
 import { staticParts } from "./inject.js";
 import { listStores } from "./context.js";
 import { list as usageList } from "./usage.js";
@@ -95,7 +97,30 @@ export interface WorkbenchSnapshot {
   injection: SnapshotInjection;
   entries: SnapshotEntry[];
   queue: Awaited<ReturnType<typeof queueList>>;
-  consolidation: (Awaited<ReturnType<typeof consolidationMeta>> & { candidateRolloutIds?: string[] }) | null;
+  /** Automatic-consolidation radar; `blocked`/`deferredNotes` surface a store
+   *  that cannot converge (capacity parked or a remember deferred) instead of
+   *  leaving it visible only in the audit tail (review R2-3). */
+  consolidation:
+    | (Awaited<ReturnType<typeof consolidationMeta>> & {
+        candidateRolloutIds?: string[];
+        blocked?: boolean;
+        deferredNotes?: number;
+        repairHint?: string;
+      })
+    | null;
+  /** A12/A13 handbook capacity (same measurement the model-facing
+   *  memory_status tool reports). Absent when the workspace cannot be
+   *  measured; readers never refuse on these numbers (the write gates do). */
+  capacity?: CapacityStatus;
+  /** R3-S2/R3-D8: the notes-directory hard quota, projected from the same
+   *  measurement the model-facing status reports (files/bytes/max/overQuota).
+   *  Absent only when the store's state face could not be measured at all. */
+  notesQuota?: AdHocNotesUsage;
+  /** R4C-3: crash-recovery projection (marker + leftover manifests/conflicts).
+   *  Always present: it is measured from the filesystem, so even an unopenable
+   *  database still reports whether reads must degrade. The client renders an
+   *  empty injection as "recovering" instead of "no memory". */
+  recovery: RecoveryStatus;
   usage: SnapshotUsage;
   receipts: SnapshotReceipt[];
   settings: SnapshotSettings;
@@ -181,9 +206,12 @@ export async function buildSnapshot(options: BuildSnapshotOptions): Promise<Work
   const isolated = options.isolated ?? label === undefined; // no-cwd degradation
   const workspaceKey = label ?? basename(root);
 
-  const [queue, consolidation, usageRows, auditRows, stores, listing, rolloutListing, parts] = await Promise.all([
+  const [queue, consolidation, memoryStatusFace, usageRows, auditRows, stores, listing, rolloutListing, parts] =
+    await Promise.all([
     queueList(root).catch(() => ({ counts: { pending: 0, processing: 0, blocked: 0, dead: 0 }, jobs: [] })),
     consolidationMeta(root).catch(() => null),
+    // R2-3: one measurement source for both hosts (see services/memory.status).
+    memoryStatus(root).catch(() => undefined),
     usageList(root).catch(() => []),
     auditList(root, { limit: 60 }).catch(() => []),
     baseRoot ? listStores(baseRoot) : [],
@@ -296,7 +324,22 @@ export async function buildSnapshot(options: BuildSnapshotOptions): Promise<Work
     },
     entries,
     queue,
-    consolidation: consolidation ? { ...consolidation, candidateRolloutIds } : null,
+    consolidation: consolidation
+      ? {
+          ...consolidation,
+          candidateRolloutIds,
+          blocked: memoryStatusFace?.consolidation.blocked ?? false,
+          deferredNotes: memoryStatusFace?.consolidation.deferredNotes ?? 0,
+          ...(memoryStatusFace?.consolidation.repairHint === undefined
+            ? {}
+            : { repairHint: memoryStatusFace.consolidation.repairHint }),
+        }
+      : null,
+    ...(memoryStatusFace === undefined ? {} : { capacity: memoryStatusFace.capacity }),
+    ...(memoryStatusFace === undefined ? {} : { notesQuota: memoryStatusFace.notesQuota }),
+    // R4C-3: same projection the status face reports; recompute only when the
+    // state face could not be measured (the filesystem-level marker still can).
+    recovery: memoryStatusFace?.recovery ?? recoveryStatus(root),
     usage,
     receipts: auditRows.map((row, index) => {
       const failedAction = /(?:^|[._])(failed|rejected|skip)/.test(row.action) || /error|failed/i.test(row.detail);

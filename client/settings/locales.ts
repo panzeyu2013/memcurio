@@ -58,6 +58,22 @@ export const en = {
   toolsHint: "Let the model read and write memory. When off, the model has no memory tools; stored memories and injection are unaffected.",
   toolsRestart: "Takes effect after restart",
 
+  writeApprovalLabel: "Memory write approval",
+  writeApprovalHint: "When the model may ask before writing memory. Destructive writes (forget/update) stay blocked without an approval channel; additive remember writes still proceed.",
+  writeApprovalOff: "Never ask",
+  writeApprovalOnce: "Once per window",
+  writeApprovalAlways: "Every write",
+
+  subagentExtractionLabel: "Subagent in memory",
+  subagentExtractionHint: "Whether a subagent session's conversation feeds memory extraction. Injection and the memory tools are unaffected.",
+  subagentKeep: "Keep subagent evidence",
+  subagentSkip: "Skip subagent evidence",
+
+  searchBackendLabel: "Memory search backend",
+  searchBackendHint: "Lexical scans the memory files directly (the default). The full-text index is faster on large stores but can miss mid-word matches; it falls back to the lexical scan when the index is unavailable.",
+  searchBackendLexical: "Lexical scan",
+  searchBackendFts5: "Full-text index",
+
   overridden: "Changed",
   defaultIs: "Default: {value}",
   reset: "Reset to default",
@@ -174,6 +190,22 @@ export const zh = {
   toolsLabel: "注册记忆工具",
   toolsHint: "允许模型读写记忆。关闭后模型没有记忆工具；已存记忆和注入不受影响。",
   toolsRestart: "重启后生效",
+
+  writeApprovalLabel: "记忆写入审批",
+  writeApprovalHint: "模型写记忆前是否征求同意。破坏性写入（遗忘/更新）在没有审批通道时始终被拒绝；追加式 remember 仍会写入。",
+  writeApprovalOff: "从不询问",
+  writeApprovalOnce: "每个上下文窗口一次",
+  writeApprovalAlways: "每次写入都询问",
+
+  subagentExtractionLabel: "子会话记忆",
+  subagentExtractionHint: "子会话对话是否进入记忆抽取。注入与记忆工具不受影响。",
+  subagentKeep: "保留子会话证据",
+  subagentSkip: "跳过子会话证据",
+
+  searchBackendLabel: "记忆检索后端",
+  searchBackendHint: "词法扫描直接扫描记忆文件（默认）。全文索引在大存储上更快，但可能漏掉部分词中子串；索引不可用时自动回退到词法扫描。",
+  searchBackendLexical: "词法扫描",
+  searchBackendFts5: "全文索引",
 
   overridden: "已修改",
   defaultIs: "默认：{value}",

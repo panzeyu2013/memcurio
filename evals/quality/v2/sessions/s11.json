@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s11",
+  "topic": "final-gate",
+  "source": {
+    "sha256": "761168ad183187586fb4ea417a4ef9fe88ce0a004b6ca5de6e68334afd6be745",
+    "bytes": 635303,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-27T16:30:56.805Z"
+  },
+  "stats": {
+    "userTurns": 6,
+    "assistantTurns": 1,
+    "injectedTurnsDropped": 5,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 29
+  },
+  "lines": [
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "Verdict: PASS（无 P0/P1）· Release gate：可进入 0.0.15 发布准备",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "仓库 fix/remediation-track-a · HEAD 9cc20ad926fc1a7976fdee56cba0b156640c5089 · 工作树干净。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "方法：git archive HEAD → .scratch/reviews/round3/r3-final-gate/{pristine,isolated} 隔离副本 + symlink node_modules",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "隔离构建后 diff -rq pristine/dist isolated/dist、diff -rq pristine/lib isolated/lib → 零差异（build 后、pack:check 重建后再各验一次均 0）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "真实仓库 git diff --exit-code -- dist/ lib/ rc=0；git status --short 空；git status --porcelain --ignored=no | wc -l = 0；git ls-files --others --exclude-standard 空。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "未本地验证：release.yml:115-120 / ci.yml 的 compat matrix（需网络+pnpm+boot rc.5/alpha.2 宿主）——本地不可跑，依赖 CI；nightly 的 live-judge 用确定性 harness 替代（已跑）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "R2-1 engine.ts:1417-1438 entryRetentionSafety + :1460/:1482 门控；用例 “the engine recovers the pending generation before pruning its rollback evidence” pass。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "独立复跑 round2 probe1：recovery.generations|pre-prune|…rollback、B 行/文件/citation 保留、DANGLING CITATION: false、后续 LLM 整合 OK。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "R2-2 api.ts:254-266（lease 内）+ scripts/memcurio-restore.ts conflicts list|resolve；tests/operator-cli.test.ts 8 test 全 pass（mixed bundle 收敛、非法方向 exit1、usage exit2）",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "R2-3 api.ts:174-238 输出 capacity / notes.deferred / consolidation.blocked|deferredNotes / repairHint；plugin-tools.test.ts:149-152 断言。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "failure",
+      "text": "R2-4 基本 contract(+452)/architecture(+104)/operations(+45)/settings/README/README.en/CHANGELOG[Unreleased] 已同步；残留 3 处字样为 P2（§5）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "R2-5 consolidate.ts:2900/3345、purge.ts:257 留档；“history production writers (R2-5)” 3 test pass（坏整合可回退、purge 快照、no-op 不留档）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "R2-6 settings.ts:191-192 + 面板 advanced；settings-advanced.test.ts 6 test pass（原子 Save/unset 语义）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "R2-7 consolidate.ts:2029-2082（drop/rescue）+ :3264 审计；“R2-7 stale citation degradation” 2 test pass。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "R1 抽查：T1 SIGKILL（recovery-crash）、R1R-4 符号链接拒绝、R1P-2/3/4/5（subagent/degraded/oversized 用例）全 pass。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "独立复跑 round2 probe3/4：注入闩 step2=1、BUG…false；search degraded:true、cite counted:0 usage:0。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "一致：contract:20↔restore.ts:64（环 5）；contract:61↔db.ts:104-118+1684（v11、prune 两表）；contract:366↔api.ts:112-131；contract:402↔api.ts:224-232",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "failure",
+      "text": "P2-1 operations.md:285 段尾仍写 “the matrix samples only rc.3”，与 compat-hosts.ts:5、operations.md:104/311 两线矩阵矛盾（R2-4 残留）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "P2-2 docs/ui.md:277 “当前宿主线 0.2.2-rc.3”、docs/README.md:13 settings 描述仍 rc.3；实际 devDeps=0.2.3-alpha.2（package.json:127-151）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "P2-3 contract.md:900 “28 核约 15s” vs 实测 2.56s（74 files/28 核）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "P2-4 contract.md:397/401 称 repairHint 仅 MEMORY.md；capacity.ts:279 对任意超硬对象生成，engine.ts:1872-1881 持久化。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "P2-5 新运维 CLI 不在发布产物：package.json:28-34 与 pack-check.ts:64 排除 scripts//src/，operations.md:215-227 却称“仓库/包源码”并给命令 → tarball 安装（operations.md:21-29 唯一发布形态）跑不了。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "P2-6 contract.md:360-411 的 api 导出清单漏 integrationStoreGcPlan/Audit/Restore（src/api.ts:329/342/351，docs 无记载）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "P2-8 R2-3 的 snapshot 半边无断言/无消费者：snapshot.ts:99-112/320-327 新增 capacity/blocked/deferredNotes，tests/snapshot.test.ts 未断言、client/ 无渲染（transport-only）。",
+      "redacted": false
+    }
+  ]
+}

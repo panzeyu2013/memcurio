@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "workspaceLabel": "dsh-chamber-memcurio",
+  "capturedAt": "2026-11-28",
+  "sessions": [
+    {
+      "alias": "s01",
+      "topic": "upstream-rc5-audit",
+      "title": "DSH 0.2.2-rc.3 to rc.5 upstream audit (pin/lock/docs only)",
+      "sha256": "cf04ff8aa94ba1aa1f9072000dfc0a94cbdfe44b4c1963b0fc6dd81f4ed35fae",
+      "bytes": 365964
+    },
+    {
+      "alias": "s02",
+      "topic": "upstream-alpha-audit",
+      "title": "DSH 0.2.3-alpha.2 forward-looking audit (observe, do not follow)",
+      "sha256": "3181effd589ed0c075c4037a719acadce5cd0a1c3f3a751f56b11e986da4d0f0",
+      "bytes": 437488
+    },
+    {
+      "alias": "s03",
+      "topic": "prime-memory-competitor",
+      "title": "dsh-prime-memory competitor analysis (L0-L3 layering, FTS5)",
+      "sha256": "a89695290d3d3100e7858039f66a7b5c3d3eda6f116e4ea463e7965b898e7887",
+      "bytes": 588828
+    },
+    {
+      "alias": "s04",
+      "topic": "memory-market-research",
+      "title": "AI-agent memory product market research (service vs file-based)",
+      "sha256": "f2bf79e711e554d421623aa41898ad584eeb5593dbc3db8cdf2a1aaad428d4b2",
+      "bytes": 412712
+    },
+    {
+      "alias": "s05",
+      "topic": "rollback-scope",
+      "title": "failure-zero-commit scope boundary (WAL, files, resources)",
+      "sha256": "de8876ac78979073c4fc4024b0d2c27e52b87036ce8c0ff563396da4fdfa7a3d",
+      "bytes": 416862
+    },
+    {
+      "alias": "s06",
+      "topic": "retention-prune-root-cause",
+      "title": "retention/prune P0-2 root cause under planConsolidation",
+      "sha256": "b81655601122eed493bd85fd42e022244860ddd16275c4b1a315074ea2bf5e6d",
+      "bytes": 736677
+    },
+    {
+      "alias": "s07",
+      "topic": "fts5-feasibility",
+      "title": "FTS5 + CJK retrieval feasibility probe (unicode61/trigram/bigram)",
+      "sha256": "a702a0eb39f0aa8415025e86e06a2f30e2d70fbcbfda2615592b62c7e8223272",
+      "bytes": 766042
+    },
+    {
+      "alias": "s08",
+      "topic": "roadmap-redteam",
+      "title": "remediation roadmap red-team executable/security review",
+      "sha256": "9c7cb824d6e0d6ae68cce695c73cae8c90f12f2d8a24bda3a4eaf81c95e0273b",
+      "bytes": 423814
+    },
+    {
+      "alias": "s09",
+      "topic": "eval-harness-v1",
+      "title": "B1 deterministic eval harness v1 (synthetic fixtures, 110 queries/40 facts)",
+      "sha256": "e9df3634f266753475580fe1e3d634c935107ba09462f296bdf51097c189b6b3",
+      "bytes": 1191692
+    },
+    {
+      "alias": "s10",
+      "topic": "recovery-review",
+      "title": "recovery/durability round-1 read-only review (S1/S3/S4/S5, 4 P1)",
+      "sha256": "e87cd5cdc6a0752ad10bfa7624b3af2b77dd90a51dc877c49d3dbb33ff333df1",
+      "bytes": 766127
+    },
+    {
+      "alias": "s11",
+      "topic": "final-gate",
+      "title": "R3 final gate (HEAD 9cc20ad, 1209 tests, release PASS)",
+      "sha256": "761168ad183187586fb4ea417a4ef9fe88ce0a004b6ca5de6e68334afd6be745",
+      "bytes": 635303
+    },
+    {
+      "alias": "s12",
+      "topic": "r3-core-fix",
+      "title": "R3 core/security/optimality fixes (1239 pass / 1 fail, lib/client pending)",
+      "sha256": "515fcc834dfad27a51d46a6af27b05483a96306dfb61db2572733c558fe10767",
+      "bytes": 1165306
+    }
+  ]
+}

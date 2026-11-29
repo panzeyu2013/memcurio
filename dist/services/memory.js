@@ -8,16 +8,186 @@
  * move the model-reuse window; the plugin's model-facing memory_* tools
  * keep the counting behavior through api.integration*.
  */
+import { constants as fsConstants, accessSync, lstatSync } from "node:fs";
+import { resolve } from "node:path";
 import { Index } from "../core/db.js";
+import { ADHOC_HARD_BYTES, ADHOC_SOFT_BYTES, GROUP_COUNT_HARD, GROUP_COUNT_SOFT, GROUP_HARD_BYTES, GROUP_SOFT_BYTES, MEMORY_HARD_BYTES, MEMORY_SOFT_BYTES, measureMemoryCapacity, } from "../core/capacity.js";
+import { adHocNotesUsage } from "../core/adhoc.js";
+import { ADHOC_GROUP } from "../core/consolidate.js";
+import { hasPendingRecovery, inspectConflictBundles, isRecoveryPending, readRecoveryPending, } from "../core/generation.js";
+import { readLenientText } from "../core/lenient.js";
 import { indexDb } from "../core/paths.js";
 import { listMemory, readMemory } from "../core/read.js";
 import { searchMemory } from "../core/search.js";
+/** Measure the recovery face without opening the database: the marker is one
+ *  stat, the manifest/conflict scans are directory reads. The caller supplies
+ *  the DB-side generation marker when it has an open index (status face);
+ *  a missing one degrades to seq 0 instead of dropping the field, so the shape
+ *  stays identical across faces. Never throws: an unreadable recovery state is
+ *  "unknown", and unknown reads as degraded. */
+export function recoveryStatus(root, generation = { seq: 0 }) {
+    let pending = null;
+    try {
+        if (isRecoveryPending(root)) {
+            pending = readRecoveryPending(root) ?? { stage: "unknown" };
+        }
+    }
+    catch {
+        pending = { stage: "unknown" };
+    }
+    let conflicts = [];
+    let degraded = pending !== null;
+    try {
+        conflicts = inspectConflictBundles(root);
+        degraded = degraded || hasPendingRecovery(root);
+    }
+    catch {
+        degraded = true;
+    }
+    return { pending, degraded, generation, conflicts };
+}
+/** Access probe used by `status` and by `api.integrationStatus`. Never throws:
+ *  an unreadable store is a degraded state, not a reason to break the caller. */
+export function probeStoreAccess(root) {
+    const abs = resolve(root);
+    let stat;
+    try {
+        stat = lstatSync(abs);
+    }
+    catch (err) {
+        if (err.code === "ENOENT") {
+            return { root: abs, exists: false, readable: true, writable: true, readOnly: false, degraded: false };
+        }
+        return {
+            root: abs,
+            exists: true,
+            readable: false,
+            writable: false,
+            readOnly: true,
+            degraded: true,
+            reason: `store root is unreadable: ${String(err)}`,
+        };
+    }
+    if (!stat.isDirectory()) {
+        return {
+            root: abs,
+            exists: true,
+            readable: false,
+            writable: false,
+            readOnly: true,
+            degraded: true,
+            reason: "store root is not a directory",
+        };
+    }
+    const readable = canAccess(abs, fsConstants.R_OK);
+    const dbPath = indexDb(abs);
+    let writable = canAccess(abs, fsConstants.W_OK);
+    if (writable) {
+        try {
+            const dbStat = lstatSync(dbPath);
+            if (!dbStat.isFile()) {
+                return {
+                    root: abs,
+                    exists: true,
+                    readable,
+                    writable: false,
+                    readOnly: false,
+                    degraded: true,
+                    reason: "index.sqlite is not a regular file",
+                };
+            }
+            writable = canAccess(dbPath, fsConstants.W_OK);
+        }
+        catch (err) {
+            if (err.code !== "ENOENT") {
+                return {
+                    root: abs,
+                    exists: true,
+                    readable,
+                    writable: false,
+                    readOnly: false,
+                    degraded: true,
+                    reason: `store database is unreadable: ${String(err)}`,
+                };
+            }
+        }
+    }
+    return { root: abs, exists: true, readable, writable, readOnly: !writable, degraded: !readable };
+}
+function canAccess(path, mode) {
+    try {
+        accessSync(path, mode);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/** One predicate for "this note still needs consolidation" (B7/R3-S2): never
+ *  applied AND not tombstoned. All service faces (status counts, snapshot,
+ *  plugin GC) share this so a revoked note is never counted as pending work by
+ *  one surface and skipped by another. */
+export function isPendingNote(note) {
+    return !note.applied && (note.revokedAt ?? null) === null;
+}
+/** Measure MEMORY.md for the state surface. An unreadable (e.g. oversized)
+ *  handbook is measured leniently and flagged, never silently reported as 0
+ *  bytes (an oversized handbook used to look like an empty store). */
+function capacityStatus(root) {
+    let memory = "";
+    let unreadable = false;
+    let declaredBytes = 0;
+    try {
+        const read = readLenientText(root, "MEMORY.md");
+        memory = read.text;
+        unreadable = read.truncated;
+        declaredBytes = read.bytes;
+    }
+    catch {
+        // Exists but no reader can serve it (directory/permission): report the
+        // capacity numbers as unknown-but-flagged rather than failing status.
+        unreadable = true;
+    }
+    const measured = measureMemoryCapacity(memory, "", { adhocHeader: ADHOC_GROUP });
+    // A truncated lenient read only saw head+tail; the on-disk size is the real
+    // byte count and is what the hard gate compares against.
+    const bytes = unreadable ? declaredBytes : measured.bytes;
+    const adhoc = measured.parse.groups.find((group) => group.adhoc);
+    const adhocBytes = adhoc?.bytes ?? 0;
+    return {
+        bytes,
+        softBytes: MEMORY_SOFT_BYTES,
+        hardBytes: MEMORY_HARD_BYTES,
+        groups: measured.groups,
+        groupSoftBytes: GROUP_SOFT_BYTES,
+        groupHardBytes: GROUP_HARD_BYTES,
+        groupCountSoft: GROUP_COUNT_SOFT,
+        groupCountHard: GROUP_COUNT_HARD,
+        overSoft: measured.soft.length > 0,
+        overHard: bytes > MEMORY_HARD_BYTES,
+        softWarnings: measured.soft,
+        adhocBytes,
+        adhocSoftBytes: ADHOC_SOFT_BYTES,
+        adhocHardBytes: ADHOC_HARD_BYTES,
+        adhocOverHard: adhocBytes > ADHOC_HARD_BYTES,
+        unreadable,
+    };
+}
 const MAX_HIT_CHARS = 500;
 /** Search the memory workspace (redacted, injection-filtered, 500-char
  *  truncated hits). Workbench previews opt out of usage telemetry
- *  (trackUsage:false) — only model-driven reuse should move the window. */
-export async function search(root, query, topK = 10) {
-    const result = await searchMemory(root, query, topK, { trackUsage: false });
+ *  (trackUsage:false) — only model-driven reuse should move the window.
+ *
+ *  B5 preview parity: the optional `backend` is forwarded to the core search
+ *  so a workbench preview can show the SAME retrieval path the live setting
+ *  selects (a preview that silently stayed lexical would disagree with the
+ *  model's memory_search after switching to fts5). Omitted means the core
+ *  default (lexical), so existing callers are unchanged. */
+export async function search(root, query, topK = 10, options = {}) {
+    const result = await searchMemory(root, query, topK, {
+        trackUsage: false,
+        ...(options.backend === undefined ? {} : { backend: options.backend }),
+    });
     return {
         hits: result.hits.map((hit) => ({
             rel: hit.rel,
@@ -26,6 +196,10 @@ export async function search(root, query, topK = 10) {
             score: hit.score,
         })),
         blocked: result.blocked,
+        // R4C-3: surface the degradation instead of returning an empty result that
+        // the workbench renders as "no matches".
+        degraded: result.degraded === true,
+        truncated: result.truncated === true,
     };
 }
 export function list(root, options) {
@@ -35,13 +209,54 @@ export function list(root, options) {
 export async function read(root, options) {
     return readMemory(root, { ...options, trackUsage: false });
 }
-/** Status counts for the state face (stage/notes/extraction/audit). */
+/** The filesystem half of the state face (capacity, notes quota, access) is
+ *  still measurable on a store whose database cannot be opened; the SQLite half
+ *  reports zeroes and `degraded: true` instead of failing the whole status. */
+function degradedStatus(root, access) {
+    return {
+        root,
+        stage1: { pending: 0, selected: 0, deleted: 0 },
+        notes: { total: 0, pending: 0, deferred: 0 },
+        extraction: { pending: 0, processing: 0, blocked: 0, dead: 0 },
+        auditCount: 0,
+        capacity: capacityStatus(root),
+        consolidation: { blocked: false, deferredNotes: 0 },
+        notesQuota: adHocNotesUsage(root),
+        store: access,
+        recovery: recoveryStatus(root),
+        degraded: true,
+    };
+}
+/** Status counts for the state face (stage/notes/extraction/audit).
+ *
+ *  Fail-soft (R2-P5): a read-only or structurally broken store must answer
+ *  `degraded: true` with the filesystem-measurable fields intact instead of
+ *  throwing out of the workbench snapshot and the model-facing status tool. */
 export async function status(root) {
-    const index = await Index.create(indexDb(root));
+    const access = probeStoreAccess(root);
+    if (!access.readable || access.degraded) {
+        return degradedStatus(root, access);
+    }
+    let index;
+    try {
+        index = await Index.create(indexDb(root));
+    }
+    catch (err) {
+        return degradedStatus(root, {
+            ...access,
+            degraded: true,
+            reason: `store database is unavailable: ${String(err)}`,
+        });
+    }
     try {
         const stage1 = index.stageList();
         const notes = index.noteList();
         const jobs = index.extractionList();
+        const deferredNotes = Number.parseInt(index.metaGet("consolidation_deferred_notes") ?? "0", 10);
+        const kind = index.metaGet("consolidation_auto_kind");
+        const retryAt = index.metaGet("consolidation_auto_retry_at");
+        const repairHint = index.metaGet("consolidation_capacity_repair_hint");
+        const deferred = Number.isFinite(deferredNotes) && deferredNotes > 0 ? deferredNotes : 0;
         return {
             root,
             stage1: {
@@ -49,7 +264,11 @@ export async function status(root) {
                 selected: stage1.filter((row) => row.status === "selected").length,
                 deleted: stage1.filter((row) => row.status === "deleted").length,
             },
-            notes: { total: notes.length, pending: notes.filter((note) => !note.applied).length },
+            notes: {
+                total: notes.length,
+                pending: notes.filter(isPendingNote).length,
+                deferred,
+            },
             extraction: {
                 pending: jobs.filter((job) => job.status === "pending").length,
                 processing: jobs.filter((job) => job.status === "processing").length,
@@ -57,6 +276,18 @@ export async function status(root) {
                 dead: jobs.filter((job) => job.status === "dead").length,
             },
             auditCount: index.auditCount(),
+            capacity: capacityStatus(root),
+            consolidation: {
+                ...(kind !== undefined ? { kind } : {}),
+                blocked: kind === "capacity" || kind === "recovery",
+                ...(retryAt !== undefined ? { retryAt } : {}),
+                ...(kind === "capacity" && repairHint !== undefined ? { repairHint } : {}),
+                deferredNotes: deferred,
+            },
+            notesQuota: adHocNotesUsage(root),
+            store: access,
+            recovery: recoveryStatus(root, index.consolidationGeneration()),
+            degraded: false,
         };
     }
     finally {

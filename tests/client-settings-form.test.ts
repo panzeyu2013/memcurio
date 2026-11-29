@@ -453,3 +453,147 @@ describe("SettingsFormModel route reset against a pinned base", () => {
   });
 });
 
+/**
+ * B5 round trip: the retrieval backend is a client draft key staged into the
+ * SAME atomic plan as the other fields, with the same unset-on-inherit rule.
+ */
+describe("SettingsFormModel search backend (B5)", () => {
+  test("defaults to lexical and stays clean without a stored key", () => {
+    const scope = new DraftScope();
+    const { form } = model(scope);
+    expect(form.searchBackend()).toEqual({
+      value: "lexical",
+      baseValue: "lexical",
+      overridden: false,
+      dirty: false,
+    });
+    expect(form.shell().dirty).toBe(false);
+  });
+
+  test("switches to fts5 in one atomic plan and clears the draft", async () => {
+    const scope = new DraftScope();
+    const { form } = model(scope);
+    form.editSearchBackend("fts5");
+    expect(form.searchBackend()).toMatchObject({ value: "fts5", dirty: true, overridden: true });
+    expect(scope.mutations).toHaveLength(0); // staged only
+    expect(await form.save()).toEqual({ ok: true });
+    expect(scope.mutations[0]?.ops).toEqual([{ op: "set", path: ["searchBackend"], value: "fts5" }]);
+    expect((scope.snapshot.user as Record<string, unknown>).searchBackend).toBe("fts5");
+    expect(form.shell().dirty).toBe(false);
+    expect(form.searchBackend()).toMatchObject({ value: "fts5", overridden: true });
+  });
+
+  test("staging the effective value keeps the badge without writing", () => {
+    const scope = new DraftScope();
+    scope.snapshot = {
+      ...scope.snapshot,
+      value: { ...BASE, searchBackend: "fts5" },
+      user: { searchBackend: "fts5" },
+    };
+    const { form } = model(scope);
+    expect(form.searchBackend()).toMatchObject({ value: "fts5", baseValue: "lexical", overridden: true });
+    form.editSearchBackend("fts5"); // already the effective value: no operation
+    expect(form.shell().dirty).toBe(false);
+    expect(form.searchBackend().overridden).toBe(true);
+  });
+
+  test("rides in the same atomic mutation as the other fields", async () => {
+    const scope = new DraftScope();
+    const { form } = model(scope);
+    form.editTools(false);
+    form.editSearchBackend("fts5");
+    expect(await form.save()).toEqual({ ok: true });
+    expect(scope.mutations).toHaveLength(1);
+    expect(scope.mutations[0]?.ops).toEqual([
+      { op: "set", path: ["registerTools"], value: false },
+      { op: "set", path: ["searchBackend"], value: "fts5" },
+    ]);
+  });
+
+  test("reverting to the deployment default is an unset, never a pinned copy", async () => {
+    const scope = new DraftScope();
+    scope.snapshot = {
+      ...scope.snapshot,
+      base: { ...BASE, searchBackend: "lexical" },
+      value: { ...BASE, searchBackend: "fts5" },
+      user: { searchBackend: "fts5" },
+    };
+    const { form } = model(scope);
+    expect(form.searchBackend()).toMatchObject({ value: "fts5", baseValue: "lexical", overridden: true });
+    form.editSearchBackend("lexical");
+    expect(await form.save()).toEqual({ ok: true });
+    expect(scope.mutations[0]?.ops).toEqual([{ op: "unset", path: ["searchBackend"] }]);
+    // The Host rewrites an inherited unset into an equal set of the base value.
+    expect(scope.snapshot.user).toEqual({ searchBackend: "lexical" });
+    expect(form.searchBackend().overridden).toBe(false);
+  });
+
+  test("reset stages the base value; a deployment-pinned fts5 default is restored", async () => {
+    const scope = new DraftScope();
+    const { form } = model(scope);
+    form.editSearchBackend("fts5");
+    expect(form.shell().dirty).toBe(true);
+    form.resetField("searchBackend");
+    expect(form.searchBackend().value).toBe("lexical");
+    expect(form.shell().dirty).toBe(false);
+    expect(await form.save()).toEqual({ ok: true });
+    expect(scope.mutations).toHaveLength(0); // nothing to write, effective value unchanged
+
+    const pinned = new DraftScope();
+    pinned.snapshot = {
+      ...pinned.snapshot,
+      base: { ...BASE, searchBackend: "fts5" },
+      value: { ...BASE, searchBackend: "fts5" },
+    };
+    const pinnedModel = model(pinned).form;
+    expect(pinnedModel.searchBackend()).toMatchObject({ value: "fts5", baseValue: "fts5", overridden: false });
+    pinnedModel.editSearchBackend("lexical");
+    expect(pinnedModel.searchBackend()).toMatchObject({ value: "lexical", overridden: true, dirty: true });
+    pinnedModel.resetField("searchBackend");
+    expect(pinnedModel.searchBackend().value).toBe("fts5");
+    expect(pinnedModel.shell().dirty).toBe(false);
+  });
+
+  test("resetVisible clears a stored backend alongside the visible fields", async () => {
+    const scope = new DraftScope();
+    scope.snapshot = {
+      ...scope.snapshot,
+      user: { searchBackend: "fts5" },
+      value: { ...BASE, searchBackend: "fts5" },
+    };
+    const { form } = model(scope);
+    expect(form.searchBackend().overridden).toBe(true);
+    form.resetVisible();
+    expect(form.searchBackend().overridden).toBe(false);
+    expect(await form.save()).toEqual({ ok: true });
+    expect(scope.mutations[0]?.ops).toEqual([{ op: "unset", path: ["searchBackend"] }]);
+  });
+
+  test("an invalid backend literal is dropped instead of reaching the wire", async () => {
+    const scope = new DraftScope();
+    const { form } = model(scope);
+    form.editSearchBackend("trigram" as never);
+    expect(form.searchBackend().value).toBe("lexical");
+    expect(form.shell().dirty).toBe(false);
+    expect(await form.save()).toEqual({ ok: true });
+    expect(scope.mutations).toHaveLength(0);
+  });
+
+  test("a malformed host value falls back to the default and a reset repairs it", async () => {
+    const scope = new DraftScope();
+    scope.snapshot = {
+      ...scope.snapshot,
+      value: { ...BASE, searchBackend: "trigram" as never },
+      user: { searchBackend: "trigram" as never },
+    };
+    const { form } = model(scope);
+    // The stored key is still reported (presence-based), but the decoded value
+    // falls back to the schema default instead of reaching a radio it cannot
+    // select; the field's reset writes that bogus pin away.
+    expect(form.searchBackend()).toMatchObject({ value: "lexical", baseValue: "lexical", overridden: true });
+    form.resetField("searchBackend");
+    expect(await form.save()).toEqual({ ok: true });
+    expect(scope.mutations[0]?.ops).toEqual([{ op: "unset", path: ["searchBackend"] }]);
+  });
+});
+

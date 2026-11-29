@@ -284,6 +284,18 @@ export function loadBaseline(root) {
     walk(base, 0);
     return out;
 }
+/** lstat (never follows a symlink) size probe: true when the lexical path is a
+ *  regular file above the strict workspace limit. Used by hasWorkspaceChanges to
+ *  avoid throwing on the very file the oversized-repair path must diagnose. */
+function workspaceFileExceedsLimit(root, rel) {
+    try {
+        const stat = lstatSync(resolveWorkspacePath(root, rel));
+        return stat.isFile() && stat.size > MAX_WORKSPACE_FILE_BYTES;
+    }
+    catch {
+        return false;
+    }
+}
 /** True when any managed doc differs from the last successful baseline.
  *  Covers MEMORY_DOCS plus skills/ (codex diffs the whole memory root); the
  *  skills comparison is only meaningful when the baseline actually covers
@@ -293,6 +305,15 @@ export function loadBaseline(root) {
 export function hasWorkspaceChanges(root) {
     const baseline = loadBaseline(root);
     for (const rel of MEMORY_DOCS) {
+        // A managed doc that strict readers refuse (a hand-edited >1MiB file) is by
+        // definition different from any baseline snapshot this build could have
+        // written. Stat it first: reporting "changed" lets the automatic path reach
+        // runConsolidation's actionable oversized-repair error instead of failing in
+        // this probe with a generic size exception that is counted as a provider
+        // failure (review R1P-5).
+        if (workspaceFileExceedsLimit(root, rel)) {
+            return true;
+        }
         if (readWorkspaceText(root, rel) !== (baseline[rel] ?? "")) {
             return true;
         }

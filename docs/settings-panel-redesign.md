@@ -334,7 +334,7 @@ provider/model 目录、默认模型、composer 的会话路由，都由 DSH 其
 | 存储范围 scope | 原生 radio 伪装的 segmented，两个选项都可见 | 暂存 | base 选项标「默认」；hint 说明只影响新会话 | 枚举 | 保存后，对新会话 |
 | 记忆处理模型 provider+model | (P1) 跟随/部署默认 vs 固定模型 radio；固定时两个可见 label 的输入；(P2) 单个 picker | 暂存，成对原子 | 若 base 有路由：显示「部署默认：provider/model」，选项叫「使用部署默认」；若 base 无路由：才叫「跟随当前会话」 | 成对；两半非空；picker 天然合法 | 保存后立即（worker 下一次调用） |
 | 注册工具 registerTools | 原生 checkbox + 「重启后生效」tag | 暂存 | 覆盖时 hint「默认：开启」 | 无 | 重启后 |
-| 恢复配置默认 | footer 次级按钮 | 暂存（表单域 5 个设置键 / 4 个控件全部 unset；不含注入开关） | 显示「已修改 N 项」 | 无 | 随 Save；不含数据回收等隐藏设置 |
+| 恢复配置默认 | footer 次级按钮 | 暂存（撰写时表单域 5 个设置键 / 4 个控件全部 unset；此后新增的 advanced 键同样纳入，现行范围见 settings.md；不含注入开关） | 显示「已修改 N 项」 | 无 | 随 Save；不含数据回收等隐藏设置 |
 | 放弃更改 | footer 次级按钮 | 清空草稿 | - | - | - |
 | 保存 | footer 主按钮 | 一次 mutate | - | invalid 时点击 Save 聚焦首错，不写入 | - |
 

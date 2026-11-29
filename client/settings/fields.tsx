@@ -194,6 +194,70 @@ export function ScopeField(props: {
   );
 }
 
+/** One small radio group over a string union (the A10/A11 advanced-zone
+ *  selects). Reuses the ScopeField markup and classes, so the stylesheet and
+ *  the "every rendered class has a rule" test need no new entry. */
+export function ChoiceField<T extends string>(props: {
+  t: SectionT;
+  label: string;
+  hint: string;
+  /** Field key used in the generated ids (wire field name). */
+  name: string;
+  view: { value: T; baseValue: T; overridden: boolean };
+  idBase: string;
+  disabled: boolean;
+  options: ReadonlyArray<{ value: T; label: string }>;
+  onChange: (value: T) => void;
+  onReset: () => void;
+}): ReactElement {
+  const { t, label, hint, name, view, idBase, disabled, options, onChange, onReset } = props;
+  const labelId = `${idBase}-${name}-label`;
+  const hintId = `${idBase}-${name}-hint`;
+  const baseOption = options.find((option) => option.value === view.baseValue);
+  const baseLabel = baseOption?.label ?? view.baseValue;
+  const handleReset = (): void => {
+    onReset();
+    focusByIdSoon(`${idBase}-${name}-${view.baseValue}`);
+  };
+  return (
+    <div className="memcurio-settings-field">
+      <div className="memcurio-settings-field-head">
+        <span className="memcurio-settings-field-label" id={labelId}>
+          {label}
+        </span>
+        {view.overridden ? (
+          <ChangedBadge t={t} onReset={handleReset} resetLabel={t("resetTarget", { value: baseLabel })} disabled={disabled} />
+        ) : null}
+      </div>
+      <fieldset
+        className="memcurio-settings-choice-group"
+        aria-labelledby={labelId}
+        aria-describedby={hintId}
+        disabled={disabled}
+      >
+        <legend className="memcurio-settings-sr-only">{label}</legend>
+        {options.map((option) => (
+          <RadioOption
+            key={option.value}
+            id={`${idBase}-${name}-${option.value}`}
+            name={`${idBase}-${name}`}
+            value={option.value}
+            checked={view.value === option.value}
+            label={option.label}
+            baseTag={view.baseValue === option.value ? t("scopeBaseTag") : undefined}
+            disabled={disabled}
+            onChange={() => onChange(option.value)}
+          />
+        ))}
+      </fieldset>
+      <p id={hintId} className="memcurio-settings-hint">
+        {hint}
+      </p>
+      {view.overridden ? <p className="memcurio-settings-meta">{t("defaultIs", { value: baseLabel })}</p> : null}
+    </div>
+  );
+}
+
 export function ToolsField(props: {
   t: SectionT;
   view: ToolsFace;

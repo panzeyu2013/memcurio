@@ -17,6 +17,7 @@ import { SessionId, SessionSeq } from "@deepseek-ai/dsh-session";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
 
 import { Index } from "../src/core/db.js";
+import { clearRecoveryPending, markRecoveryPending } from "../src/core/generation.js";
 import { indexDb, memoryWorkspace } from "../src/core/paths.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
 
@@ -71,6 +72,30 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
     expect(section?.text).not.toContain(memoryWorkspace(root));
     expect(plugin.MEMCURIO_READ_PATH_ORDER).toBeGreaterThan(2_900);
     expect(plugin.MEMCURIO_READ_PATH_ORDER).toBeLessThan(5_000);
+    detach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
+
+  test("resolves the guide from the assembly session field (0.2.3 host shape)", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("guide-session-field"), { meta: { cwd: join(root, "workspace") } });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(session);
+    writeWorkspaceText(root, "memory_summary.md", "v1\n\n## User preferences\n\n- 项目用 bun\n");
+    // Hosts from 0.2.3 pass the receiving Session as its own assembly field.
+    const assembly = await ctx.systemPrompt.assemble({ session } as never);
+    const section = assembly.sections.find((entry) => entry.name === plugin.MEMCURIO_READ_PATH_SECTION);
+    expect(section?.text).toContain("## memory");
     detach();
     await pluginFiber.dispose();
     await disposeFibers(fibers);
@@ -364,6 +389,16 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
 
     const agent = { session, options: {} } as never;
     const carrier = { [Context.filter]: () => false } as never;
+    // Persist EVERY injected message exactly like dsh-agent-loop does, so the
+    // model-visible surface (not the pre-step latch alone) is the source under
+    // test. Without this the old compaction case asserted nothing about the
+    // surface: an empty surface trivially "re-opened" the window.
+    const appendInjected = (messages: readonly unknown[]): void => {
+      for (const injected of messages.slice(1)) {
+        (session as unknown as { append(t: string, d: unknown, o: unknown): void })
+          .append("user/message", injected, { surfaceOp: "append" });
+      }
+    };
     const step = async (message: ReturnType<typeof createUserMessage>) => {
       const payload = { agent, messages: [message], turn: 1, step: 1, signal: new AbortController().signal } as never;
       const decision = await ctx.waterfall(carrier, "agent/pre-step", payload, async (): Promise<PreStepDecision> => ({
@@ -371,16 +406,26 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
         messages: [message],
       }));
       if (decision.kind !== "enter") throw new Error("expected enter");
+      appendInjected(decision.messages);
       return decision.messages;
     };
     const textOf = (message: { content: readonly { type: string; text?: string }[] }): string =>
       message.content.map((block) => (block.type === "text" ? (block.text ?? "") : "")).join("");
+    const surfaceInjections = (): number[] => {
+      const out: number[] = [];
+      for (const seq of session.surface.nodes) {
+        const event = session.eventAt(seq) as { type?: string; data?: { source?: { kind?: string } } } | undefined;
+        if (event?.type === "user/message" && event.data?.source?.kind === "memcurio") out.push(seq);
+      }
+      return out;
+    };
 
     // The context window opens: the summary is injected once.
     const first = await step(createUserMessage({ content: [{ type: "text", text: "hello" }], source: { kind: "user" } }));
     expect(first).toHaveLength(2);
     expect(textOf(first[1] as never)).toContain("<<<MEMORY_SUMMARY");
     expect(textOf(first[1] as never)).toContain("codex parity");
+    expect(surfaceInjections()).toHaveLength(1);
 
     // Codex parity: steady-state turns inject nothing — not even for a new
     // user message; the model reaches the store through the memory tools.
@@ -393,18 +438,36 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
       source: { kind: "subagent-settled", form: "notice", summary: "child finished", senderSessionId: "agent-1" },
     } as never);
     expect(await step(settlement)).toHaveLength(1);
+    expect(surfaceInjections()).toHaveLength(1);
 
-    // A compaction opens a new context window: the next step injects once more.
-    ctx.emit("session/event", session, {
-      type: "compaction/end",
-      seq: SessionSeq(9),
-      time: Date.now(),
-      data: { compactionId: CompactionId("window-2"), turn: null },
-    } as never);
+    // A compaction that REPLACES the injected block opens a new context
+    // window: the next step injects once more. A bare compaction/end whose
+    // replacement leaves the block visible must NOT re-inject (see the A5
+    // latch suite); the surface is the authoritative answer here.
+    const injectedSeq = surfaceInjections()[0] ?? 0;
+    session.append([[
+      "compaction/summary",
+      {
+        compactionId: CompactionId("window-2"),
+        summary: [{ type: "text", text: "compacted" }],
+        shadowedRange: { start: injectedSeq, end: injectedSeq },
+        shadowedSeqs: [injectedSeq],
+        shadowedTokenCount: 3,
+        provider: "test",
+        model: "test",
+      },
+    ]] as never);
+    const replacement = createUserMessage({ content: [{ type: "text", text: "compacted" }], source: { kind: "user" } });
+    (session as unknown as { append(t: string, d: unknown, o: unknown): void })
+      .append("user/message", replacement, { surfaceOp: { op: "replace", startSeq: injectedSeq, endSeq: injectedSeq }, sourceEventSeqs: [injectedSeq] });
+    session.append([["compaction/end", { compactionId: CompactionId("window-2"), turn: null }]]);
     await ctx.sessions.flush(session);
     const third = await step(createUserMessage({ content: [{ type: "text", text: "window 2" }], source: { kind: "user" } }));
     expect(third).toHaveLength(2);
     expect(textOf(third[1] as never)).toContain("<<<MEMORY_SUMMARY");
+    expect(surfaceInjections()).toHaveLength(1);
+    // ...and it never injects twice in that window.
+    expect(await step(createUserMessage({ content: [{ type: "text", text: "window 2 again" }], source: { kind: "user" } }))).toHaveLength(1);
 
     detach();
     await pluginFiber.dispose();
@@ -428,6 +491,23 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
 
     const agent = { session, options: {} } as never;
     const carrier = { [Context.filter]: () => false } as never;
+    // Persist every injected message like dsh-agent-loop does: the surface is
+    // the authoritative latch source, so this case exercises the real window
+    // boundary instead of a pre-step-only flag.
+    const appendInjected = (messages: readonly unknown[]): void => {
+      for (const injected of messages.slice(1)) {
+        (session as unknown as { append(t: string, d: unknown, o: unknown): void })
+          .append("user/message", injected, { surfaceOp: "append" });
+      }
+    };
+    const surfaceInjections = (): number[] => {
+      const out: number[] = [];
+      for (const seq of session.surface.nodes) {
+        const event = session.eventAt(seq) as { type?: string; data?: { source?: { kind?: string } } } | undefined;
+        if (event?.type === "user/message" && event.data?.source?.kind === "memcurio") out.push(seq);
+      }
+      return out;
+    };
     const step = async (text: string) => {
       const userMsg = createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } });
       const payload = { agent, messages: [userMsg], turn: 1, step: 1, signal: new AbortController().signal } as never;
@@ -436,6 +516,7 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
         messages: [userMsg],
       }));
       if (decision.kind !== "enter") throw new Error("expected enter");
+      appendInjected(decision.messages);
       return decision.messages;
     };
     const textOf = (message: { content: readonly { type: string; text?: string }[] }): string =>
@@ -450,6 +531,7 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
     // this same window and its prompt-side guide must not arrive alone.
     expect(await step("hello")).toHaveLength(1);
     expect(await guideOf()).toBe("");
+    expect(surfaceInjections()).toHaveLength(0);
 
     // INIT lands mid-window: the very next step injects the summary, and the
     // system prompt carries the guide in that same step.
@@ -458,22 +540,36 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
     expect(afterInit).toHaveLength(2);
     expect(textOf(afterInit[1] as never)).toContain("late summary");
     expect(await guideOf()).toContain("## memory");
+    expect(surfaceInjections()).toHaveLength(1);
 
     // The non-empty snapshot latches the window: steady-state steps inject
-    // nothing until a compaction opens the next one.
+    // nothing until a compaction shadows the block away.
     expect(await step("third")).toHaveLength(1);
 
-    // A compaction opens a new window: the summary is injected once more.
-    ctx.emit("session/event", session, {
-      type: "compaction/end",
-      seq: SessionSeq(5),
-      time: Date.now(),
-      data: { compactionId: CompactionId("next-window"), turn: null },
-    } as never);
+    // A compaction whose replacement removes the injected block opens a new
+    // window: the summary is injected once more.
+    const injectedSeq = surfaceInjections()[0] ?? 0;
+    session.append([[
+      "compaction/summary",
+      {
+        compactionId: CompactionId("next-window"),
+        summary: [{ type: "text", text: "compacted" }],
+        shadowedRange: { start: injectedSeq, end: injectedSeq },
+        shadowedSeqs: [injectedSeq],
+        shadowedTokenCount: 3,
+        provider: "test",
+        model: "test",
+      },
+    ]] as never);
+    const replacement = createUserMessage({ content: [{ type: "text", text: "compacted" }], source: { kind: "user" } });
+    (session as unknown as { append(t: string, d: unknown, o: unknown): void })
+      .append("user/message", replacement, { surfaceOp: { op: "replace", startSeq: injectedSeq, endSeq: injectedSeq }, sourceEventSeqs: [injectedSeq] });
+    session.append([["compaction/end", { compactionId: CompactionId("next-window"), turn: null }]]);
     await ctx.sessions.flush(session);
     const next = await step("window 2");
     expect(next).toHaveLength(2);
     expect(textOf(next[1] as never)).toContain("late summary");
+    expect(surfaceInjections()).toHaveLength(1);
 
     detach();
     await pluginFiber.dispose();
@@ -576,7 +672,7 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
     await disposeFibers(fibers);
   });
 
-  test("caps memory tool arguments at the codex limits", async () => {
+  test("bounds memory tool arguments (A6 clamps top-K; limits still reject)", async () => {
     const root = temporaryRoot();
     const { ctx, fibers } = await runtime();
     const session = ctx.sessions.prepare(SessionId("tool-bounds"), { meta: { cwd: join(root, "workspace") } });
@@ -597,9 +693,13 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
       arguments: args,
       agent: { session },
     });
+    // A6: an out-of-range top-K is CLAMPED, not a TypeError. The window is a
+    // fixed model-facing bound, so asking for 201 still answers successfully.
     const search = await exec("memory_search", { query: "x", topK: 201 });
-    expect(search.isError).toBe(true);
-    if (search.isError) expect(search.error.message).toContain("[1, 200]");
+    expect(search.isError).toBe(false);
+    const negative = await exec("memory_search", { query: "x", topK: -4 });
+    expect(negative.isError).toBe(false);
+    expect(await exec("memory_search", { query: "x" })).toMatchObject({ isError: false });
     const list = await exec("memory_list", { maxResults: 2_001 });
     expect(list.isError).toBe(true);
     if (list.isError) expect(list.error.message).toContain("[1, 2000]");
@@ -611,15 +711,18 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
     expect(badKind.isError).toBe(true);
     // The tool schema enum rejects it before the handler's own guard runs.
     if (badKind.isError) expect(badKind.error.message).toContain("must be one of");
-    expect(badKind.isError).toBe(true);
-    // A forget note is durable and keeps its kind: the LLM consolidation
-    // agent applies it (the deterministic rule provider merges remember
-    // notes only).
+    // A10 fail-closed: without an approval channel a destructive forget note is
+    // refused instead of silently recorded; an additive remember still works
+    // (additive writes never break a session that cannot ask anyone).
     const forget = await exec("memory_remember", { content: "the old default is gone", kind: "forget" });
-    expect(forget.isError).toBe(false);
+    expect(forget.isError).toBe(true);
+    if (forget.isError) expect(forget.error.message).toContain("needs approval");
+    const remember = await exec("memory_remember", { content: "additive fact", kind: "remember" });
+    expect(remember.isError).toBe(false);
     const noteCheck = await Index.create(indexDb(root));
     try {
-      expect(noteCheck.noteList().map((note) => note.kind)).toEqual(["forget"]);
+      expect(noteCheck.noteList().map((note) => note.kind)).toEqual(["remember"]);
+      expect(noteCheck.rawAll("SELECT action FROM audit WHERE action='write.approval'").length).toBeGreaterThan(0);
     } finally {
       noteCheck.close();
     }
@@ -629,4 +732,191 @@ test("registers the read-path guide as a system prompt section, path-free", asyn
     await disposeFibers(fibers);
   });
 
+});
+describe("A5 injection window latch", () => {
+  interface SurfaceHarness {
+    root: string;
+    ctx: Awaited<ReturnType<typeof createTestHost>>["ctx"];
+    session: { surface: { nodes: readonly number[] }; eventAt(seq: number): unknown; append(...args: never[]): unknown; snapshotEvents(): readonly SessionEvent[] };
+    fibers: unknown[];
+    pluginFiber: { dispose(): Promise<void> };
+    step: (text: string) => Promise<string[]>;
+    surfaceInjections: () => number[];
+    dispose: () => Promise<void>;
+  }
+
+  async function surfaceSetup(id: string): Promise<SurfaceHarness> {
+    const root = temporaryRoot();
+    const host = await runtime();
+    const session = host.ctx.sessions.prepare(SessionId(id), { meta: { cwd: join(root, "workspace") } });
+    const detach = host.ctx.sessions.enter(session);
+    host.ctx.sessions.announce(session);
+    const pluginFiber = await host.ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: true,
+      provider: "test",
+      model: "test",
+    });
+    await host.ctx.sessions.flush(session);
+    const agent = { session, options: {} } as never;
+    const carrier = { [Context.filter]: () => false } as never;
+    // Persist EVERY injected message exactly like dsh-agent-loop does, so the
+    // surface (not the seed-event fold) is the latch source under test.
+    const step = async (text: string): Promise<string[]> => {
+      const message = createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } });
+      const payload = { agent, messages: [message], turn: 1, step: 1, signal: new AbortController().signal } as never;
+      const decision = await host.ctx.waterfall(carrier, "agent/pre-step", payload, async (): Promise<PreStepDecision> => ({
+        kind: "enter",
+        messages: [message],
+      }));
+      if (decision.kind !== "enter") throw new Error("expected enter");
+      for (const injected of decision.messages.slice(1)) {
+        (session as unknown as { append(t: string, d: unknown, o: unknown): void })
+          .append("user/message", injected, { surfaceOp: "append" });
+      }
+      return decision.messages.map((m: { content: readonly { type: string; text?: string }[] }) =>
+        m.content
+          .map((block) => (block.type === "text" ? (block.text ?? "") : ""))
+          .join(""),
+      );
+    };
+    const surfaceInjections = (): number[] => {
+      const out: number[] = [];
+      for (const seq of session.surface.nodes) {
+        const event = session.eventAt(seq) as { type?: string; data?: { source?: { kind?: string } } } | undefined;
+        if (event?.type === "user/message" && event.data?.source?.kind === "memcurio") out.push(seq);
+      }
+      return out;
+    };
+    const dispose = async (): Promise<void> => {
+      detach();
+      await pluginFiber.dispose();
+      await disposeFibers(host.fibers);
+    };
+    return { root, ctx: host.ctx, session: session as never, fibers: host.fibers, pluginFiber, step, surfaceInjections, dispose };
+  }
+
+  test("a compaction that leaves the block in place does NOT re-inject (no duplicate)", async () => {
+    const h = await surfaceSetup("a5-not-covered");
+    writeWorkspaceText(h.root, "memory_summary.md", "v1\n\n## Prefs\n\n- keep it short\n");
+    expect(await h.step("hello")).toHaveLength(2);
+    expect(h.surfaceInjections()).toHaveLength(1);
+    // A compaction/end without a paired summary shadows nothing: the injected
+    // block is still in the surface, so the latch must stay closed.
+    h.session.append([["compaction/end", { compactionId: CompactionId("a5-bare"), turn: null }]] as never);
+    await h.ctx.sessions.flush(h.session as never);
+    expect(await h.step("after bare compaction")).toHaveLength(1);
+    expect(h.surfaceInjections()).toHaveLength(1);
+    await h.dispose();
+  });
+
+  test("a compaction whose replacement shadows the block re-injects exactly once", async () => {
+    const h = await surfaceSetup("a5-covered");
+    writeWorkspaceText(h.root, "memory_summary.md", "v1\n\n## Prefs\n\n- keep it short\n");
+    expect(await h.step("hello")).toHaveLength(2);
+    const injected = h.surfaceInjections();
+    expect(injected).toHaveLength(1);
+    const seq = injected[0] ?? 0;
+    h.session.append([[
+      "compaction/summary",
+      {
+        compactionId: CompactionId("a5-real"),
+        summary: [{ type: "text", text: "compacted" }],
+        shadowedRange: { start: seq, end: seq },
+        shadowedSeqs: [seq],
+        shadowedTokenCount: 3,
+        provider: "test",
+        model: "test",
+      },
+    ]] as never);
+    const replacement = createUserMessage({
+      content: [{ type: "text", text: "compacted" }],
+      source: { kind: "user" },
+    });
+    (h.session as unknown as { append(t: string, d: unknown, o: unknown): void })
+      .append("user/message", replacement, { surfaceOp: { op: "replace", startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] });
+    h.session.append([["compaction/end", { compactionId: CompactionId("a5-real"), turn: null }]] as never);
+    await h.ctx.sessions.flush(h.session as never);
+    expect(await h.step("window 2")).toHaveLength(2);
+    // Exactly one block in the new window (the old node was replaced).
+    expect(h.surfaceInjections()).toHaveLength(1);
+    // ...and it never injects twice in that window.
+    expect(await h.step("window 2 again")).toHaveLength(1);
+    expect(h.surfaceInjections()).toHaveLength(1);
+    await h.dispose();
+  });
+
+  test("a failed compaction and a model-free prune never clear the latch", async () => {
+    const h = await surfaceSetup("a5-fail-prune");
+    writeWorkspaceText(h.root, "memory_summary.md", "v1\n\n## Prefs\n\n- keep it short\n");
+    expect(await h.step("hello")).toHaveLength(2);
+    h.session.append([["compaction/end", { compactionId: CompactionId("a5-fail"), turn: null, error: "boom" }]] as never);
+    await h.ctx.sessions.flush(h.session as never);
+    expect(await h.step("after failed compaction")).toHaveLength(1);
+    h.session.append([["compaction/prune", { shadowedRange: { start: 1, end: 1 }, shadowedSeqs: [1], shadowedTokenCount: 5 }]] as never);
+    await h.ctx.sessions.flush(h.session as never);
+    expect(await h.step("after prune")).toHaveLength(1);
+    expect(h.surfaceInjections()).toHaveLength(1);
+    await h.dispose();
+  });
+
+  test("an empty store rebuilds the static context once, then injects the INIT summary once", async () => {
+    const engine = await import("../src/engine.js");
+    const original = engine.MemcurioAdapter.prototype.buildStaticContext;
+    const builds: string[] = [];
+    engine.MemcurioAdapter.prototype.buildStaticContext = async function (
+      this: { root: string },
+      workdir: string,
+      budget?: number,
+    ): Promise<string> {
+      builds.push(this.root);
+      return original.call(this, workdir, budget);
+    };
+    try {
+      const h = await surfaceSetup("a5-empty");
+      builds.length = 0;
+      expect(await h.step("one")).toHaveLength(1);
+      expect(await h.step("two")).toHaveLength(1);
+      expect(await h.step("three")).toHaveLength(1);
+      // A5 negative latch: three empty steps, ONE static rebuild.
+      expect(builds).toHaveLength(1);
+      // The INIT summary landing mid-window is still injected exactly once.
+      writeWorkspaceText(h.root, "memory_summary.md", "v1\n\n## Prefs\n\n- late init\n");
+      const injected = await h.step("four");
+      expect(injected).toHaveLength(2);
+      expect(injected[1]).toContain("late init");
+      expect(builds).toHaveLength(2);
+      expect(await h.step("five")).toHaveLength(1);
+      expect(builds).toHaveLength(2);
+      await h.dispose();
+    } finally {
+      engine.MemcurioAdapter.prototype.buildStaticContext = original;
+    }
+  });
+
+  test("a degraded (recovery-pending) empty build never latches the negative fingerprint (R2-P1)", async () => {
+    const h = await surfaceSetup("a5-recovery");
+    writeWorkspaceText(h.root, "memory_summary.md", "v1\n\n## Prefs\n\n- recovered fact\n");
+    // The renderer withholds a half-applied summary while recovery is pending.
+    // That empty answer says "degraded", NOT "empty store": latching it used to
+    // strand the recovered summary for the rest of the window (probe: pending
+    // -> cleared stayed at 0 injected until memory_summary.md changed).
+    markRecoveryPending(h.root, {
+      id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      seq: 1,
+      at: new Date().toISOString(),
+      stage: "prepared",
+    });
+    expect(await h.step("pending")).toHaveLength(1);
+    expect(h.surfaceInjections()).toHaveLength(0);
+    clearRecoveryPending(h.root);
+    const injected = await h.step("recovered");
+    expect(injected).toHaveLength(2);
+    expect(injected[1]).toContain("recovered fact");
+    expect(h.surfaceInjections()).toHaveLength(1);
+    // ...and the real injection latches normally after that.
+    expect(await h.step("steady")).toHaveLength(1);
+    await h.dispose();
+  });
 });

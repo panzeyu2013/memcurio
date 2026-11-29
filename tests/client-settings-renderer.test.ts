@@ -152,6 +152,13 @@ async function mountThroughRenderer(
     subscribe: () => () => undefined,
   };
   (ctx as unknown as { reflect: { provide(name: string, value: unknown): void } }).reflect.provide("locale", locale);
+  // The 0.2.3 renderer injects the client module registry for its style sheets.
+  // This harness mounts no modules, so the registry answers with an empty set.
+  (ctx as unknown as { reflect: { provide(name: string, value: unknown): void } }).reflect.provide("modules", {
+    activeRecords: () => [],
+    resolveAsset: () => undefined,
+    subscribeModules: () => () => undefined,
+  });
   const renderer = bundle("@deepseek-ai/dsh-client-ui-renderer", "node_modules/@deepseek-ai/dsh-client-ui-renderer/lib/client.js");
   const rendererExports = renderer.exports as { inject: string[]; apply: (ctx: Context) => void };
   const rendererFiber = ctx.plugin({ name: renderer.id, inject: rendererExports.inject, apply: rendererExports.apply });

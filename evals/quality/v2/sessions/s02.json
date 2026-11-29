@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s02",
+  "topic": "upstream-alpha-audit",
+  "source": {
+    "sha256": "3181effd589ed0c075c4037a719acadce5cd0a1c3f3a751f56b11e986da4d0f0",
+    "bytes": 437488,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-23T03:17:39.604Z"
+  },
+  "stats": {
+    "userTurns": 5,
+    "assistantTurns": 2,
+    "injectedTurnsDropped": 4,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 28
+  },
+  "lines": [
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "你在 <workspace> 仓库做一次\"上游 DSH 前瞻版本\"分析。",
+      "redacted": true
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "严格只读仓库源码（不许改 src/client/tests/docs/package.json/dist，不许 git commit/stash/checkout/build），只允许在 .scratch/upstream-audit/b/ 下写笔记。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "本仓库是 @memcurio/dsh-plugin（DeepSeek Harness 的记忆插件），当前钉在 @deepseek-ai/dsh-* 0.2.2-rc.3。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "上游 npm 版本线：stable latest = 0.2.2-rc.5；alpha = 0.2.3-alpha.1（2026-11-22）、0.2.3-alpha.2（2026-11-22），是比 stable 更新的一条线。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "我已把 tarball 解包到 .scratch/upstream-audit/pkgs/<包名>/<版本>/，版本目录有 0.2.2-rc.3 / 0.2.2-rc.4 / 0.2.2-rc.5 / 0.2.3-alpha.2。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "若某目录缺失/损坏（后台下载可能截断），删目录后运行 cd .scratch/upstream-audit && node fetch.mjs。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "回答：0.2.3-alpha 线会不会破坏我们？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "diff -rq pkgs/<pkg>/0.2.2-rc.5 pkgs/<pkg>/0.2.3-alpha.2 拿变更文件清单，重点读 .d.ts 与新增模块。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "判断性质：API 破坏性变更 / 行为变更 / 纯新增 / 仅内部。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "是否出现上游\"内建记忆 / 上下文注入 / context 管理\"能力（新包、新 slot、新 session API、新事件），会与记忆插件重叠",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "插件装载与清单语义是否变化（dsh.bundle.patch、dsh.client.inject、peer 解析、cordis patch 形状）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "客户端 slot/settings 注册 API 是否变化（对我们 client/ 影响）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "compaction / session / system-prompt 接口是否变化（我们注入走 system-prompt 与 session append）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "0.2.3-alpha.2 对我们暴露的 API 基本只有增量，但整条 alpha 线同步更换了依赖版本（cordis ~4.2.0-alpha.1、loader/include ~1.2.0-alpha.1、schemastery ~3.20.0-alpha.1、Node ^24.22.3||>=26.13.1）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "它对我们没有 API 破坏，但安装期 peer 不匹配，且 system-prompt 改成“把 section 当作会话消息提交”，所以建议等 0.2.3 转 rc/stable 一次性升，现在只做抽象与探针。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "AssembleContext.session（agent/dispatch.ts 已传 agent.session）：可替掉 src/plugin/index.ts:412-419 的 scope/agent 结构猜法。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "值得提前做抽象（context.session?.id ?? 旧猜法），因为旧宿主没有该字段，必须保留 fallback。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "interpolate:false + retirement + 无副作用 provider：这是 alpha 的官方插件规范（docs/cookbook/contributing-system-messages.md §2/§3）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "旧宿主会忽略未知字段，可提前传，行为差仅“trim/通知文案”。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "extractTextContent（dsh-llm/message）：alpha-only，现在用会打断 rc.3 构建 → 只记入待换清单。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "SystemSurfaceNode/session.surface.systemNodes：可判断“system head 重建/压缩恢复”，比我们现在靠事件猜更稳；alpha-only。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "settings.section.view + module 字段 + 同步 Config：对我们是“能力”，不是需求；我们 settings.section 已用 thunk label，兼容。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "alpha→rc/stable 的发布点：cordis 4.2、schemastery 3.20 是否随 stable 一起转正（决定我们是“只 re-pin”还是“要改依赖形态”）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "上游是否把 systemPrompt.context()（runtime context snapshot）扩成“可刷新注入”——那会与我们的注入语义正面重叠；目前 system-prompt 仍只有 section + context 两个入口。",
+      "redacted": false
+    }
+  ]
+}

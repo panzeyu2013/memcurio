@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s08",
+  "topic": "roadmap-redteam",
+  "source": {
+    "sha256": "9c7cb824d6e0d6ae68cce695c73cae8c90f12f2d8a24bda3a4eaf81c95e0273b",
+    "bytes": 423814,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-27T14:37:00.289Z"
+  },
+  "stats": {
+    "userTurns": 5,
+    "assistantTurns": 2,
+    "injectedTurnsDropped": 4,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 57
+  },
+  "lines": [
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "请读 .scratch/team/fix-plan/ROADMAP.md（修复路线图）以及必要的 src 代码，做一次“可执行性/一致性/安全性”复核。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "阶段顺序与依赖：0.1 recovery 是否真的必须先于 0.2 prune/0.3 retention？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "schema v12 三合一（memory_blocks / memory_fts / note provenance）是否风险过高？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "0.1 自动 recovery 在 adoption/sweep/pre-step 运行的安全性：无人值守整文件覆盖、并发、用户手改、只读 store、paused store 的边界是否写清？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "是否会与 workspace gate/lease 冲突？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "P0-3 引用保护的副作用：被引用 stage1 行长期保留、re-extraction 重置生命周期、artifact 增长；路线图是否有收敛路径？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "容量方案：224KiB hard 与 256KiB 模型写上限、1MiB 校验之间的关系；fail-soft 是否真的不会丢事实？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "eval：12 sessions/30 queries 是否足以支撑 R1 的 precision≥0.90/Recall@5≥0.80？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "安全：once-per-window 审批、子代理 allow+audit、无审批渠道 allow+audit 是否会被绕过？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "工作量：58 人日（Phase 0–2）对 1–2 人团队是否现实？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "验收：Gate 0/1/2 是否都能用现有测试框架验证？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "输出中文、≤80 行、结论先行；按 P0/P1/P2 列问题，每条给 ROADMAP.md 行号或 file:line，并给一句具体修法。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "架构（保留 FTS5 bigram + 现有 IDF、不做 embedding）、P0 优先、四阶段划分都站得住；问题集中在“0.1 的并发/边界没写完”“v12 一次迁移缺可执行的备份/重升级路径”“审批默认与宿主语义相反”“Gate 0/2 有无法验收的条目”“Phase 1 人日算错 4.75–6.75”。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "0.1 的 recovery 没有租约/并发边界，会整文件覆盖（ROADMAP.md:25,48,101）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "现状 recovery 只出现在持有 workspace 写租约的路径内（src/core/purge.ts:139-142、src/core/consolidate.ts:2334,2352）",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "修法：恢复一律包在 withWorkspaceWriteLease 里，且 pre-step 不接（它已 awaitRuntime 等 adoption，src/plugin/index.ts:2384,2402；首会话已由 bootstrapRoot 触发，:1271-1290）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "0.1 漏掉唯一现存的“无 marker recovery”（ROADMAP.md:25）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "src/core/consolidate.ts:616 的 recoverPendingGenerations(root) 没传 marker——这正是“COMMIT 后被静默回退”的缺陷；路线图只要求新增三处“marker 必填”。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "failure",
+      "text": "修法：把 :616 显式写进 0.1，并把 committedGeneration 改成必填参数（编译期强制），补一条“COMMIT 后未 mark 时 syncArtifacts 的 recovery 不得回退”的回归。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "v12 的“备份/降级说明”不可执行，且重升级不会 backfill（ROADMAP.md:77,84,93,102,105）。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "迁移跑在 Index.create 里（src/core/db.ts:285-302,1371-1458），无事务、无迁移前快照；现有 .trash 是整 store 回收（src/core/store-gc.ts:536-562），不是 DB 快照。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "降级后旧版本继续写、schema_version 仍=12，升回来时 current<12 分支跳过 → blocks/fts 静默 stale。",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "修法：2.1 加“停写 + wal_checkpoint(TRUNCATE) + 复制 index.sqlite 到 state/gc/.trash/<stamp>-pre-v12/”脚本",
+      "redacted": false
+    },
+    {
+      "role": "assistant",
+      "kind": "knowledge",
+      "text": "审批默认与宿主语义相反，且可能事实性绕过审计（ROADMAP.md:39,94）。",
+      "redacted": false
+    }
+  ]
+}

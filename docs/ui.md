@@ -43,7 +43,7 @@ DSH Web（浏览器）
 └───────────────┬──────────────────────────────────────┘
                 │ ③ 现有调用面（api.ts / engine / core，零新写路径）
 ┌───────────────▼──────────────────────────────────────┐
-│ 引擎与存储：SQLite（schema v11）+ memory/*.md（不变）        │
+│ 引擎与存储：SQLite（schema v12）+ memory/*.md（不变）        │
 └──────────────────────────────────────────────────────┘
 ```
 
@@ -63,7 +63,7 @@ DSH Web（浏览器）
 
 主界面只放**一个标题栏按钮**（当前 workspace 的"记忆"入口）；点击唤起**记忆界面**，其余全部内容都在该界面内部承载——DSH 主界面不增加任何其他 memcurio 界面或入口。
 
-**记忆开关与配置（只在 Settings）**：记忆注入 ON/OFF 只在 Settings 面板的「立即生效」区（官方 Switch 几何：36×20、16px thumb、`role="switch"` + `aria-checked` + `aria-labelledby/aria-describedby`），写 `injectContext`（单字段、乐观更新、单字段 pending、成功 5s 撤销、失败回滚并就近报错；不冻结其他字段）。面板采用**双提交域**：「立即生效」区只放开关；「配置 · 保存后生效」区放预算/范围/记忆处理模型/注册工具，由 `SettingsFormModel` 暂存，footer 一个 Save（+ Discard），逐字段「已修改 + 恢复默认」，一次原子 `mutate` 并带 baseline revision，失败/冲突保留草稿。路由是二选一：继承默认（文案随部署 base 显示为「跟随当前会话」或「使用部署默认」）或「固定模型」，固定时 provider/model 两个可见输入成对必填；注册工具用 checkbox +「重启后生效」tag（它需要重启，不用 switch）。高级区默认折叠，标题显示已修改/未保存/需修正计数。状态用带文字的 chip（注入开启/关闭、保存中、保存失败、只读、不可用），不再只靠颜色；错误在字段下并带 `aria-describedby`，footer 汇总保存失败/未保存/已保存。预算 hint 区分 composition base 与对应记忆存储的 `config.json` 回退（「留空时使用对应记忆存储的配置（内置 2,500）」），不写死为全局默认。批量按钮是「恢复配置默认」，只覆盖表单域 5 个设置键（预算、范围、provider、model、工具；4 个控件，不含注入开关）；隐藏的 storeRetentionDays/storeTrashDays 通过 `hiddenOverridden` 提示但不在此路径。会话头部**不承载任何 memcurio 面**；注入预览/未读点保留在 `client/ui/injection-indicator.ts`（**有意不注册**，留给工作台 M0/M1）。样式词汇对齐官方 SettingsForm（label 13/500 + 右侧徽标、全宽 34px 输入、hint/error 在字段下、footer Save），只读态用 disabled，成功/失败都有可见文字；关闭态仍是独立状态。（实现细节：invalid 时 Save 仍可点，只展开高级并聚焦首错、不写入；离开页面丢弃未保存草稿有可见提示（在途 Save 允许结算，失败保留草稿/错误）；开关文字可点击；冲突后 Save 以最新 revision 重试。写入、栅栏与「已修改」判定见 [settings.md](settings.md)。）**Workspaces 区块（按工作区开关）**：在「立即生效」区、注入开关之后渲染；默认行写 defaultWorkspaceEnabled，逐工作区 switch 写 workspaceOverrides 叶子（canonical 路径或 no-cwd，`{ enabled: boolean }`）。开启永远写显式 `true`（fence/no-cwd 只能被显式 true 重开）；关闭时仅当关闭即当前默认才省略写。行显示 path、On/Off、Set here/Default、Has memories/No memories yet、Current、Path missing/No working directory；fenced 行另给「曾被显式关闭，需显式开启」提示；scope:global 与 no-cwd 有区块级警告。pending/error/undo 是区块级单值（10s undo），同一时刻只允许一个写；所有写入共用控制器级单写闸，任一写在途时 Save/开关/撤销一起禁用，成功后 rebase 暂存表单 fence。列表来自 GET /memcurio/workspaces（仅元数据，不读记忆正文）；加载失败在区块内报错并给重试，其余设置照常；没有 boot token 时区块显示 unavailable。显式 off 行标注「Kept: explicit off protects this workspace's store from automatic reclamation」；默认 off 行不承诺防回收。
+**记忆开关与配置（只在 Settings）**：记忆注入 ON/OFF 只在 Settings 面板的「立即生效」区（官方 Switch 几何：36×20、16px thumb、`role="switch"` + `aria-checked` + `aria-labelledby/aria-describedby`），写 `injectContext`（单字段、乐观更新、单字段 pending、成功 5s 撤销、失败回滚并就近报错；不冻结其他字段）。面板采用**双提交域**：「立即生效」区只放开关；「配置 · 保存后生效」区放预算/范围/记忆处理模型/注册工具，由 `SettingsFormModel` 暂存，footer 一个 Save（+ Discard），逐字段「已修改 + 恢复默认」，一次原子 `mutate` 并带 baseline revision，失败/冲突保留草稿。路由是二选一：继承默认（文案随部署 base 显示为「跟随当前会话」或「使用部署默认」）或「固定模型」，固定时 provider/model 两个可见输入成对必填；注册工具用 checkbox +「重启后生效」tag（它需要重启，不用 switch）。高级区默认折叠，标题显示已修改/未保存/需修正计数；区内是三组 radio：writeApproval（off/once-per-window/always）、subagentExtraction（keep/skip）与 searchBackend（lexical/fts5），与预算/范围/模型/工具同属一次原子 Save。状态用带文字的 chip（注入开启/关闭、保存中、保存失败、只读、不可用），不再只靠颜色；错误在字段下并带 `aria-describedby`，footer 汇总保存失败/未保存/已保存。预算 hint 区分 composition base 与对应记忆存储的 `config.json` 回退（「留空时使用对应记忆存储的配置（内置 2,500）」），不写死为全局默认。批量按钮是「恢复配置默认」，覆盖表单域 8 个设置键（预算、范围、provider、model、工具，以及高级区的 writeApproval/subagentExtraction/searchBackend；按草稿字段计 7 项——provider/model 成对；不含注入开关）；隐藏的 storeRetentionDays/storeTrashDays 通过 `hiddenOverridden` 提示但不在此路径。会话头部**不承载任何 memcurio 面**；注入预览/未读点保留在 `client/ui/injection-indicator.ts`（**有意不注册**，留给工作台 M0/M1）。样式词汇对齐官方 SettingsForm（label 13/500 + 右侧徽标、全宽 34px 输入、hint/error 在字段下、footer Save），只读态用 disabled，成功/失败都有可见文字；关闭态仍是独立状态。（实现细节：invalid 时 Save 仍可点，只展开高级并聚焦首错、不写入；离开页面丢弃未保存草稿有可见提示（在途 Save 允许结算，失败保留草稿/错误）；开关文字可点击；冲突后 Save 以最新 revision 重试。写入、栅栏与「已修改」判定见 [settings.md](settings.md)。）**Workspaces 区块（按工作区开关）**：在「立即生效」区、注入开关之后渲染；默认行写 defaultWorkspaceEnabled，逐工作区 switch 写 workspaceOverrides 叶子（canonical 路径或 no-cwd，`{ enabled: boolean }`）。开启永远写显式 `true`（fence/no-cwd 只能被显式 true 重开）；关闭时仅当关闭即当前默认才省略写。行显示 path、On/Off、Set here/Default、Has memories/No memories yet、Current、Path missing/No working directory；fenced 行另给「曾被显式关闭，需显式开启」提示；scope:global 与 no-cwd 有区块级警告。pending/error/undo 是区块级单值（10s undo），同一时刻只允许一个写；所有写入共用控制器级单写闸，任一写在途时 Save/开关/撤销一起禁用，成功后 rebase 暂存表单 fence。列表来自 GET /memcurio/workspaces（仅元数据，不读记忆正文）；加载失败在区块内报错并给重试，其余设置照常；没有 boot token 时区块显示 unavailable。显式 off 行标注「Kept: explicit off protects this workspace's store from automatic reclamation」；默认 off 行不承诺防回收。
 
 候选槽位为 **`conversation.session.header.actions`**（「标题相邻会话操作」，ui-conversation 声明）或全宽 `conversation.view` tab；`settings.section` 仅适合设置页。`/memory` 回退存疑：rc.2 仍无已验证的「客户端命令唤起 UI」机制（命令在 agent 侧执行）——回退路径待 S0 实测后修订（可能为 conversation.view tab 或设置页直达）。
 
@@ -77,17 +77,17 @@ DSH Web（浏览器）
 |---|---|---|---|
 | 上下文 | `store.resolve()` | 当前 session → store root/workspace key/隔离态（含 no-cwd 告警） | `src/plugin/scope.ts`、session.header.cwd |
 | 上下文 | `store.list()` | → 可浏览的工作区 store 列表（只读） | scope 派生 + 各 store config 存在性 |
-| 读 | `memory.search(query, topK)` | → hits（rel/line/content 截断 500）+ blocked 计数；**服务端再脱敏 + 注入过滤** | `api.ts` integrationSearch → `core/search.ts` |
+| 读 | `memory.search(query, topK, { backend? })` | → hits（rel/line/content 截断 500）+ blocked 计数；`backend` 可选（`lexical`\|`fts5`，缺省 lexical），与服务端同一 fallback/审计；**服务端再脱敏 + 注入过滤** | `services/memory.ts` search → `core/search.ts` |
 | 读 | `memory.tree/list/read` | 目录树/分页/内容（行/Token 截断、再脱敏、符号链接拒绝） | `api.ts` integrationList/Read → `core/read.ts` |
-| 读 | `memory.status` | stage1 计数/notes/队列/审计数 | `api.ts` integrationStatus |
+| 读 | `memory.status` | stage1 计数/notes/队列/审计数 + notesQuota（files/bytes/上限/overQuota；`api.integrationStatus`、`services/memory.status` 与 `/memcurio/snapshot` 同源投影，见 [contract.md](contract.md)）+ capacity（软/硬限、组数、adhoc、unreadable）+ consolidation.blocked/deferredNotes/repairHint + recovery（pending/degraded/conflicts） | `api.ts` integrationStatus（模型 `memory_status`）；workbench 快照取自 `services/memory.status` |
 | 注入 | `inject.static()` | → 静态上下文全文 + 预算内裁剪后形态（预览） | `engine.buildStaticContext` |
-| 注入 | `inject.simulate(query)` | **注入模拟器**（手动预览，非自动注入）：query → 预算派生 4–8 命中+来源+blocked+脱敏预览+预算占用 | `engine.buildDynamicContext` / `searchMemory` 内部组装 |
+| 注入 | `inject.simulate(query, topK?, { backend? })` | **注入模拟器**（手动预览，非自动注入）：query → 预算派生 4–8 命中+来源+blocked+脱敏预览+预算占用；`backend` 可选，缺省 lexical；会话 Adapter 跟随 live `searchBackend` | `engine.buildDynamicContext` / `services/inject.ts` → `searchMemory` |
 | 用量 | `usage.list/byKey` | usage_count/last_usage（db stage 行；预览路径不计数） | `src/services/usage.ts`（最近命中时间线为客户端对 usage-tick 增量的折叠，宿主无内存态） |
 | 状态 | `queue.list()` | 抽取 job：pending/processing/blocked/completed（终态，不入列表）/dead + attempts + lastError（脱敏） | db `extractionList` |
 | 状态 | `consolidation.state()` | 自动整合 last/failed/冷却剩余（meta 键） | `metaGet("consolidation_auto_last"/"_failed")` |
 | 状态 | `evidence.session(sessionId)` | 当前会话证据窗口（消息部分/工具/摘要，脱敏） | `engine.memoryEvidenceSnapshot` + 事件投影 |
 | 审计 | `audit.list(limit, filter)` | 审计记录（近尾行 + writePath 标记；写路径才作收据） | db audit 表（查询文本脱敏） |
-| 配置 | 插件 entry `Config`（`memcurio` 设置命名空间，0.1.7） | scope/injectContext/registerTools/injectBudgetTokens/provider/model/defaultWorkspaceEnabled/workspaceOverrides（root 非 volatile、不进表单；hostBridge 不是配置项，桥恒开） | `src/plugin/settings.ts` + `@deepseek-ai/dsh-settings`（可选服务；见「入口」一节） |
+| 配置 | 插件 entry `Config`（`memcurio` 设置命名空间，0.1.7） | scope/injectContext/registerTools/injectBudgetTokens/provider/model/writeApproval/subagentExtraction/searchBackend/defaultWorkspaceEnabled/workspaceOverrides（storeRetentionDays/storeTrashDays 进 settingsView 但面板不渲染；root 非 volatile、不进表单；hostBridge 不是配置项，桥恒开） | `src/plugin/settings.ts` + `@deepseek-ai/dsh-settings`（可选服务；见「入口」一节） |
 | 意图 | `intent.draft(kind, ref)` | **不落库**：合成预填用户消息（remember/update/remove 措辞 + 引用） | 纯服务层文本组装 |
 | 写 | （无直接写服务） | UI 永不直写；写 = 对话草稿 → 模型工具 | `memory_remember` 等既有工具 |
 
@@ -189,6 +189,7 @@ DSH Web（浏览器）
 
 - **队列**：pending/processing/blocked/dead 计数卡 + 明细（attempts、next_attempt、脱敏 lastError、provider 名；completed 为终态不入列表，折叠后移除）；blocked 原因引导（如"无模型路由"）。
 - **整合**：上次自动整合时间/结果、冷却/退避倒计时、`attempts`、`retryAt`、`lastErrorKind`（aborted|timeout|provider|internal|unknown）、"将要自动整合的候选"（usage/maxInputs 推导）——**整合雷达**。
+- **容量/降级**：`capacity`（bytes/softBytes/hardBytes、groups、adhoc、overSoft/overHard/unreadable）已由宿主快照（`snapshot.capacity`）与 `memory_status` 提供；工作台目前不消费该字段（预留，见 todo.md），当前可用信号是整合雷达的 blocked/deferredNotes/repairHint 与 recovery 降级标记。
 - **审计流**：最近写路径收据（时间/动作/对象/结果），支持过滤；新收据实时插入。
 - **隔离/健康**：store 根路径、no-cwd 告警、config 关键值摘要（只读展示）。
 
@@ -274,7 +275,7 @@ node 半侧（`src/plugin/bridge.ts` + `src/services/snapshot.ts`；恒开，无
 - **测试策略**：Services 层单测复用引擎测试基建（`tests/engine.test.ts` 模式）：每个读服务（脱敏/截断/注入过滤断言）+ 意图草稿（措辞模板/引用转义）+ 投影器（事件→delta 映射 + 脱敏）；门禁回归并入 `bun test`；客户端 bundle 测试按 DSH 客户端约定。
 - **浏览器半侧打包**：`dsh.client`（platform web + inject 官方 client 包）+ `exports["./client"]` → `lib/client.js`；`scripts/build-client.ts`（esbuild，CJS + `window.__ModuleLoader__.load({id, factory})` 包裹，external = 平台 seed 表）；产物提交入 git，CI/release 做 drift 校验（`dist/` 与 `lib/`）。
 - **打包**：单包新增 `dsh.client` 声明（`platform: web`、`./client` bundle）；若 bundle 只依赖 9 个 seed 模块（react、react/jsx-runtime、react-dom、react-dom/client、@deepseek-ai/cordis、dsh-client-store、dsh-client-ui-slots、dsh-client-ui-primitives、@deepseek-ai/dsh-client-ui-dockkit），则**无需 `dsh.client.external`**，服务一律经 ctx.* 注入；`files` 增加客户端产物；构建需为 loader 产物（`factory(require)` Lazy-CJS + revisioned /plugins 服务）增加打包步骤（dist/ 纯 ESM tsc 产物不满足 loader 契约）；dist 提交制纪律不变。
-- **版本契约**：沿用"每次 DSH 升级重核 peer/client 契约"纪律（当前宿主线 0.2.2-rc.3）。rc.2 起客户端注入包（`ui-settings`/`ui-renderer`/`ui-slots`/`ui-session`/`ui-chat`/`ui-conversation`/`ui-tool`/`locale`）随宿主版本整体更新，rc.2 与 rc.3 的注入包 `lib/client.js` 字节相同；设置外壳 `settings-general` 由宿主提供，rc.3 仅把内嵌版本号改为 `0.2.2-rc.3`。
+- **版本契约**：沿用"每次 DSH 升级重核 peer/client 契约"纪律（当前验证宿主线 = `SUPPORTED_HOSTS`：`0.2.2-rc.5` 与 `0.2.3-alpha.2`；peer 下限 `^0.2.2-rc.3`，`rc.3`/`rc.4` 可装但不进矩阵，见 operations.md）。rc.2 起客户端注入包（`ui-settings`/`ui-renderer`/`ui-slots`/`ui-session`/`ui-chat`/`ui-conversation`/`ui-tool`/`locale`）随宿主版本整体更新，rc.2 与 rc.3 的注入包 `lib/client.js` 字节相同；设置外壳 `settings-general` 由宿主提供，rc.3 仅把内嵌版本号改为 `0.2.2-rc.3`。
 - **性能**：读服务分页/截断沿用既有上限；推送增量合并节流（如 usage 跳动按 500ms 合并）；工作台打开时惰性加载（客户端模块惰性语义）。
 - **i18n**：UI 文案跟随 DSH 客户端语言约定；记忆内容原样展示（不翻译）。
 

@@ -1,10 +1,28 @@
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, openSync, readdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { Index } from "./db.js";
 import { indexDb, ensureLayout, adHocNotesDir, resolveWorkspacePath } from "./paths.js";
 import { newEntryId } from "./ids.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
+import { utf8ByteLength } from "./utf8.js";
 import { deleteAdHocNoteFile, noteFilePath, readWorkspaceText, writeAdHocNoteFile } from "./workspace.js";
+/** Longest provenance value recorded: session ids and origin labels are short
+ *  identifiers, and an unbounded host string must not bloat the notes table. */
+const MAX_PROVENANCE_CHARS = 200;
+/** Normalize an untrusted provenance value: flatten control characters (audit
+ *  and status rendering split lines on them), redact secrets, cap the length
+ *  and treat blank as absent. */
+function normalizeProvenance(value) {
+    if (value === undefined) {
+        return null;
+    }
+    const flattened = value.trim().replace(/[\t\n\r\u2028\u2029\u0085]+/g, " ");
+    if (!flattened) {
+        return null;
+    }
+    return redactSecrets(flattened).text.slice(0, MAX_PROVENANCE_CHARS);
+}
 /** Codex seeds extensions/ad_hoc/instructions.md at every startup with
  *  create_new semantics (extensions/ad_hoc.rs); memcurio mirrors that so the
  *  authoritative/untrusted note contract actually reaches the model. The file
@@ -72,6 +90,66 @@ function slugify(content) {
  *  the model never edits memory files directly during sessions. The content
  *  cap lives in core so every entry point (plugin tools, future host services) shares it. */
 export const MAX_ADHOC_NOTE_CHARS = 20_000;
+/** Hard quota for the notes directory. The workspace reader refuses more than
+ *  MAX_WORKSPACE_FILES (4096) markdown files, which would wedge search,
+ *  snapshot and planConsolidation for the WHOLE store; the note entry point
+ *  must refuse growth long before that, with headroom for rollout summaries and
+ *  skills (round-3 review S2). 512 notes and 8 MiB leave >3.5x room on the file
+ *  count and stay far below the 1 MiB single-file cap on the byte side. */
+export const MAX_ADHOC_NOTE_FILES = 512;
+export const MAX_ADHOC_NOTES_BYTES = 8 * 1024 * 1024;
+/** Current notes-directory usage against the hard quota. Best effort: a file
+ *  that vanishes between readdir and lstat is simply not counted. */
+export function adHocNotesUsage(root) {
+    let entries;
+    try {
+        entries = readdirSync(adHocNotesDir(root), { withFileTypes: true });
+    }
+    catch {
+        entries = [];
+    }
+    const dir = adHocNotesDir(root);
+    let files = 0;
+    let bytes = 0;
+    for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith(".md") || entry.name.startsWith(".") || EXCLUDED_NOTE_FILES.has(entry.name)) {
+            continue;
+        }
+        files += 1;
+        try {
+            bytes += lstatSync(join(dir, entry.name)).size;
+        }
+        catch {
+            // vanished between readdir and lstat: not part of the quota
+        }
+    }
+    return {
+        files,
+        bytes,
+        maxFiles: MAX_ADHOC_NOTE_FILES,
+        maxBytes: MAX_ADHOC_NOTES_BYTES,
+        overQuota: files >= MAX_ADHOC_NOTE_FILES || bytes >= MAX_ADHOC_NOTES_BYTES,
+    };
+}
+/** Best-effort audit for a rejected note. The rejection itself must propagate
+ *  even when the store cannot be opened. */
+async function auditAdHocRejection(root, action, namespace, detail) {
+    try {
+        ensureLayout(root);
+        const idx = await Index.create(indexDb(root));
+        try {
+            idx.withTransaction(() => {
+                idx.audit(action, namespace, detail);
+            });
+        }
+        finally {
+            idx.close();
+        }
+    }
+    catch {
+        // diagnostics must never hide the rejection
+    }
+}
 export async function addAdHocNote(root, content, kind = "remember", options = {}) {
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
@@ -109,9 +187,22 @@ export async function addAdHocNote(root, content, kind = "remember", options = {
     }
     if (options.isPaused?.())
         throw new Error("memcurio: memory is disabled for this workspace");
+    // Hard quota on the notes directory (round-3 review S2): reject growth here,
+    // with an audit row, long before listWorkspaceFiles would throw "more than
+    // 4096 markdown files" and wedge every search/plan/snapshot path.
+    const noteBytes = utf8ByteLength(redacted.text);
+    const usage = adHocNotesUsage(root);
+    if (usage.files + 1 > MAX_ADHOC_NOTE_FILES || usage.bytes + noteBytes > MAX_ADHOC_NOTES_BYTES) {
+        const detail = `note rejected: notes quota reached (${String(usage.files)}/${String(MAX_ADHOC_NOTE_FILES)} files, ${String(usage.bytes)}/${String(MAX_ADHOC_NOTES_BYTES)} bytes; new note ${String(noteBytes)} bytes)`;
+        await auditAdHocRejection(root, "adhoc.quota", kind, detail);
+        throw new Error(`ad-hoc note rejected: ${detail.replace(/^note rejected: /, "")}; consolidate or remove notes before adding more`);
+    }
     const now = new Date();
     ensureLayout(root);
     const id = newEntryId();
+    // v12 provenance (B7): recorded with the row, never used as an authority.
+    const sessionId = normalizeProvenance(options.sessionId);
+    const origin = normalizeProvenance(options.origin);
     // The random entry-id suffix removes the same-second filename TOCTOU race
     // between concurrent writers while keeping the slug segment within the
     // workspace filename allowlist.
@@ -123,6 +214,9 @@ export async function addAdHocNote(root, content, kind = "remember", options = {
         content: redacted.text,
         createdAt: now.toISOString(),
         applied: false,
+        sessionId,
+        origin,
+        revokedAt: null,
     };
     writeAdHocNoteFile(root, filename, redacted.text);
     if (options.isPaused?.()) {
@@ -271,6 +365,13 @@ export async function pendingAdHocNotes(root, opts) {
     const remergeRejects = [];
     for (const row of rows) {
         seen.add(row.filename);
+        // A revoked note (B7) is permanently out of the merge pipeline: its file is
+        // kept, but it is never reported as pending and never settled. Adding its
+        // filename to `seen` above is what keeps adoption from re-importing the
+        // still-present file as a brand-new note.
+        if (row.revokedAt !== null) {
+            continue;
+        }
         const path = noteFilePathLenient(root, row.filename);
         if (path === null || !existsSync(path)) {
             // Note file deleted or unresolvable: nothing to merge. Skipping is the
@@ -298,6 +399,24 @@ export async function pendingAdHocNotes(root, opts) {
             }
             if (!fileText.trim()) {
                 out.push(row);
+                continue;
+            }
+            // The entry-point scan happened when the note was created; a hand edit
+            // after that (the file is authoritative) can introduce an injection
+            // payload, and the unapplied branch used to only redact it (round-3
+            // review S3). Gate it exactly like the applied re-merge branch: never
+            // report the bytes, audit once (settle=true only, so plan stays
+            // read-only). The row is NOT settled as applied: settling would silently
+            // drop the note's legitimate content, and a repaired file re-merges as a
+            // normal applied-note edit.
+            const pendingFlags = sanitizeForInjection(fileText);
+            if (!pendingFlags.safe) {
+                remergeRejects.push({
+                    filename: row.filename,
+                    flag: pendingFlags.flags[0] ?? "unsafe",
+                    hash: createHash("sha1").update(fileText).digest("hex"),
+                    stage: "pending",
+                });
                 continue;
             }
             // Same normalization as the applied branch, so a hand-edited secret
@@ -329,6 +448,7 @@ export async function pendingAdHocNotes(root, opts) {
                 // spam stops while the file stays poisoned but a different poisoned
                 // edit is audited as a fresh incident.
                 hash: createHash("sha1").update(fileText).digest("hex"),
+                stage: "remerge",
             });
             continue;
         }
@@ -373,7 +493,7 @@ export async function pendingAdHocNotes(root, opts) {
                     if (known.get(rejected.filename) === rejected.hash) {
                         continue;
                     }
-                    idx.audit("warn.promptware", "remember", `note re-merge rejected for injection pattern: ${rejected.flag} (${rejected.filename})`);
+                    idx.audit("warn.promptware", "remember", `note ${rejected.stage === "pending" ? "content" : "re-merge"} rejected for injection pattern: ${rejected.flag} (${rejected.filename})`);
                     known.set(rejected.filename, rejected.hash);
                     dirty = true;
                 }
@@ -447,6 +567,11 @@ export async function pendingAdHocNotes(root, opts) {
                     content: redacted,
                     createdAt: new Date().toISOString(),
                     applied: false,
+                    // An adopted orphan has no host session; the origin records that the
+                    // note entered through adoption rather than a remember call (B7).
+                    sessionId: null,
+                    origin: "adoption",
+                    revokedAt: null,
                 };
                 idx.withTransaction(() => {
                     idx.noteAdd(note);
@@ -468,6 +593,190 @@ export async function markAdHocNotesApplied(root, ids) {
     const idx = await Index.create(indexDb(root));
     try {
         idx.noteMarkApplied(ids);
+    }
+    finally {
+        idx.close();
+    }
+}
+/**
+ * Revoke ONE ad-hoc note (B7). Revocation is a tombstone, never a deletion:
+ *  - only a NEVER-APPLIED note is revocable (an applied note is already part of
+ *    the summary; its removal goes through the forget/purge path);
+ *  - the note file and the row are kept (the append-only note contract and the
+ *    audit trail both depend on them), only revoked_at is set;
+ *  - the tombstone is audited as `notes.revoked` (a refusal as
+ *    `notes.revoke_rejected`), so a silent revocation is impossible.
+ */
+export async function revokeNote(root, id, options = {}) {
+    if (options.isPaused?.())
+        throw new Error("memcurio: memory is disabled for this workspace");
+    const normalizedId = id.trim();
+    if (!normalizedId) {
+        throw new Error("note id must not be empty");
+    }
+    const reason = normalizeProvenance(options.reason);
+    const idx = await Index.create(indexDb(root));
+    try {
+        let result = { id: normalizedId, revoked: false, reason: "not_found" };
+        idx.withTransaction(() => {
+            const note = idx.noteGet(normalizedId);
+            if (note === undefined) {
+                result = { id: normalizedId, revoked: false, reason: "not_found" };
+                return;
+            }
+            const outcome = idx.noteRevoke(normalizedId, new Date().toISOString());
+            const detail = (suffix) => `${note.filename} id=${normalizedId} session=${note.sessionId ?? "-"} origin=${note.origin ?? "-"}${suffix}`.slice(0, 300);
+            if (outcome === "revoked") {
+                result = { id: normalizedId, revoked: true, filename: note.filename };
+                idx.audit("notes.revoked", note.kind, detail(reason === null ? "" : ` reason=${reason}`));
+                return;
+            }
+            if (outcome === "applied") {
+                // Already merged: point at the destructive paths instead of pretending
+                // the note can be un-merged.
+                result = {
+                    id: normalizedId,
+                    revoked: false,
+                    reason: "applied",
+                    filename: note.filename,
+                    suggestedActions: ["forget", "purge"],
+                };
+                idx.audit("notes.revoke_rejected", note.kind, detail(" reason=already_applied; use forget/purge to remove the merged fact"));
+                return;
+            }
+            result = { id: normalizedId, revoked: false, reason: outcome, filename: note.filename };
+        });
+        return result;
+    }
+    finally {
+        idx.close();
+    }
+}
+/** Every note row INCLUDING revoked and applied ones, with provenance and the
+ *  file state. The read face of B7: listAdHocNotes (the merge-pipeline read)
+ *  and this extended view never disagree because they share the rows table. */
+export async function listNotesExtended(root) {
+    const notes = await listAdHocNotes(root);
+    return notes.map((note) => {
+        const path = noteFilePathLenient(root, note.filename);
+        if (path === null) {
+            return { ...note, fileExists: false, fileBytes: null };
+        }
+        try {
+            const stat = lstatSync(path);
+            return stat.isFile()
+                ? { ...note, fileExists: true, fileBytes: stat.size }
+                : { ...note, fileExists: false, fileBytes: null };
+        }
+        catch {
+            return { ...note, fileExists: false, fileBytes: null };
+        }
+    });
+}
+// ---------------------------------------------- revoked-note compaction (quota)
+/** One day in milliseconds: the tombstone age is measured in whole days. */
+const DAY_MS = 86_400_000;
+/**
+ * Reclaim quota from REVOKED ad-hoc notes (B7 follow-up). Revocation is a
+ * tombstone, not a deletion, and the file-count/byte quota counts the
+ * tombstoned files until this compaction removes them. The deletion is
+ * deliberately narrow:
+ *  - only rows with a non-null `revoked_at` strictly older than the cutoff are
+ *    considered: applied and pending notes are never touched (an applied note
+ *    is committed memory; a pending one is still consolidation input);
+ *  - the note FILE is removed first and the row second: a row whose file cannot
+ *    be removed safely is kept, so a still-present file can never become an
+ *    orphan that adoption re-imports after the tombstone row is gone;
+ *  - the row delete is guarded again in SQL (`applied = 0`,
+ *    `revoked_at < cutoff`), and the delete plus the `notes.compacted` audit row
+ *    share one transaction.
+ *
+ * The security-ledger mirror (`notes.compacted`) is written by the operator
+ * surface (scripts/memcurio-restore.ts) that owns actor/opt-in evidence, the
+ * same split as notes.revoked (core audit → api/CLI ledger mirror).
+ */
+export async function compactRevokedNotes(root, options) {
+    const olderThanDays = options.olderThanDays;
+    if (!Number.isSafeInteger(olderThanDays) || olderThanDays < 0) {
+        throw new Error("olderThanDays must be a non-negative integer");
+    }
+    const nowMs = options.now === undefined ? Date.now() : options.now.getTime();
+    if (!Number.isFinite(nowMs)) {
+        throw new Error("now must be a valid Date");
+    }
+    const cutoffDate = new Date(nowMs - olderThanDays * DAY_MS);
+    if (Number.isNaN(cutoffDate.getTime())) {
+        throw new Error("olderThanDays is out of range");
+    }
+    const cutoff = cutoffDate.toISOString();
+    const cutoffMs = cutoffDate.getTime();
+    const idx = await Index.create(indexDb(root));
+    try {
+        const candidates = idx.noteList().filter((note) => {
+            // Applied = already merged memory; revokedAt null = still pending input.
+            if (note.applied || note.revokedAt === null) {
+                return false;
+            }
+            const revokedMs = Date.parse(note.revokedAt);
+            // A malformed tombstone is kept: it cannot be proven old.
+            return Number.isFinite(revokedMs) && revokedMs < cutoffMs;
+        });
+        const freed = new Map();
+        let retained = 0;
+        for (const note of candidates) {
+            const path = noteFilePathLenient(root, note.filename);
+            if (path === null) {
+                // Escaping/unresolvable path: never delete the row behind the file.
+                retained += 1;
+                continue;
+            }
+            let size = 0;
+            try {
+                const stat = lstatSync(path);
+                if (!stat.isFile()) {
+                    // A directory/symlink swapped in for the note file: not ours to unlink.
+                    retained += 1;
+                    continue;
+                }
+                size = stat.size;
+            }
+            catch (err) {
+                if (err.code !== "ENOENT") {
+                    retained += 1;
+                    continue;
+                }
+                // File already gone: the row is the only thing left to reclaim.
+                freed.set(note.id, 0);
+                continue;
+            }
+            try {
+                unlinkSync(path);
+            }
+            catch (err) {
+                if (err.code !== "ENOENT") {
+                    retained += 1;
+                    continue;
+                }
+                // Unlinked by a concurrent compaction between lstat and unlink: the
+                // row still gets reclaimed, but do not claim bytes this call did not free.
+                size = 0;
+            }
+            freed.set(note.id, size);
+        }
+        if (freed.size === 0) {
+            return { deleted: 0, bytes: 0, cutoff, retained };
+        }
+        const reclaimable = [...freed.keys()];
+        let deleted = [];
+        idx.withTransaction(() => {
+            deleted = idx.noteDeleteRevoked(reclaimable, cutoff);
+            if (deleted.length > 0) {
+                const bytes = deleted.reduce((sum, id) => sum + (freed.get(id) ?? 0), 0);
+                idx.audit("notes.compacted", "extensions/ad_hoc/notes", `deleted=${String(deleted.length)} bytes=${String(bytes)} cutoff=${cutoff} olderThanDays=${String(olderThanDays)}`);
+            }
+        });
+        const bytes = deleted.reduce((sum, id) => sum + (freed.get(id) ?? 0), 0);
+        return { deleted: deleted.length, bytes, cutoff, retained };
     }
     finally {
         idx.close();

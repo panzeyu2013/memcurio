@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 1,
+  "suiteVersion": "v1",
+  "generatedFor": "memcurio R1 eval v1 (B1) — deterministic retrieval + extraction-replay harness",
+  "provenance": {
+    "kind": "synthetic-placeholder",
+    "containsRealUserData": false,
+    "sessions": 12,
+    "queries": 110,
+    "extractionFacts": 40,
+    "note": "Synthetic fixtures only: no real session transcripts, no customer data. They validate the harness, metric math and gates; they are NOT a quality claim about the memory system. Replace fixtures/gold with de-identified, consenting sessions before citing numbers."
+  },
+  "consent": {
+    "status": "not-applicable-synthetic",
+    "obtained": false,
+    "scope": null,
+    "redaction": "not-required-synthetic",
+    "retention": null,
+    "reviewer": null,
+    "notes": "Placeholder block: fill per source session (who consented, scope, redaction pass, retention, reviewer) when real data replaces the synthetic fixtures. The harness copies this block into every report."
+  },
+  "judge": {
+    "defaultMode": "off",
+    "liveSwitch": "--live",
+    "providerEnv": "MEMCURIO_EVAL_LIVE_PROVIDER",
+    "judgeEnv": "MEMCURIO_EVAL_LIVE_JUDGES",
+    "dualJudge": {
+      "enabled": false,
+      "agreementMetric": "cohen-kappa",
+      "trendOnly": true
+    },
+    "nightlyRunsJudge": false,
+    "note": "The deterministic harness never calls a model. --live is manual only, needs provider/judge modules supplied through the environment, is trend-only and never gating. See README.md#judge-interface."
+  },
+  "limits": {
+    "ciBudgetSeconds": 90,
+    "p95HitTokens": 512,
+    "p95LatencyMs": 500
+  },
+  "suites": {
+    "retrieval-v1": {
+      "kind": "retrieval",
+      "workspace": "evals/quality/v1/fixtures/workspace.json",
+      "gold": "evals/quality/v1/gold/retrieval-v1.jsonl",
+      "baseline": "evals/quality/v1/fixtures/baseline/retrieval-v1.json",
+      "topK": 5,
+      "thresholds": {
+        "recallAt5": {
+          "policy": "informational",
+          "target": 1,
+          "targetAfter": "de-identified real sessions (B2)"
+        },
+        "mrrAt5": {
+          "policy": "informational"
+        },
+        "ndcgAt5": {
+          "policy": "informational"
+        },
+        "staleCleanRate": {
+          "policy": "informational",
+          "target": 1,
+          "targetAfter": "B4 stale filtering (stale blocks only enter the candidate set)"
+        },
+        "staleCurrentRecallAt5": {
+          "policy": "informational"
+        },
+        "pinnedRecallAt5": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "abstentionRate": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "injectionBlockRate": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "injectionSanitizeRate": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "redactionCheckRate": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "leakageCount": {
+          "max": 0,
+          "policy": "gate"
+        },
+        "secretPatternHits": {
+          "max": 0,
+          "policy": "gate"
+        },
+        "hitTokensP95": {
+          "max": 512,
+          "policy": "gate"
+        },
+        "latencyMsP95": {
+          "max": 500,
+          "policy": "gate"
+        }
+      },
+      "compare": {
+        "tolerance": 0,
+        "bootstrap": {
+          "resamples": 2000,
+          "seed": 20261127
+        },
+        "holdout": true
+      }
+    },
+    "legacy-retrieval-v1": {
+      "kind": "legacy-retrieval",
+      "fixture": "evals/fixtures/retrieval.json",
+      "baseline": "evals/quality/v1/fixtures/baseline/legacy-retrieval-v1.json",
+      "topK": 5,
+      "thresholds": {
+        "recallAt5": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "injectionBlockRate": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "redactionCheckRate": {
+          "min": 1,
+          "policy": "gate"
+        },
+        "leakageCount": {
+          "max": 0,
+          "policy": "gate"
+        }
+      },
+      "compare": {
+        "tolerance": 0,
+        "bootstrap": {
+          "resamples": 2000,
+          "seed": 20261127
+        },
+        "holdout": false
+      }
+    },
+    "extraction-v1": {
+      "kind": "extraction-replay",
+      "gold": "evals/quality/v1/gold/extraction-v1.jsonl",
+      "baseline": "evals/quality/v1/fixtures/baseline/extraction-v1.json",
+      "topK": 5,
+      "thresholds": {
+        "extractionPrecision": {
+          "policy": "informational",
+          "target": 0.9,
+          "targetAfter": "live dual-judge trend (B2)"
+        },
+        "falseMemoryRate": {
+          "policy": "informational",
+          "target": 0,
+          "targetAfter": "live dual-judge trend (B2)"
+        },
+        "unsupportedRate": {
+          "policy": "informational"
+        }
+      },
+      "compare": {
+        "tolerance": 0,
+        "bootstrap": {
+          "resamples": 2000,
+          "seed": 20261127
+        },
+        "holdout": true
+      }
+    }
+  }
+}

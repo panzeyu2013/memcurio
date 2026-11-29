@@ -1,17 +1,23 @@
+import { randomUUID } from "node:crypto";
 import { DEFAULT_MAX_INJECT_TOKENS, fitContext, memorySummaryViolation } from "./core/budget.js";
 import { ConsolidationSummaryError } from "./core/consolidate.js";
 import { resolve } from "node:path";
 import { loadConfig } from "./core/config.js";
 import { pipelineConfig } from "./core/config.js";
-import { ConsolidationContentionError, LlmLoopConsolidateProvider, RuleConsolidateProvider, runConsolidation } from "./core/consolidate.js";
-import { Index } from "./core/db.js";
+import { ADHOC_GROUP, ConsolidationContentionError, currentMemoryKeepSet, drainPruneOutbox, LlmLoopConsolidateProvider, recoverWorkspaceState, RuleConsolidateProvider, runConsolidation, WORKSPACE_WRITE_LEASE_KEY, WORKSPACE_WRITE_LEASE_MS, WorkspaceOversizedError } from "./core/consolidate.js";
+import { CAPACITY_BACKOFF_MS, CapacityError, MEMORY_HARD_BYTES, memoryBlocksToken, parseMemoryBlocks } from "./core/capacity.js";
+import { Index, isPendingNote } from "./core/db.js";
+import type { MemoryBlocksSync } from "./core/db.js";
 import type { ExtractProvider, EvidenceInput, RolloutSnapshot } from "./core/extract.js";
 import { createEvidenceSnapshot, enqueueExtractionJob, LlmExtractProvider, policyRepairAuditor, processExtractionQueue, ProviderNotConfiguredError, stageSession } from "./core/extract.js";
 import { renderHitBlock, renderStaticContext } from "./core/inject.js";
-import { memoryWorkspace, rootDir as coreRoot, ensureLayout, indexDb } from "./core/paths.js";
-import { searchMemory, registerMemoryUsage } from "./core/search.js";
+import { readLenientText } from "./core/lenient.js";
+import { StateLayoutError, assertStateLayout, memoryWorkspace, rootDir as coreRoot, ensureLayout, indexDb } from "./core/paths.js";
+import { resolveMemoryUsage, searchMemory, registerMemoryUsage, usageRefsOfPlan } from "./core/search.js";
+import type { SearchBackendKind } from "./core/search-backend.js";
 import { clearSessionLease, markActivityFailure, publishActivitySafely, readActivityState, readStoreOrigin, recordStoreOrigin, touchSessionLease, touchStoreOriginActivity, writeActivityToken } from "./core/store-meta.js";
-import { deleteRolloutSummary, hasWorkspaceChanges, listWorkspaceFiles, readWorkspaceText } from "./core/workspace.js";
+import { hasWorkspaceChanges, listWorkspaceFiles, readWorkspaceText } from "./core/workspace.js";
+import { hasPendingRecovery, isRecoveryPending, RecoveryPendingError } from "./core/generation.js";
 import { WorkerAbortedError, WorkerProviderError, WorkerTimeoutError } from "./core/channel.js";
 import type { LlmChannel } from "./core/channel.js";
 
@@ -125,6 +131,10 @@ const AUTO_CONSOLIDATE_PAUSE_REPROBE_MS = 6 * 60 * 60 * 1000;
 const AUTO_CONSOLIDATE_RETRY_AT_KEY = "consolidation_auto_retry_at";
 const AUTO_CONSOLIDATE_KIND_KEY = "consolidation_auto_kind";
 const AUTO_CONSOLIDATE_NOTE_RETRY_AT_KEY = "consolidation_note_retry_at";
+/** R2-P2: one actionable operator repair hint persisted while the trigger is
+ *  blocked on a PRE-EXISTING over-hard document (the write only grew it). The
+ *  status/API face reads it; it is cleared when the store is repaired. */
+const CAPACITY_REPAIR_HINT_KEY = "consolidation_capacity_repair_hint";
 /** After a note-urgent run leaves actionable notes unconsumed, the next note
  *  bypass is gated for one hour: a bounded retry instead of re-running on
  *  every turn (the old behaviour) or waiting out the full 6h success cooldown. */
@@ -249,6 +259,34 @@ const BACKFILL_ID_CHUNK = 500;
 // listing keeps a burst of tool events (or one event with many operands) to a
 // single walk without letting the index drift stale for long.
 const WORKSPACE_LIST_TTL_MS = 5_000;
+/** P2-3: a static-context build that THROWS (a read-only/unopenable store, a
+ *  directory where memory_summary.md belongs) is retried on every pre-step
+ *  until the window closes. The host warn is already de-duplicated (R2-P5), but
+ *  the store itself kept no evidence: audit ONE bounded row per cooldown so the
+ *  audit tail can explain why a step injected no memory. The row is
+ *  best-effort — the store that causes the degradation is often exactly the one
+ *  that cannot record it (the host warn stays the channel there). */
+const STATIC_CONTEXT_DEGRADED_ACTION = "adapter.static_context_degraded";
+const STATIC_CONTEXT_DEGRADED_META_KEY = "static_context_degraded_at";
+const STATIC_CONTEXT_DEGRADED_COOLDOWN_MS = 60 * 60 * 1000;
+
+/** Sanitized class of a static-context build failure. The audit detail is
+ *  operator evidence and may be scanned by support tooling, so it must never
+ *  carry a path (fs errors embed the store root) or a raw driver message: keep
+ *  the errno/SQLite code or the error class name only (same rule as the API
+ *  degraded reasons). */
+function staticContextFailureCategory(error: unknown): string {
+  const candidate = error as { code?: unknown; name?: unknown } | null;
+  const code = typeof candidate?.code === "string" ? candidate.code : "";
+  if (/^E[A-Z0-9]{1,20}$/.test(code) || /^SQLITE_[A-Z0-9_]{1,40}$/.test(code)) {
+    return code;
+  }
+  const name = typeof candidate?.name === "string" ? candidate.name : "";
+  if (name !== "" && name !== "Error" && /^[A-Za-z][A-Za-z0-9_]{1,40}$/.test(name)) {
+    return name;
+  }
+  return "unclassified static-context error";
+}
 
 export interface AdapterOptions {
   log?: AdapterLog;
@@ -290,6 +328,29 @@ export interface AdapterOptions {
    *  global-scope adapters omit it so one workspace cannot cancel the shared
    *  store's consolidation. */
   consolidatePaused?: () => boolean;
+  /** B5 preview parity: the retrieval backend for the reserved
+   *  {@link MemcurioAdapter.buildDynamicContext} host API. A LIVE accessor (the
+   *  plugin passes the volatile Settings value) so flipping the setting is
+   *  honored without rebuilding the adapter; omitted defaults to the core
+   *  default (lexical). */
+  searchBackend?: () => SearchBackendKind;
+}
+
+/** Outcome of one MEMORY.md block-table backfill (B3/B4). */
+export interface MemoryBlocksBackfillResult {
+  /** missing: no MEMORY.md; degraded: unreadable-in-full (nothing rebuilt);
+   *  fresh: the content token already matches; rebuilt: tables rewritten. */
+  status: "missing" | "degraded" | "fresh" | "rebuilt";
+  /** sha256 content token of the handbook that is now mirrored. */
+  token?: string;
+  /** Block drafts parsed from the handbook (rebuilt only). */
+  blocks?: number;
+  /** Source edges written (rebuilt only). */
+  sources?: number;
+  /** Blocks whose content changed since the previous backfill. */
+  reinforced?: number;
+  /** Blocks that vanished from the handbook and were soft-deleted. */
+  softDeleted?: number;
 }
 
 export class MemcurioAdapter {
@@ -329,6 +390,10 @@ export class MemcurioAdapter {
   private paused = false;
   private readonly pauseWhen: (() => boolean) | undefined;
   private readonly consolidatePaused: (() => boolean) | undefined;
+  /** B5: live retrieval backend accessor for buildDynamicContext (undefined =
+   *  core default). Read on every build, never cached: a volatile Settings
+   *  change must apply to the next retrieval. */
+  private readonly searchBackend: (() => SearchBackendKind) | undefined;
 
   constructor(opts: AdapterOptions = {}) {
     this.root = resolve(opts.root ?? coreRoot());
@@ -345,6 +410,7 @@ export class MemcurioAdapter {
     this.durableQueue = opts.durableQueue === true;
     this.pauseWhen = opts.pauseWhen;
     this.consolidatePaused = opts.consolidatePaused;
+    this.searchBackend = opts.searchBackend;
   }
 
   state(sessionId: string): SessionState | undefined {
@@ -686,6 +752,36 @@ export class MemcurioAdapter {
     return files;
   }
 
+  /** A4/R1P2: ONE usage registration per interaction for a set of memory
+   *  workspace rels. MEMORY.md is NOT a stage-1 key: a native read/grep of the
+   *  handbook reuses the Task Group blocks it contains, so it goes through the
+   *  same block→citation resolver core/read.ts uses (per-call block cap) and the
+   *  result is merged into a SINGLE registerMemoryUsage call — the same rollout
+   *  named both directly (a rollout_summaries/ read) and by a block citation
+   *  then counts once per interaction. memory_summary.md stays derived routing
+   *  data and never counts. */
+  private async registerReadUsage(rels: readonly string[]): Promise<void> {
+    if (rels.length === 0) {
+      return;
+    }
+    const refs = new Set<string>();
+    for (const rel of rels) {
+      if (rel !== "MEMORY.md") {
+        refs.add(rel);
+      }
+    }
+    if (rels.includes("MEMORY.md")) {
+      const plan = resolveMemoryUsage(this.root, [{ rel: "MEMORY.md" }]);
+      for (const ref of usageRefsOfPlan(plan)) {
+        refs.add(ref);
+      }
+    }
+    if (refs.size === 0) {
+      return;
+    }
+    await registerMemoryUsage(this.root, [...refs]);
+  }
+
   /** Map a read-path file (or citation-bearing text) to stage-1 usage. Paths
    *  must be absolute workspace paths; text is scanned for rollout_summaries/
    *  citations. A directory read (grep/list on a memory folder) counts every
@@ -698,10 +794,10 @@ export class MemcurioAdapter {
     }
     const children = this.workspaceFiles().filter((r) => r === rel || r.startsWith(`${rel}/`));
     if (children.length > 0) {
-      await registerMemoryUsage(this.root, children);
+      await this.registerReadUsage(children);
       return;
     }
-    await registerMemoryUsage(this.root, [rel]);
+    await this.registerReadUsage([rel]);
   }
 
   /** Batched single-walk usage registration: resolve every candidate against
@@ -740,7 +836,7 @@ export class MemcurioAdapter {
     if (rels.length === 0) {
       return;
     }
-    await registerMemoryUsage(this.root, rels);
+    await this.registerReadUsage(rels);
   }
 
   /** Entry-side retention recycle: stagePruneRetention (db.ts) atomically
@@ -750,8 +846,9 @@ export class MemcurioAdapter {
   private stagePruneRetentionWithRows(
     idx: Index,
     maxUnusedDays: number,
+    keepKeys: readonly string[] = [],
   ): Array<{ rollout_key: string; artifact_filename: string | null }> {
-    return idx.stagePruneRetention(200, maxUnusedDays);
+    return idx.stagePruneRetention(200, maxUnusedDays, keepKeys);
   }
 
   /** Conservatively extract path operands of whitelisted read-only commands
@@ -1292,6 +1389,275 @@ export class MemcurioAdapter {
     return run;
   }
 
+  /** A1-extra: entry-side retention cleanup. Pruned-but-never-selected
+   *  stage-1 rows are dead weight; without this, a consolidation that never
+   *  succeeds (or never runs) grows stage1_outputs unbounded. Idempotent with
+   *  the same call inside the consolidation commit transaction. Deleted rows
+   *  are returned so their summary artifacts go through the A2 prune outbox
+   *  (archive + ledger) instead of being unlinked directly.
+   *  R2-1: callers MUST gate this behind entryRetentionSafety(); it must never
+   *  run over a store whose crash recovery has not converged. */
+  private pruneEntryRetention(idx: Index, cfg: ReturnType<typeof pipelineConfig>): void {
+    idx.metaDelete("retention_skipped_recovery");
+    idx.metaDelete("retention_skipped_lease");
+    // A3/R1T-3: the citation keep-set is read LENIENTLY. A handbook that
+    // exists but cannot be read in full (oversized hand edit) means the
+    // citations are UNKNOWN, not empty: every destructive retention step
+    // is skipped for this round and the skip is audited, instead of
+    // deleting the very rows/files the strict reader failed to see.
+    const keepSet = currentMemoryKeepSet(this.root, idx);
+    if (keepSet.degraded) {
+      if (idx.metaGet("retention_skipped_degraded") !== "1") {
+        idx.audit(
+          "prune.failed",
+          "MEMORY.md",
+          `retention skipped: handbook exists but is not fully readable${keepSet.oversized ? " (oversized)" : ""}; keep-set unknown, nothing deleted`,
+        );
+        idx.metaSet("retention_skipped_degraded", "1");
+      }
+    } else {
+      idx.metaDelete("retention_skipped_degraded");
+      // A3 keep-set: rollout summaries cited by the current handbook are
+      // load-bearing evidence and survive the age window even when their
+      // selected_for_phase2 flag was reset by re-extraction.
+      const citedFilenames = keepSet.filenames;
+      const keepKeys = citedFilenames.length > 0 ? idx.stageKeysForArtifactFilenames(citedFilenames) : [];
+      const pruned = this.stagePruneRetentionWithRows(idx, cfg.maxUnusedDays, keepKeys);
+      // Codex storage.rs:80 prune_rollout_summaries keep-set discipline:
+      // the DB's artifact-filename set IS the keep-set, and every
+      // rollout_summaries file outside it (row age-pruned, explicitly
+      // deleted, or lost in a crash between the row DELETE and the
+      // unlink) is an orphan that would keep stale MEMORY.md citations
+      // alive forever. A file cited by MEMORY.md is never an orphan (A3).
+      const keepFilenames = new Set([...idx.stageArtifactFilenames(), ...citedFilenames]);
+      const deletionRels = new Set<string>();
+      for (const row of pruned) {
+        if (row.artifact_filename) {
+          deletionRels.add(`rollout_summaries/${row.artifact_filename}`);
+        }
+      }
+      for (const rel of listWorkspaceFiles(this.root, "rollout_summaries")) {
+        if (!keepFilenames.has(rel.slice("rollout_summaries/".length))) {
+          deletionRels.add(rel);
+        }
+      }
+      if (pruned.length > 0 || deletionRels.size > 0) {
+        // A2: the entry-side prune used to unlink directly, bypassing the
+        // outbox/archive/ledger (review R1T-1). Route it through the same
+        // two-phase path as the commit: stage durably, then drain (archive
+        // copy + ledger row + real audit numbers).
+        const batchId = randomUUID().replaceAll("-", "");
+        idx.withTransaction(() => {
+          idx.pruneOutboxStage(batchId, [...deletionRels]);
+        });
+        const drained = drainPruneOutbox(this.root, idx, { retentionDays: cfg.resourceRetentionDays });
+        idx.audit(
+          "prune.retention",
+          "-",
+          `rows=${String(pruned.length)}, staged=${String(deletionRels.size)}, deleted=${String(drained.deleted.length)}, archived=${String(drained.archived.length)}, failed=${String(drained.failed.length)}, pending=${String(drained.pending)}`,
+        );
+        for (const failure of drained.failed) {
+          idx.audit("prune.failed", failure.rel, failure.error.slice(0, 300));
+        }
+      }
+    }
+  }
+
+  /** R3-S6: the destructive entry-side retention step runs INSIDE the
+   *  workspace write lease, after recovery has converged. Without it the prune
+   *  could delete an artifact/orphan while another process holds the lease
+   *  (e.g. a restore re-checking provenance under it), which contract.md used
+   *  to deny by claiming the entry path was serialized.
+   *
+   *  Deliberately SYNCHRONOUS on the caller's Index connection: the step was
+   *  synchronous before the lease was added, and making it async (an extra
+   *  Index.open + await inside the turn/end event handler) shifted the event
+   *  ordering — a dispose-time pause could land before the retire-time
+   *  extraction drain, turning a routed-provider failure into a paused release
+   *  (plugin-telemetry regression). The lease acquire/prune/release sequence
+   *  never yields, so the caller's ordering is unchanged. */
+  private pruneEntryRetentionWithLease(idx: Index, cfg: ReturnType<typeof pipelineConfig>): void {
+    const root = this.root;
+    const owner = randomUUID();
+    if (!idx.consolidationAcquire(WORKSPACE_WRITE_LEASE_KEY, owner, new Date().toISOString(), WORKSPACE_WRITE_LEASE_MS)) {
+      // A foreign writer owns the store right now: skip this pass (audited
+      // once) and let the next one prune. Contention is never an error.
+      if (idx.metaGet("retention_skipped_lease") !== "1") {
+        idx.metaSet("retention_skipped_lease", "1");
+        idx.audit(
+          "prune.failed",
+          "-",
+          "entry retention skipped: another writer holds the workspace lease; no evidence deleted this pass",
+        );
+      }
+      return;
+    }
+    try {
+      // The lease is also a recovery fence: a writer that crashed mid-apply
+      // before we acquired it leaves a pending generation whose rollback side
+      // may cite the very evidence this prune would delete. Re-check under the
+      // lease instead of trusting the earlier probe.
+      if (isRecoveryPending(root) || hasPendingRecovery(root)) {
+        if (idx.metaGet("retention_skipped_recovery") !== "1") {
+          idx.metaSet("retention_skipped_recovery", "1");
+          idx.audit(
+            "prune.failed",
+            "-",
+            "entry retention skipped: crash recovery is pending under the workspace lease; no evidence deleted this pass",
+          );
+        }
+        return;
+      }
+      try {
+        // Round-3 S1: never prune through an unsafe state/ tree. The fence is
+        // cheap and keeps the destructive step fail-closed with evidence.
+        assertStateLayout(root);
+      } catch (err) {
+        if (err instanceof StateLayoutError) {
+          if (idx.metaGet("retention_skipped_unsafe_layout") !== "1") {
+            idx.metaSet("retention_skipped_unsafe_layout", "1");
+            idx.audit("prune.failed", "-", `entry retention skipped: unsafe state layout (${err.message})`.slice(0, 300));
+          }
+          return;
+        }
+        throw err;
+      }
+      idx.metaDelete("retention_skipped_unsafe_layout");
+      this.pruneEntryRetention(idx, cfg);
+    } finally {
+      try {
+        idx.consolidationRelease(WORKSPACE_WRITE_LEASE_KEY, owner);
+      } catch {
+        void 0;
+      }
+    }
+  }
+
+  // ------------------------------------------------- memory block mirror (B3/B4)
+
+  /**
+   * Content-token driven backfill of the v12 block mirror (memory_blocks +
+   * memory_block_sources). CALLERS ARE THE MOAT: only adoption/bootstrap and
+   * the engine drain invoke this — never `Index.create` and never a search hot
+   * path (an open must not pay for a handbook parse, and a read must never
+   * rebuild tables as a side effect; that was the review's explicit condition).
+   *
+   * Guards:
+   * - MEMORY.md is read LENIENTLY. Missing means "nothing to mirror"; a
+   *   TRUNCATED read means the middle of the file is unknown, so the mirror is
+   *   NOT rebuilt from partial content (that would soft-delete live blocks and
+   *   drop their citation protection). The skip is audited once per size.
+   * - The sha256 content token (memory_blocks_content_hash) makes the steady
+   *   path a single read + compare.
+   * - A handbook edit is picked up by the next boot/drain, exactly the
+   *   "rebuild on the next boot after MEMORY.md changed" requirement.
+   */
+  private syncMemoryBlocksWithIndex(idx: Index, reason: string): MemoryBlocksBackfillResult {
+    let read: ReturnType<typeof readLenientText>;
+    try {
+      read = readLenientText(this.root, "MEMORY.md");
+    } catch {
+      // Unreadable path (directory, permission error): nothing safe to mirror.
+      return { status: "degraded" };
+    }
+    if (read.missing) {
+      return { status: "missing" };
+    }
+    if (read.truncated) {
+      const marker = `${String(read.bytes)}:${String(read.oversize)}`;
+      if (idx.metaGet("memory_blocks_skipped_degraded") !== marker) {
+        idx.metaSet("memory_blocks_skipped_degraded", marker);
+        idx.audit(
+          "blocks.skipped_degraded",
+          "MEMORY.md",
+          `block mirror not rebuilt: handbook is not readable in full (bytes=${String(read.bytes)}, oversize=${String(read.oversize)}); keep-set falls back to the parser`,
+        );
+      }
+      return { status: "degraded" };
+    }
+    // Clear a stale skip marker only when one exists: the steady path must stay
+    // read-only (one read + token compare, no WAL write on every drain).
+    if (idx.metaGet("memory_blocks_skipped_degraded") !== undefined) {
+      idx.metaDelete("memory_blocks_skipped_degraded");
+    }
+    const token = memoryBlocksToken(read.text);
+    // A matching token is not proof of an intact mirror: a self-heal by a build
+    // that did not clear the derived meta recreated an EMPTY block table while
+    // the token survived, so "fresh" would keep the mirror empty forever and
+    // every citation would silently lose its retention protection (R4V-1). An
+    // empty mirror next to a handbook that parses blocks is lost: rebuild. A
+    // handbook with genuinely zero blocks stays fresh (the steady path writes
+    // nothing).
+    if (idx.memoryBlocksContentHash() === token && (idx.memoryBlocksCount() > 0 || parseMemoryBlocks(read.text).length === 0)) {
+      return { status: "fresh", token };
+    }
+    const drafts = parseMemoryBlocks(read.text, { adhocHeader: ADHOC_GROUP });
+    let sync: MemoryBlocksSync | undefined;
+    idx.withTransaction(() => {
+      sync = idx.blocksReplace(drafts, { syncedAt: new Date().toISOString(), contentHash: token });
+    });
+    idx.audit(
+      "blocks.backfill",
+      "MEMORY.md",
+      `reason=${reason}, blocks=${String(drafts.length)}, sources=${String(sync?.sources ?? 0)}, new=${String(sync?.inserted ?? 0)}, updated=${String(sync?.updated ?? 0)}, reinforced=${String(sync?.reinforced ?? 0)}, soft_deleted=${String(sync?.softDeleted ?? 0)}`,
+    );
+    return {
+      status: "rebuilt",
+      token,
+      blocks: drafts.length,
+      ...(sync === undefined
+        ? {}
+        : { sources: sync.sources, reinforced: sync.reinforced, softDeleted: sync.softDeleted }),
+    };
+  }
+
+  /** Public backfill entry point for the plugin's adoption/bootstrap and
+   *  dormant-sweep hooks. Opens its own connection; the drain path reuses the
+   *  connection it already holds via the private variant. */
+  async syncMemoryBlocks(options: { reason?: string } = {}): Promise<MemoryBlocksBackfillResult> {
+    const reason = options.reason ?? "drain";
+    ensureLayout(this.root);
+    const idx = await Index.create(indexDb(this.root));
+    try {
+      return this.syncMemoryBlocksWithIndex(idx, reason);
+    } finally {
+      idx.close();
+    }
+  }
+
+  /** R2-1: the entry-side retention prune may only run on a recovered store.
+   *  A pending generation's ROLLBACK side may still cite evidence the prune
+   *  would delete; the recovery then restores the citation to a file that is
+   *  already gone and every later model-backed consolidation fails
+   *  deterministically on provenance validation (round-2 review P1-1).
+   *  Recovery runs first (under its own workspace lease); only a store that is
+   *  clean afterwards may be pruned. pending/skipped/error means "unknown",
+   *  never "safe": the destructive step is skipped this pass and the rest of
+   *  the pipeline still runs — runConsolidation's own recovery then parks the
+   *  store as blocked(recovery) exactly as before. */
+  private async entryRetentionSafety(): Promise<boolean> {
+    const root = this.root;
+    let pending: boolean;
+    try {
+      pending = isRecoveryPending(root) || hasPendingRecovery(root);
+    } catch {
+      // An unreadable recovery state is "unknown", never "safe".
+      return false;
+    }
+    if (!pending) {
+      return true;
+    }
+    const outcome = await recoverWorkspaceState(root, { reason: "pre-prune" });
+    if (outcome.status !== "clean" && outcome.status !== "recovered") {
+      return false;
+    }
+    try {
+      return !isRecoveryPending(root) && !hasPendingRecovery(root);
+    } catch {
+      return false;
+    }
+  }
+
   private async runMaybeConsolidate(): Promise<void> {
     const root = this.root;
     if (this.isPaused()) {
@@ -1305,8 +1671,18 @@ export class MemcurioAdapter {
     const modelChannel = this.modelChannel();
     const usableChannel =
       modelChannel && typeof modelChannel.agent === "function" ? modelChannel : undefined;
-    const actionableNote = (note: { kind: string; applied: boolean }): boolean =>
-      !note.applied && (usableChannel !== undefined || note.kind === "remember");
+    // A revoked note (B7) is never mergeable: counting it as work would keep the
+    // automatic trigger running no-op batches forever.
+    // The pending definition lives in core (R4V-P4); this wrapper only adds the
+    // channel condition the automatic drain needs.
+    const actionableNote = (note: { kind: string; applied: boolean; revokedAt?: string | null }): boolean =>
+      isPendingNote(note) && (usableChannel !== undefined || note.kind === "remember");
+    // R2-1: crash recovery must run BEFORE the destructive entry-side retention
+    // prune. A pending generation's rollback side can still cite evidence this
+    // prune would delete; the rollback then restores a dangling citation and
+    // every later model-backed consolidation fails deterministically on
+    // provenance validation (round-2 review P1-1).
+    const entryPruneSafe = await this.entryRetentionSafety();
     try {
       // The pipeline config is loaded before the entry prune: the retention
       // recycle needs maxUnusedDays to also drop never-selected rows whose
@@ -1317,6 +1693,17 @@ export class MemcurioAdapter {
       let cooldownMs: number | undefined;
       let exhausted = false;
       try {
+        // B3/B4 drain hook: refresh the MEMORY.md block mirror BEFORE the
+        // entry-side retention reads its keep-set (a fresh mirror is the
+        // preferred keep-set source and carries pinned/stale classification).
+        // Content-token gated, so a steady store pays one lenient handbook read
+        // per trigger and never re-parses; a backfill failure must not block the
+        // drain — the shared parser is the fallback and stays correct.
+        try {
+          this.syncMemoryBlocksWithIndex(idx, "drain");
+        } catch {
+          // best effort: protection layer, not a drain precondition
+        }
         // A1-extra: retention cleanup must not depend on a successful
         // consolidation commit. Pruned-but-never-selected stage-1 rows are
         // dead weight; without this, a consolidation that never succeeds (or
@@ -1328,41 +1715,47 @@ export class MemcurioAdapter {
         // workspace diff then surfaces the deletion and removes dependent
         // MEMORY.md blocks (codex-style).
         try {
-          const pruned = this.stagePruneRetentionWithRows(idx, cfg.maxUnusedDays);
-          if (pruned.length > 0) {
-            idx.audit("prune.retention", "-", `${pruned.length} row(s) pruned by retention cleanup`);
-          }
-          for (const row of pruned) {
-            if (row.artifact_filename) {
-              try {
-                deleteRolloutSummary(root, row.artifact_filename);
-              } catch {
-                // best effort: a missing/unlinked artifact must never block
-                // the entry prune or surface a failure to the host path.
-              }
-            }
-          }
-          // Codex storage.rs:80 prune_rollout_summaries keep-set discipline:
-          // the DB's artifact-filename set IS the keep-set, and every
-          // rollout_summaries file outside it (row age-pruned, explicitly
-          // deleted, or lost in a crash between the row DELETE and the
-          // unlink above) is an orphan that would keep stale MEMORY.md
-          // citations alive forever. Sweep it on the next entry prune.
-          // Pending rows (still in the DB) are never touched. Best effort.
-          const keepFilenames = new Set(idx.stageArtifactFilenames());
-          for (const rel of listWorkspaceFiles(root, "rollout_summaries")) {
-            if (keepFilenames.has(rel.slice("rollout_summaries/".length))) {
-              continue;
-            }
-            try {
-              deleteRolloutSummary(root, rel.slice("rollout_summaries/".length));
-            } catch {
-              // best effort, same discipline as the artifact unlink above
-            }
+          if (entryPruneSafe) {
+            this.pruneEntryRetentionWithLease(idx, cfg);
+          } else if (idx.metaGet("retention_skipped_recovery") !== "1") {
+            idx.metaSet("retention_skipped_recovery", "1");
+            idx.audit(
+              "prune.failed",
+              "-",
+              "entry retention skipped: crash recovery is pending; no evidence deleted this pass (R2-1)",
+            );
           }
         } catch {
           // best effort: retention cleanup must never block consolidation
           // scheduling or surface a failure to the host event path.
+        }
+        // R2-P2 repair-aware resume: a store parked on a pre-existing over-hard
+        // document must retry as soon as the operator shrinks it, not after the
+        // six-hour capacity backoff (which would look like a dead store). The
+        // probe is a lenient READ (never a write) and only runs while the
+        // repair hint is still pending.
+        if (idx.metaGet(CAPACITY_REPAIR_HINT_KEY) !== undefined && idx.metaGet(AUTO_CONSOLIDATE_KIND_KEY) === "capacity") {
+          let repaired = true;
+          try {
+            const memory = readLenientText(root, "MEMORY.md");
+            repaired = memory.missing || memory.bytes <= MEMORY_HARD_BYTES;
+          } catch {
+            // "unknown" is not "repaired": keep the blocked state.
+            repaired = false;
+          }
+          if (repaired) {
+            idx.metaDelete(CAPACITY_REPAIR_HINT_KEY);
+            idx.metaDelete(AUTO_CONSOLIDATE_KIND_KEY);
+            idx.metaDelete(AUTO_CONSOLIDATE_RETRY_AT_KEY);
+            idx.metaDelete("consolidation_auto_failed");
+            idx.metaDelete(AUTO_CONSOLIDATE_EXHAUSTED_KEY);
+            idx.metaSet(AUTO_CONSOLIDATE_ATTEMPTS_KEY, "0");
+            idx.audit(
+              "consolidate.capacity_repaired",
+              "-",
+              "MEMORY.md is back under the hard ceiling; automatic consolidation resumed",
+            );
+          }
         }
         const last = idx.metaGet("consolidation_auto_last");
         const failed = idx.metaGet("consolidation_auto_failed");
@@ -1567,6 +1960,8 @@ export class MemcurioAdapter {
         idx3.metaDelete(AUTO_CONSOLIDATE_ATTEMPTS_KEY);
         idx3.metaDelete(AUTO_CONSOLIDATE_RETRY_AT_KEY);
         idx3.metaDelete(AUTO_CONSOLIDATE_KIND_KEY);
+        // R2-P2: a successful run proves the store is no longer repair-blocked.
+        idx3.metaDelete(CAPACITY_REPAIR_HINT_KEY);
         // The pause flag must not outlive the failure: a successful run resumes
         // the automatic trigger and re-arms the one-shot audit for the next
         // pause (otherwise the store would report paused forever).
@@ -1650,6 +2045,91 @@ export class MemcurioAdapter {
         this.log("debug", "automatic consolidation contended", { error: String(err) });
         return;
       }
+      if (err instanceof WorkspaceOversizedError) {
+        // R1P-5: a >1MiB managed doc is a deterministic capacity/repair
+        // condition, not a provider failure. Park the trigger as
+        // blocked(capacity) with the actionable repair hint and do NOT consume
+        // the attempts brake (three "unknown" failures used to pause automatic
+        // consolidation while consolidate.oversized was never reachable).
+        try {
+          const idx = await Index.create(indexDb(root));
+          try {
+            idx.metaSet("consolidation_auto_failed", new Date().toISOString());
+            idx.metaSet(AUTO_CONSOLIDATE_KIND_KEY, "capacity");
+            idx.metaSet(AUTO_CONSOLIDATE_RETRY_AT_KEY, new Date(Date.now() + CAPACITY_BACKOFF_MS).toISOString());
+            idx.audit(
+              "consolidate.auto_capacity_blocked",
+              "-",
+              `blocked(capacity: oversized workspace) retry_in=${String(Math.round(CAPACITY_BACKOFF_MS / 3_600_000))}h: ${String(err).slice(0, 240)}`,
+            );
+          } finally {
+            idx.close();
+          }
+        } catch {
+          // best effort
+        }
+        this.log("warn", "automatic consolidation blocked by an oversized workspace file", { error: String(err) });
+        return;
+      }
+      if (err instanceof RecoveryPendingError) {
+        // A store that still needs crash recovery is not a provider failure:
+        // retrying the provider cannot converge it. Park kind=recovery for the
+        // backoff window WITHOUT consuming the attempts brake; the read-face
+        // degradation marker stays until adoption/sweep recovers the store.
+        try {
+          const idx = await Index.create(indexDb(root));
+          try {
+            idx.metaSet("consolidation_auto_failed", new Date().toISOString());
+            idx.metaSet(AUTO_CONSOLIDATE_KIND_KEY, "recovery");
+            idx.metaSet(AUTO_CONSOLIDATE_RETRY_AT_KEY, new Date(Date.now() + CAPACITY_BACKOFF_MS).toISOString());
+            idx.audit("recovery.pending", "-", `automatic consolidation deferred: ${String(err).slice(0, 260)}`);
+          } finally {
+            idx.close();
+          }
+        } catch {
+          // best effort
+        }
+        this.log("warn", "automatic consolidation deferred: crash recovery pending", { error: String(err) });
+        return;
+      }
+      if (err instanceof CapacityError) {
+        // A12/A13: a capacity rejection is deterministic (the candidate content
+        // is over a hard byte ceiling) and not the provider's fault. Park the
+        // automatic trigger as blocked(capacity) with a six-hour backoff and do
+        // NOT touch the attempts brake: incrementing would silently exhaust the
+        // pause budget on a condition only an operator/model edit can fix, and
+        // clearing it would erase an honest failure history.
+        //
+        // R2-P2: when the rejected object was ALREADY over its hard ceiling the
+        // store is a repair condition (shrink the handbook), not a provider
+        // failure: persist one actionable repairHint for the status/API face so
+        // the model/user is not left with a bare byte message and a store that
+        // retries the same deterministic failure forever.
+        const repairHint = err.repairHint;
+        try {
+          const idx = await Index.create(indexDb(root));
+          try {
+            idx.metaSet("consolidation_auto_failed", new Date().toISOString());
+            idx.metaSet(AUTO_CONSOLIDATE_KIND_KEY, "capacity");
+            idx.metaSet(AUTO_CONSOLIDATE_RETRY_AT_KEY, new Date(Date.now() + CAPACITY_BACKOFF_MS).toISOString());
+            if (repairHint !== undefined && idx.metaGet(CAPACITY_REPAIR_HINT_KEY) !== repairHint) {
+              idx.metaSet(CAPACITY_REPAIR_HINT_KEY, repairHint);
+              idx.audit("consolidate.capacity_repair", "-", repairHint.slice(0, 300));
+            }
+            idx.audit(
+              "consolidate.auto_capacity_blocked",
+              "-",
+              `blocked(capacity)${repairHint !== undefined ? " repair=1" : ""} retry_in=${String(Math.round(CAPACITY_BACKOFF_MS / 3_600_000))}h: ${String(err).slice(0, 240)}`,
+            );
+          } finally {
+            idx.close();
+          }
+        } catch {
+          // best effort
+        }
+        this.log("warn", "automatic consolidation blocked by capacity", { error: String(err), repair: repairHint });
+        return;
+      }
       const kind = MemcurioAdapter.failureKindOf(err);
       if (kind === "aborted") {
         // Caller/host aborts (session retire, plugin unload) are not the
@@ -1702,20 +2182,66 @@ export class MemcurioAdapter {
     const budget = budgetTokens ?? this.#injectionBudget();
     // The guide is a system-prompt section since v1.9; this message carries the
     // summary only, and an empty store injects nothing at all.
-    const context = renderStaticContext(root, budget);
+    let context: string;
+    try {
+      context = renderStaticContext(root, budget);
+    } catch (err) {
+      // P2-3: the read half degraded (unreadable summary, broken recovery
+      // state, unopenable store). Record one bounded audit per cooldown, then
+      // rethrow: the plugin owns the host-facing warn and its de-duplication
+      // (R2-P5), and injection must never fail the model step.
+      await this.recordStaticContextDegraded("read", err);
+      throw err;
+    }
     // Audit only a real injection: with the guide prompt-side (v1.9) an empty
     // store legitimately injects nothing, and the pre-step retries the read
     // until the window has a snapshot to latch — a "skipped" audit row per
     // attempt would just be noise.
     if (context !== "") {
-      const idx = await Index.create(indexDb(root));
       try {
-        idx.audit("adapter.static_context", workdir, "injected");
-      } finally {
-        idx.close();
+        const idx = await Index.create(indexDb(root));
+        try {
+          idx.audit("adapter.static_context", workdir, "injected");
+        } finally {
+          idx.close();
+        }
+      } catch (err) {
+        // P2-3: the READ worked but the store cannot be written/opened for the
+        // injection audit. That is the same degraded injection the host warn
+        // reports, so record it (best effort; on a read-only store this write
+        // fails too and is swallowed) and rethrow for the warn path.
+        await this.recordStaticContextDegraded("audit", err);
+        throw err;
       }
     }
     return context;
+  }
+
+  /** P2-3: write ONE bounded audit row naming the degraded static-context
+   *  phase and a sanitized failure category, at most once per cooldown. Never
+   *  throws: the read-only store that caused the degradation is also the store
+   *  that cannot record it. */
+  private async recordStaticContextDegraded(phase: "read" | "audit", error: unknown): Promise<void> {
+    try {
+      const idx = await Index.create(indexDb(this.root));
+      try {
+        const now = Date.now();
+        const previous = Number.parseInt(idx.metaGet(STATIC_CONTEXT_DEGRADED_META_KEY) ?? "", 10);
+        if (Number.isFinite(previous) && now - previous < STATIC_CONTEXT_DEGRADED_COOLDOWN_MS) {
+          return;
+        }
+        idx.metaSet(STATIC_CONTEXT_DEGRADED_META_KEY, String(now));
+        idx.audit(
+          STATIC_CONTEXT_DEGRADED_ACTION,
+          "-",
+          `phase=${phase}, category=${staticContextFailureCategory(error)}`,
+        );
+      } finally {
+        idx.close();
+      }
+    } catch {
+      // Diagnostics only (see the method contract): never mask the real error.
+    }
   }
 
   /** Reserved engine API (v2.1): the plugin no longer injects per-turn hits;
@@ -1724,7 +2250,10 @@ export class MemcurioAdapter {
     const root = this.root;
     const budget = budgetTokens ?? this.#injectionBudget();
     const hitLimit = Math.max(MIN_DYNAMIC_HITS, Math.min(MAX_DYNAMIC_HITS, Math.floor(budget / DYNAMIC_HIT_TOKENS)));
-    const { hits, blocked } = await searchMemory(root, query, hitLimit);
+    // B5 preview parity: a host integration must retrieve through the same
+    // backend the live setting selects, or its dynamic context would disagree
+    // with the model-facing memory_search after switching to fts5.
+    const { hits, blocked } = await searchMemory(root, query, hitLimit, { backend: this.#searchBackendKind() });
     // Audits are for events, not for every quiet step: a miss stays silent so
     // the audit tail (and the workbench feed) is not flooded by "0 hit(s)".
     if (hits.length > 0 || blocked > 0) {
@@ -1760,35 +2289,15 @@ export class MemcurioAdapter {
     }
   }
 
-  // Reserved engine API: DSH exposes no compaction-prompt seam, so the
-  // plugin never calls this; kept for future host services.
-  async buildCompactionContext(sessionId: string, workdir: string): Promise<string> {
-    const s = this.sessions.get(sessionId);
-    const staticCtx = await this.buildStaticContext(workdir, this.#injectionBudget());
-    if (!s) {
-      return staticCtx;
+  /** B5: resolve the retrieval backend for one dynamic-context build. The
+   *  accessor is host glue and untrusted: a throw (or a stale/garbage value)
+   *  must degrade to the reference backend instead of failing the retrieval. */
+  #searchBackendKind(): SearchBackendKind {
+    try {
+      return this.searchBackend?.() === "fts5" ? "fts5" : "lexical";
+    } catch {
+      return "lexical";
     }
-    return `${staticCtx}\n\nSession files touched: ${[...s.touchedFiles].slice(0, 10).join(", ") || "none"}`;
-  }
-
-  // Reserved engine API: see buildCompactionContext.
-  buildReplacePrompt(sessionId: string, context: string): string {
-    const s = this.sessions.get(sessionId);
-    const files = s ? [...s.touchedFiles].slice(0, 10).join(", ") : "";
-    return [
-      "You are generating a continuation summary for this agent session. Preserve:",
-      "1. The current task and its status",
-      "2. Decisions and constraints made so far",
-      "3. Files being actively worked on",
-      "4. Next steps / blockers",
-      "",
-      s ? `Session files touched: ${files || "none yet"}` : "",
-      "",
-      "Relevant long-term memory to consider:",
-      context,
-    ]
-      .filter((l) => l !== "")
-      .join("\n");
   }
 
   #injectionBudget(): number {

@@ -20,6 +20,7 @@ import type { Fiber } from "@deepseek-ai/cordis";
 import type { ToolCallId } from "@deepseek-ai/dsh-llm";
 import LlmRuntime from "@deepseek-ai/dsh-llm";
 import SessionStore from "@deepseek-ai/dsh-session";
+import SessionProjection from "@deepseek-ai/dsh-session-projection";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import type { ToolExecutionResult } from "@deepseek-ai/dsh-tools";
 import ToolRuntime from "@deepseek-ai/dsh-tools";
@@ -44,10 +45,11 @@ export interface TestHostOptions {
 export async function createTestHost(options: TestHostOptions = {}): Promise<TestHost> {
   const ctx = new Context();
   const fibers: Fiber[] = [
+    await ctx.plugin(SessionStore),
+    await ctx.plugin(SessionProjection),
     await ctx.plugin(SystemPrompt),
     await ctx.plugin(ToolRuntime),
     await ctx.plugin(LlmRuntime),
-    await ctx.plugin(SessionStore),
   ];
   if (options.executor !== false) {
     fibers.push(await ctx.plugin(NativeToolExecutor));

@@ -136,14 +136,40 @@ describe("memory_status tool", () => {
         root: string;
         stage1: Record<string, number>;
         notes: Record<string, number>;
+        notesQuota: Record<string, unknown>;
         extraction: Record<string, number>;
+        consolidation: Record<string, unknown>;
+        capacity: Record<string, unknown>;
         auditCount: number;
       };
       expect(body.root).toBe(harness.root);
       expect(body.stage1).toEqual({ pending: 0, selected: 0, deleted: 0 });
-      expect(body.notes).toEqual({ total: 0, pending: 0 });
+      expect(body.notes).toEqual({ total: 0, pending: 0, deferred: 0 });
+      // R3-S2: the notes-directory quota is visible on the model-facing status,
+      // not only in the admission error.
+      expect(body.notesQuota).toEqual({ files: 0, bytes: 0, maxFiles: 512, maxBytes: 8 * 1024 * 1024, overQuota: false });
       expect(body.extraction).toEqual({ pending: 0, processing: 0, blocked: 0, dead: 0 });
       expect(body.auditCount).toBeGreaterThanOrEqual(0);
+      // R2-3: capacity + the deferred/blocked consolidation state are visible
+      // to the model, not just inside the workbench service.
+      expect(body.consolidation).toMatchObject({ blocked: false, deferredNotes: 0 });
+      expect(body.capacity).toMatchObject({ bytes: 0, overSoft: false, overHard: false, unreadable: false });
+    });
+  });
+});
+
+describe("memory_status notes quota (R3-S2)", () => {
+  test("reports the notes directory usage after a remember", async () => {
+    await withPlugin(async (harness) => {
+      const remembered = await exec(harness, "memory_remember", { content: "quota visible fact", kind: "remember" });
+      expect(remembered.isError).toBe(false);
+      const body = toolValue(await exec(harness, "memory_status", {})) as {
+        notesQuota: { files: number; bytes: number; maxFiles: number; maxBytes: number; overQuota: boolean };
+      };
+      // One .md note in state/notes is visible to the model via status.
+      expect(body.notesQuota.files).toBe(1);
+      expect(body.notesQuota.bytes).toBeGreaterThan(0);
+      expect(body.notesQuota.overQuota).toBe(false);
     });
   });
 });

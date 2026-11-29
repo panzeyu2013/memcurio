@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,7 +7,7 @@ import { MemcurioAdapter, parseConsolidationTimestamp } from "../src/engine.js";
 import { LlmExtractProvider, ProviderNotConfiguredError } from "../src/core/extract.js";
 import type { ExtractProvider, RolloutSnapshot } from "../src/core/extract.js";
 import { WorkerAbortedError, WorkerProviderError, WorkerTimeoutError } from "../src/core/channel.js";
-import { ConsolidationContentionError } from "../src/core/consolidate.js";
+import { ConsolidationContentionError, withWorkspaceWriteLease } from "../src/core/consolidate.js";
 import type { LlmChannel } from "../src/core/channel.js";
 import { addAdHocNote } from "../src/core/adhoc.js";
 import { Index } from "../src/core/db.js";
@@ -926,6 +926,123 @@ describe("dynamic context wire format", () => {
     });
     expect(await adapter.buildDynamicContext("/w", "zzz-nothing-matches", 1500)).toBe("");
   });
+
+  /** The fts5 backend builds its derived index on first use; lexical never
+   *  writes it, so the count tells which backend the build actually used. */
+  async function dynamicFtsCount(): Promise<number> {
+    const index = await Index.create(indexDb(dir));
+    try {
+      return index.memoryFtsCount();
+    } finally {
+      index.close();
+    }
+  }
+
+  test("retrieves through the adapter's live search backend (B5 preview parity)", async () => {
+    ensureLayout(dir);
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: x\n\n- dynamic backend fact\n");
+    let mode: "lexical" | "fts5" = "lexical";
+    const adapter = new MemcurioAdapter({
+      root: dir,
+      durableQueue: true,
+      extract: new LlmExtractProvider(undefined, "test-provider"),
+      searchBackend: () => mode,
+    });
+    // Lexical (the default): the derived index is untouched.
+    expect(await adapter.buildDynamicContext("/w", "dynamic backend", 1500)).toContain("dynamic backend fact");
+    expect(await dynamicFtsCount()).toBe(0);
+    // Flip the LIVE accessor: the next build goes through fts5 and builds the
+    // derived index, without rebuilding the adapter (settings are volatile).
+    mode = "fts5";
+    expect(await adapter.buildDynamicContext("/w", "dynamic backend", 1500)).toContain("dynamic backend fact");
+    expect(await dynamicFtsCount()).toBeGreaterThan(0);
+  });
+
+  test("an omitted or throwing search backend keeps the reference lexical path", async () => {
+    ensureLayout(dir);
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: x\n\n- fallback backend fact\n");
+    const plain = new MemcurioAdapter({
+      root: dir,
+      durableQueue: true,
+      extract: new LlmExtractProvider(undefined, "test-provider"),
+    });
+    expect(await plain.buildDynamicContext("/w", "fallback backend", 1500)).toContain("fallback backend fact");
+    expect(await dynamicFtsCount()).toBe(0);
+    // A settings accessor that throws must not fail retrieval: host glue is
+    // untrusted, so it degrades to lexical instead of breaking the build.
+    const broken = new MemcurioAdapter({
+      root: dir,
+      durableQueue: true,
+      extract: new LlmExtractProvider(undefined, "test-provider"),
+      searchBackend: () => {
+        throw new Error("settings unavailable");
+      },
+    });
+    expect(await broken.buildDynamicContext("/w", "fallback backend", 1500)).toContain("fallback backend fact");
+    expect(await dynamicFtsCount()).toBe(0);
+  });
+});
+
+describe("static context injection degradation (P2-3)", () => {
+  function subject(): MemcurioAdapter {
+    return new MemcurioAdapter({
+      root: dir,
+      durableQueue: true,
+      extract: new LlmExtractProvider(undefined, "test-provider"),
+    });
+  }
+
+  test("an unreadable summary records ONE bounded degraded audit, then rethrows for the warn dedupe", async () => {
+    ensureLayout(dir);
+    // A directory where the managed summary belongs: a store-structural READ
+    // fault. The database stays writable, so the degradation can be recorded
+    // (a true read-only store cannot persist its own audit; see the next test).
+    mkdirSync(join(dir, "memory", "memory_summary.md"));
+    const adapter = subject();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(adapter.buildStaticContext("/w")).rejects.toThrow("memory path is not a file");
+    }
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const rows = idx.auditRecent(20).filter((row) => String(row.action) === "adapter.static_context_degraded");
+      // Three failures inside the one-hour cooldown audit exactly once.
+      expect(rows).toHaveLength(1);
+      const detail = String(rows[0]?.detail);
+      expect(detail).toContain("phase=read");
+      expect(detail).toContain("category=");
+      // Sanitized category only: never a path or the raw fs message.
+      expect(detail).not.toContain(dir);
+      expect(detail).not.toContain("memory_summary.md");
+      // The cooldown itself is persisted in store meta.
+      expect(idx.metaGet("static_context_degraded_at")).toBeDefined();
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("an unwritable store degrades without masking the error and recovers once writable", async () => {
+    ensureLayout(dir);
+    writeWorkspaceText(dir, "memory_summary.md", "durable summary fact\n");
+    const adapter = subject();
+    // The READ half works; the store database cannot be opened/written. A true
+    // read-only store is not reproducible under root in CI (same rationale as
+    // the recovery suite), so the unopenable database stands in for it.
+    writeFileSync(indexDb(dir), "not a sqlite database");
+    await expect(adapter.buildStaticContext("/w")).rejects.toThrow("file is not a database");
+    await expect(adapter.buildStaticContext("/w")).rejects.toThrow("file is not a database");
+    // Repair the store: the best-effort degraded audit could not be persisted
+    // while it was unwritable, and the failure left nothing blocking recovery.
+    unlinkSync(indexDb(dir));
+    expect(await adapter.buildStaticContext("/w")).toContain("MEMORY_SUMMARY:");
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.auditRecent(20).filter((row) => String(row.action) === "adapter.static_context_degraded")).toHaveLength(0);
+      // The successful build after recovery audits the real injection.
+      expect(idx.auditRecent(20).filter((row) => String(row.action) === "adapter.static_context")).toHaveLength(1);
+    } finally {
+      idx.close();
+    }
+  });
 });
 
 describe("retire drain deadline", () => {
@@ -985,6 +1102,30 @@ describe("MemcurioAdapter shell usage telemetry", () => {
     await adapter.toolExecuted("s1", "bash", { command: `grep fts ${summaryPath}` });
     await adapter.toolExecuted("s1", "bash", { command: `echo done > ${summaryPath}` });
     expect(await usageOf("dsh|usage-shell")).toBe(2);
+  });
+
+  test("a native read of MEMORY.md counts the rollout summaries its blocks cite (A4/R1P2)", async () => {
+    const adapter = new MemcurioAdapter();
+    await adapter.sessionCreated("s1", PROJ, "dsh");
+    const summaryPath = await seedRollout("dsh|native-memory");
+    const filename = summaryPath.split("/").pop() ?? "";
+    writeWorkspaceText(
+      dir,
+      "MEMORY.md",
+      `# Task Group: native\nscope: test\n\n## Task 1: work\n\n- fact\n\n### rollout_summary_files\n\n- rollout_summaries/${filename}\n`,
+    );
+    const memoryPath = join(dir, "memory", "MEMORY.md");
+    // Host-native read event: MEMORY.md is not a stage-1 key, so the read must
+    // count the blocks' cited rollout summaries (it used to count nothing).
+    await adapter.toolExecuted("s1", "read", { filePath: memoryPath });
+    expect(await usageOf("dsh|native-memory")).toBe(1);
+    // Shell "cat MEMORY.md" goes through the operand parser: same mapping.
+    await adapter.toolExecuted("s1", "bash", { command: `cat ${memoryPath}` });
+    expect(await usageOf("dsh|native-memory")).toBe(2);
+    // One command that reads BOTH the cited summary and the handbook counts the
+    // rollout once: the refs are merged into a single registration.
+    await adapter.toolExecuted("s1", "bash", { command: `cat ${summaryPath} ${memoryPath}` });
+    expect(await usageOf("dsh|native-memory")).toBe(3);
   });
 
   const shellPolicyCases: Array<{
@@ -1128,5 +1269,77 @@ describe("MemcurioAdapter automatic consolidation channel gate", () => {
     } finally {
       idx.close();
     }
+  });
+});
+
+/** Round-3 review S6: the entry-side retention prune deletes artifacts/orphans,
+ *  so it must run under the workspace write lease (and re-check recovery) like
+ *  every other destructive writer. A foreign lease holder makes the pass skip
+ *  instead of deleting while another process owns the store. */
+describe("entry retention prune owns the workspace lease (R3-S6)", () => {
+  test("a foreign writer holding the lease blocks the prune until it releases", async () => {
+    const adapter = new MemcurioAdapter({ durableQueue: true });
+    const idx = await Index.create(indexDb(dir));
+    let artifactFilename = "";
+    try {
+      idx.stageUpsert({
+        rolloutKey: "dsh|entry-prune",
+        rawMemory: "raw",
+        rolloutSummary: "summary",
+        rolloutSlug: "entry-prune",
+        sourceUpdatedAt: daysAgo(5),
+      });
+      artifactFilename = idx.stageList().find((entry) => entry.rolloutKey === "dsh|entry-prune")?.artifactFilename ?? "";
+      idx.stageMarkDeleted(["dsh|entry-prune"]);
+    } finally {
+      idx.close();
+    }
+    const artifactPath = join(dir, "memory", "rollout_summaries", artifactFilename);
+    writeWorkspaceText(dir, `rollout_summaries/${artifactFilename}`, "# deleted row artifact\n");
+    const orphan = join(dir, "memory", "rollout_summaries", "entry-prune-orphan.md");
+    writeWorkspaceText(dir, "rollout_summaries/entry-prune-orphan.md", "# orphan\n");
+    await withWorkspaceWriteLease(dir, async () => {
+      await adapter.maybeConsolidate();
+      expect(existsSync(artifactPath)).toBe(true);
+      expect(existsSync(orphan)).toBe(true);
+    });
+    const idx2 = await Index.create(indexDb(dir));
+    try {
+      expect(
+        idx2.rawAll<{ detail: string }>(
+          "SELECT detail FROM audit WHERE action='prune.failed' AND detail LIKE '%workspace lease%'",
+        ).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      idx2.close();
+    }
+    // Once the lease is released the next entry pass prunes normally.
+    await adapter.maybeConsolidate();
+    expect(existsSync(artifactPath)).toBe(false);
+    expect(existsSync(orphan)).toBe(false);
+  });
+});
+
+/** Round-3 review S1: an unsafe state/ tree (symlink or escaping component) is
+ *  rejected fail-closed AND leaves evidence, not a silently swallowed error. */
+describe("unsafe state layout is audited (R3-S1)", () => {
+  test("a symlinked state/ skips the entry prune and audits prune.failed", async () => {
+    const adapter = new MemcurioAdapter({ durableQueue: true });
+    const outside = join(dir, "outside-state");
+    rmSync(join(dir, "state"), { recursive: true, force: true });
+    symlinkSync(outside, join(dir, "state"));
+    await adapter.maybeConsolidate();
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(
+        idx.rawAll<{ detail: string }>(
+          "SELECT detail FROM audit WHERE action='prune.failed' AND detail LIKE '%unsafe state layout%'",
+        ).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      idx.close();
+    }
+    // Fail-closed: nothing was created through the symlink.
+    expect(existsSync(outside)).toBe(false);
   });
 });

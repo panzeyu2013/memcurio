@@ -4,9 +4,18 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { integrationContext, integrationRequeueDeadExtractions } from "../src/api.js";
+import { addAdHocNote } from "../src/core/adhoc.js";
+import { integrationContext, integrationRequeueDeadExtractions, integrationRevokeNote, integrationStatus, isPendingNote } from "../src/api.js";
+import { listSecurityEvents, recordSecurityEvent, verifySecurityLedger } from "../src/core/security-ledger.js";
 import { Index } from "../src/core/db.js";
 import { LlmExtractProvider, processExtractionQueue, queueExtraction } from "../src/core/extract.js";
+import {
+  clearRecoveryPending,
+  hasPendingRecovery,
+  isRecoveryPending,
+  markRecoveryPending,
+  prepareGeneration,
+} from "../src/core/generation.js";
 import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
 import { count as auditCount, list as auditList } from "../src/services/audit.js";
@@ -15,6 +24,7 @@ import { list as queueList, consolidation } from "../src/services/queue.js";
 import { draft } from "../src/services/intent.js";
 import { simulate, staticContext } from "../src/services/inject.js";
 import { list as memoryList, read as memoryRead, search as memorySearch, status as memoryStatus } from "../src/services/memory.js";
+import { buildSnapshot } from "../src/services/snapshot.js";
 import { byKey, list as usageList } from "../src/services/usage.js";
 import * as services from "../src/services/index.js";
 
@@ -200,6 +210,64 @@ describe("inject services", () => {
     // 220-char cap + the ellipsis: the preview and the engine agree (v1.9.1).
     expect(result.hits[0]?.content.length).toBe(221);
     expect(result.hits[0]?.content.endsWith("…")).toBe(true);
+  });
+});
+
+describe("preview backend pass-through (FTS preview path)", () => {
+  /** The fts5 backend builds its derived index on first use; the lexical
+   *  backend never writes it. That is the observable difference between "the
+   *  preview forwarded the backend" and "the preview ignored it". */
+  async function ftsRows(root: string): Promise<number> {
+    const index = await Index.create(indexDb(root));
+    try {
+      return index.memoryFtsCount();
+    } finally {
+      index.close();
+    }
+  }
+
+  async function fallbackAudits(root: string): Promise<string[]> {
+    const index = await Index.create(indexDb(root));
+    try {
+      return index
+        .rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'search.backend_fallback'")
+        .map((row) => row.detail ?? "");
+    } finally {
+      index.close();
+    }
+  }
+
+  test("workbench search forwards the requested backend; default stays lexical", async () => {
+    const root = makeStore("prev-search");
+    await seedRollout(root, "dsh|prev-search", ["preview backend token fact"]);
+    // No option: the reference lexical scan, exactly as before the parameter
+    // existed (a preview must not silently build an index).
+    expect((await memorySearch(root, "preview backend")).hits.length).toBeGreaterThan(0);
+    expect(await ftsRows(root)).toBe(0);
+    const explicitLexical = await memorySearch(root, "preview backend", 10, { backend: "lexical" });
+    expect(await ftsRows(root)).toBe(0);
+    // fts5: the same derived backend the model-facing memory_search uses is
+    // actually exercised (index built, identical contract, same hits).
+    const indexed = await memorySearch(root, "preview backend", 10, { backend: "fts5" });
+    expect(await ftsRows(root)).toBeGreaterThan(0);
+    expect(indexed.hits.map((hit) => hit.content)).toEqual(explicitLexical.hits.map((hit) => hit.content));
+    expect(indexed.degraded).toBe(false);
+  });
+
+  test("injection simulator forwards the backend and keeps the audited fallback", async () => {
+    const root = makeStore("prev-sim");
+    await seedRollout(root, "dsh|prev-sim", ["simulated injection token fact"]);
+    const lexical = await simulate(root, "simulated injection");
+    expect(await ftsRows(root)).toBe(0);
+    const indexed = await simulate(root, "simulated injection", 8, { backend: "fts5" });
+    expect(await ftsRows(root)).toBeGreaterThan(0);
+    expect(indexed.hits.map((hit) => hit.content)).toEqual(lexical.hits.map((hit) => hit.content));
+    // A query the index grammar cannot represent ("第2章") is answered from the
+    // lexical fallback and audited: the forwarded backend is live, not a no-op.
+    writeWorkspaceText(root, "MEMORY.md", "# Task Group: dates\n\n- 第2章 部署说明\n");
+    const fallback = await simulate(root, "第2章", 8, { backend: "fts5" });
+    expect(fallback.hits.some((hit) => hit.content.includes("第2章"))).toBe(true);
+    expect((await fallbackAudits(root)).some((detail) => detail.includes("cannot represent"))).toBe(true);
   });
 });
 
@@ -436,11 +504,16 @@ describe("integration context (memory_context tool surface)", () => {
     const empty = await integrationContext(dir);
     expect(empty.summary).toBe("");
     expect(empty.instructions).toBe("");
+    // An empty store is NOT a degraded one: no marker, no reason (R5 P2-2).
+    expect(empty.degraded).toBeUndefined();
+    expect(empty.reason).toBeUndefined();
     // The guide rides WITH the summary: once the store has one, both come back.
     writeWorkspaceText(dir, "memory_summary.md", "v1\n\n## User preferences\n\n- 项目用 bun\n");
     const filled = await integrationContext(dir);
     expect(filled.summary).toContain("<<<MEMORY_SUMMARY");
     expect(filled.instructions).toContain("## memory");
+    expect(filled.degraded).toBeUndefined();
+    expect(filled.reason).toBeUndefined();
   });
 });
 
@@ -535,3 +608,202 @@ describe("review regressions (telemetry opt-out, audit object, global store, int
     expect(draft({ kind: "remember", ref: { rolloutKey: "key-1" } })).toBe("请记住（来源：rollout key-1）");
   });
 });
+
+describe("read-only / degraded store surface (R2-P5, task3b)", () => {
+  test("status reports the notes quota and the access probe on a healthy store", async () => {
+    const root = makeStore("quota");
+    ensureLayout(root);
+    await addAdHocNote(root, "first remembered fact", "remember", { sessionId: "s-1", origin: "memory_remember" });
+    await addAdHocNote(root, "second remembered fact");
+    const state = await memoryStatus(root);
+    expect(state.degraded).toBe(false);
+    expect(state.store).toMatchObject({ exists: true, readable: true, writable: true, readOnly: false, degraded: false });
+    expect(state.notesQuota).toMatchObject({
+      files: 2,
+      maxFiles: 512,
+      maxBytes: 8 * 1024 * 1024,
+      overQuota: false,
+    });
+    expect(state.notesQuota.bytes).toBeGreaterThan(0);
+    expect(state.notes.pending).toBe(2);
+  });
+
+  test("status fails soft when the store database cannot be opened", async () => {
+    const root = makeStore("garbage-db");
+    ensureLayout(root);
+    writeFileSync(join(root, "index.sqlite"), "not a sqlite database");
+    const state = await memoryStatus(root);
+    expect(state.degraded).toBe(true);
+    expect(state.store.degraded).toBe(true);
+    expect(state.store.reason).toContain("store database is unavailable");
+    // The SQLite half is zeroed; the filesystem-measurable half still answers.
+    expect(state.stage1).toEqual({ pending: 0, selected: 0, deleted: 0 });
+    expect(state.auditCount).toBe(0);
+    expect(state.notesQuota.maxFiles).toBe(512);
+  });
+
+  test("status fails soft when the store root is a plain file", async () => {
+    const root = join(dir, "root-is-a-file");
+    writeFileSync(root, "not a store");
+    const state = await memoryStatus(root);
+    expect(state.degraded).toBe(true);
+    expect(state.store).toMatchObject({ exists: true, readable: false, readOnly: true, degraded: true });
+    expect(state.store.reason).toContain("not a directory");
+    expect(state.notesQuota.files).toBe(0);
+  });
+
+  test("integrationStatus exposes store access and the security ledger summary", async () => {
+    const root = makeStore("status-face");
+    ensureLayout(root);
+    const empty = await integrationStatus(root);
+    expect(empty.store).toMatchObject({ readable: true, writable: true, readOnly: false, degraded: false });
+    expect(empty.securityLedger).toEqual({ count: 0, last: null, chainOk: true, checkpointOk: true, files: 0, bytes: 0 });
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "task3b" });
+    const after = await integrationStatus(root);
+    expect(after.securityLedger).toMatchObject({ count: 1, chainOk: true, last: { action: "restore.applied" } });
+    expect(verifySecurityLedger(root).ok).toBe(true);
+  });
+
+  test("integrationStatus degrades instead of throwing on an unusable store", async () => {
+    const garbled = makeStore("status-garbage");
+    ensureLayout(garbled);
+    writeFileSync(join(garbled, "index.sqlite"), "not a sqlite database");
+    const degraded = await integrationStatus(garbled);
+    expect(degraded.store.degraded).toBe(true);
+    expect(degraded.store.reason).toContain("store database is unavailable");
+    expect(degraded.stage1).toEqual({ pending: 0, selected: 0, deleted: 0 });
+    expect(degraded.auditCount).toBe(0);
+    // The ledger lives on the filesystem, so an unopenable DB does not hide it.
+    recordSecurityEvent(garbled, { action: "purge.hard", ns: "-", detail: "counts" });
+    const withLedger = await integrationStatus(garbled);
+    expect(withLedger.securityLedger).toMatchObject({ count: 1, chainOk: true });
+
+    const fileRoot = join(dir, "status-file-root");
+    writeFileSync(fileRoot, "x");
+    const unreadable = await integrationStatus(fileRoot);
+    expect(unreadable.store.readable).toBe(false);
+    expect(unreadable.securityLedger.chainOk).toBe(false);
+  });
+
+  test("one pending-note predicate: revoked notes are not pending on any face", async () => {
+    const root = makeStore("pending-notes");
+    ensureLayout(root);
+    await addAdHocNote(root, "keep this fact");
+    const revoke = await addAdHocNote(root, "revoke this fact");
+    const revoked = await integrationRevokeNote(root, revoke.id, { reason: "operator tombstone", actor: "ops-test" });
+    expect(revoked).toMatchObject({ revoked: true, id: revoke.id });
+    expect(isPendingNote({ applied: false, revokedAt: null })).toBe(true);
+    expect(isPendingNote({ applied: false, revokedAt: new Date().toISOString() })).toBe(false);
+    expect(isPendingNote({ applied: true, revokedAt: null })).toBe(false);
+
+    const state = await memoryStatus(root);
+    expect(state.notes.total).toBe(2);
+    expect(state.notes.pending).toBe(1);
+    const status = await integrationStatus(root);
+    expect(status.notes).toMatchObject({ total: 2, pending: 1 });
+
+    const revokedEvents = listSecurityEvents(root, { action: "notes.revoked" });
+    expect(revokedEvents).toHaveLength(1);
+    expect(revokedEvents[0]?.detail).toContain(`id=${revoke.id}`);
+    expect(revokedEvents[0]?.detail).toContain("actor=ops-test");
+    expect(verifySecurityLedger(root).ok).toBe(true);
+
+    // An applied note is already merged memory: revocation is refused and the
+    // refusal is security evidence pointing at the destructives.
+    const applied = await addAdHocNote(root, "applied fact");
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.noteMarkApplied([applied.id]);
+    } finally {
+      idx.close();
+    }
+    const refused = await integrationRevokeNote(root, applied.id, { reason: "no" });
+    expect(refused).toMatchObject({ revoked: false, reason: "applied", suggestedActions: ["forget", "purge"] });
+    expect(listSecurityEvents(root, { action: "notes.revoke_rejected" })).toHaveLength(1);
+    expect(verifySecurityLedger(root).ok).toBe(true);
+  });
+});
+
+describe("recovery degradation parity (R4C-3)", () => {
+  test("a marker-only pending recovery degrades status/search/simulate/snapshot consistently", async () => {
+    const root = makeStore("recovery-marker");
+    ensureLayout(root);
+    writeWorkspaceText(root, "MEMORY.md", "# Task Group: t\nscope: t\n\n## Task 1: x\n\n- a fact\n");
+    writeWorkspaceText(root, "memory_summary.md", "v1\n\n## User Profile\n\n- hydrated after recovery\n");
+    const healthy = await memoryStatus(root);
+    expect(healthy.recovery).toEqual({ pending: null, degraded: false, generation: { seq: 0 }, conflicts: [] });
+    const healthySnapshot = await buildSnapshot({ root });
+    expect(healthySnapshot.injection.staticSummary).toContain("hydrated after recovery");
+    markRecoveryPending(root, {
+      id: "0123456789abcdef",
+      seq: 3,
+      at: new Date().toISOString(),
+      stage: "prepared",
+    });
+
+    const state = await memoryStatus(root);
+    expect(state.recovery.degraded).toBe(true);
+    expect(state.recovery.pending).toMatchObject({ id: "0123456789abcdef", stage: "prepared" });
+    // Store access is still healthy: the degradation is recovery-specific.
+    expect(state.store.degraded).toBe(false);
+    expect(state.degraded).toBe(false);
+
+    const api = await integrationStatus(root);
+    expect(api.recovery.degraded).toBe(true);
+    expect(api.recovery.pending).toMatchObject({ id: "0123456789abcdef" });
+
+    // R5 P2-2: memory_context must report the recovery instead of echoing an
+    // empty store; the reason is the fixed phrase, never a path. Before this
+    // gate the face answered {summary:"", instructions:""} with no marker.
+    const context = await integrationContext(root);
+    expect(context).toEqual({ summary: "", instructions: "", degraded: true, reason: "recovery is pending" });
+    expect(context.reason ?? "").not.toContain(root);
+
+    // The workbench faces must forward the core gate verdict instead of
+    // rendering an empty answer as "no memory matches".
+    expect(await memorySearch(root, "durable fact")).toEqual({ hits: [], blocked: 0, degraded: true, truncated: false });
+    const simulated = await simulate(root, "durable fact");
+    expect(simulated).toMatchObject({ hits: [], degraded: true });
+
+    const snapshot = await buildSnapshot({ root });
+    expect(snapshot.recovery.degraded).toBe(true);
+    expect(snapshot.recovery.pending).toMatchObject({ id: "0123456789abcdef" });
+    // The real injection preview is empty during recovery (same gate): the
+    // client can now tell "recovering" apart from "no memory yet".
+    expect(snapshot.injection.staticSummary).toBe("");
+  });
+
+  test("a leftover generation manifest without the marker still reports degraded (R4C-3)", async () => {
+    const root = makeStore("recovery-manifest");
+    ensureLayout(root);
+    writeWorkspaceText(root, "MEMORY.md", "old handbook\n");
+    writeWorkspaceText(root, "memory_summary.md", "v1\n\n## User Profile\n\n- summary from before the crash\n");
+    prepareGeneration(
+      root,
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      { "MEMORY.md": { present: true, content: "old handbook\n" } },
+      { "MEMORY.md": { present: true, content: "new handbook\n" } },
+      {},
+      {},
+      { owner: "r4c-test-owner", seq: 1 },
+    );
+    // The crash window the two predicates disagreed on: the marker is gone (or
+    // was never re-asserted) while the durable manifest is still parked.
+    clearRecoveryPending(root);
+    expect(isRecoveryPending(root)).toBe(false);
+    expect(hasPendingRecovery(root)).toBe(true);
+
+    const state = await memoryStatus(root);
+    expect(state.recovery.pending).toBeNull();
+    expect(state.recovery.degraded).toBe(true);
+    const api = await integrationStatus(root);
+    expect(api.recovery.degraded).toBe(true);
+
+    // memory_context gates on the OR of both predicates (R4C-3 parity): the
+    // marker alone is not the whole verdict, so a parked manifest with no
+    // marker must still withhold the (here: untouched) summary and say why.
+    const context = await integrationContext(root);
+    expect(context).toEqual({ summary: "", instructions: "", degraded: true, reason: "recovery is pending" });
+  });
+});
+

@@ -58,6 +58,56 @@ const GUIDE_CARD_OFFSET = -0.1;
  *  so it opts out of the turn/process re-anchoring rules. */
 const GUIDE_NODE_LOCATION = { kind: "session" } as const;
 
+/** Registration name of the guide section (the host addresses a 0.2.3 prompt
+ *  update by this name instead of shipping the whole prompt). Mirrors
+ *  `MEMCURIO_READ_PATH_SECTION` in src/plugin/index.ts; a test pins the pair. */
+export const GUIDE_SECTION_NAME = "memcurio-read-path";
+
+/** One section of a `system/message` that carries instructions. */
+export interface GuideSectionUpdate {
+  readonly state: "active" | "retired";
+  readonly name: string;
+  readonly text: string;
+  /** The message supersedes every previously admitted source. */
+  readonly reset: boolean;
+}
+
+/** Section updates of one `system/message`, or undefined when the payload is a
+ *  legacy whole-prompt message with no `source.sections` at all. */
+export function sectionUpdatesOf(data: unknown): readonly GuideSectionUpdate[] | undefined {
+  if (typeof data !== "object" || data === null) return undefined;
+  const message = (data as { readonly message?: unknown }).message;
+  if (typeof message !== "object" || message === null) return undefined;
+  const source = (message as { readonly source?: unknown }).source;
+  if (typeof source !== "object" || source === null) return undefined;
+  const entries = (source as { readonly sections?: unknown }).sections;
+  if (!Array.isArray(entries)) return undefined;
+  const texts: (string | undefined)[] = [];
+  const content = (message as { readonly content?: unknown }).content;
+  if (Array.isArray(content)) {
+    for (const raw of content) {
+      const part = raw as { readonly type?: unknown; readonly text?: unknown };
+      texts.push(part.type === "text" && typeof part.text === "string" ? part.text : undefined);
+    }
+  }
+  const reset =
+    (source as { readonly reset?: unknown }).reset === true ||
+    (source as { readonly complete?: unknown }).complete === true;
+  const updates: GuideSectionUpdate[] = [];
+  for (const raw of entries) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const entry = raw as { readonly name?: unknown; readonly state?: unknown; readonly contentIndex?: unknown };
+    const name = typeof entry.name === "string" ? entry.name : "";
+    if (entry.state === "retired") {
+      updates.push({ state: "retired", name, text: "", reset });
+      continue;
+    }
+    const index = typeof entry.contentIndex === "number" ? entry.contentIndex : -1;
+    updates.push({ state: "active", name, text: (index >= 0 ? texts[index] : undefined) ?? "", reset });
+  }
+  return updates;
+}
+
 /** Text of one `system/message` payload (its text parts joined). */
 export function promptTextOf(data: unknown): string {
   if (typeof data !== "object" || data === null) return "";
@@ -101,6 +151,32 @@ export function guideSignature(section: string): string {
  *  the fact is the registered tool count, not a scan of the section text. */
 export function guideDetailOf(section: string): { chars: number; tools: number } {
   return { chars: section.length, tools: GUIDE_TOOL_NAMES.length };
+}
+
+/** Effective guide text of one delta message: this message's own section when
+ *  it appears, the predecessor's text when the delta speaks for other sources,
+ *  and the empty string once the source retires or a reset omits it. */
+function guideTextFromUpdates(updates: readonly GuideSectionUpdate[], previous: GuideState | undefined): string {
+  for (const update of updates) {
+    if (update.name !== GUIDE_SECTION_NAME) continue;
+    return update.state === "retired" ? "" : (extractGuideSection(update.text) ?? "");
+  }
+  if (updates.some((update) => update.reset)) return "";
+  return previous?.text ?? "";
+}
+
+/** Facts of one effective guide text. */
+function guideStateOf(text: string, anchorSeq: number, previous: GuideState | undefined): GuideState {
+  const signature = text === "" ? "" : guideSignature(text);
+  const detail = text === "" ? { chars: 0, tools: 0 } : guideDetailOf(text);
+  return {
+    signature,
+    chars: detail.chars,
+    tools: detail.tools,
+    text,
+    anchorSeq,
+    unchanged: previous !== undefined && previous.signature === signature,
+  };
 }
 
 /* ------------------------------------------------------------ definition --- */
@@ -218,18 +294,13 @@ export function createGuideNodeDefinition(): GuideNodeDefinition {
       return { id: String(seqOf(event)), role: "start" };
     },
     start(_context, match, reader): GuideState {
-      const section = extractGuideSection(promptTextOf(match.event.data));
-      const signature = section === undefined ? "" : guideSignature(section);
-      const detail = section === undefined ? { chars: 0, tools: 0 } : guideDetailOf(section);
       const previous = previousStateOf(reader);
-      return {
-        signature,
-        chars: detail.chars,
-        tools: detail.tools,
-        text: section ?? "",
-        anchorSeq: anchorSeqOf(match),
-        unchanged: previous !== undefined && previous.signature === signature,
-      };
+      const updates = sectionUpdatesOf(match.event.data);
+      const text =
+        updates === undefined
+          ? (extractGuideSection(promptTextOf(match.event.data)) ?? "")
+          : guideTextFromUpdates(updates, previous);
+      return guideStateOf(text, anchorSeqOf(match), previous);
     },
     update(context): GuideState {
       return context.state;

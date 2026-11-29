@@ -93,6 +93,12 @@ jobs:
           bun run typecheck
           bun run lint
           bun run test:coverage
+          # Same deterministic eval chain as ci.yml/nightly.yml (no model, no
+          # network, no secrets): the v2 fixture privacy/provenance verify and
+          # the retrieval baselines must be green before a tag can publish.
+          bun run eval:lexical
+          bun run eval:collect verify
+          bun run eval:retrieval:v2
           bun run pack:check
           test -f lib/client.js
           git diff --exit-code -- dist/ lib/

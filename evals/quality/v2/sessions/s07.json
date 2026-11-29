@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s07",
+  "topic": "fts5-feasibility",
+  "source": {
+    "sha256": "a702a0eb39f0aa8415025e86e06a2f30e2d70fbcbfda2615592b62c7e8223272",
+    "bytes": 766042,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-27T14:27:56.041Z"
+  },
+  "stats": {
+    "userTurns": 6,
+    "assistantTurns": 1,
+    "injectedTurnsDropped": 4,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 77
+  },
+  "lines": [
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "仓库：<workspace>（@memcurio/dsh-plugin v0.0.14，DSH 原生记忆插件，TypeScript + node:sqlite）。",
+      "redacted": true
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "当前是工作树评审，git status 有 21 个进入前已存在的修改文件；行号以工作树为准。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "硬约束：只读 tracked 文件；不修改 src/tests/docs/package.json/dist/lib；不 git commit/checkout/stash；不 build；不重启 30800/30801；不写 <home>/.dsh-chamber；实验/笔记只写 .scratch/team/fix-plan/<你的区域>/。",
+      "redacted": true
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "不要跑全量测试；可跑单文件或最小探针，必须在 scratch 隔离。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "注入“每上下文窗口至多一次”在 compaction 竞态下可能漏注入；每个 subagent 是新窗口，2500 token 摘要会重复注入。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "“失败零提交”对 MEMORY.md/SQLite 成立，但 syncArtifacts 与 pruneExtensionResources 在 provider 前改盘/删文件，失败不回滚。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "“Markdown 真源可恢复”只到 .baseline 备份；recoverPendingGenerations 只在整合/purge 调用，插件 adoption/sweep 不调用；没有 restore API。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "用量遥测与主消费路径脱钩：注入不计 usage，memory_read MEMORY.md 不计；只有 rollout 读/cite/search 命中计；30 天窗口可能删在用块，无引用块反而永久保留。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "纯词法检索零字面重合=0 命中，无 backend 接缝；memory_search 默认 topK=200 与“4-6 lookups”矛盾。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "无条目上限；MEMORY.md 模型单次写 256KB、校验 1MiB；到顶硬失败→3 次自暂停；rule 路径 ad-hoc 组只增不减。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "memory_remember 是软门；注入扫描是正则黑名单；无逐条来源/删除 UI。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "18.9k LOC、schema v11、GC/gate/generation/client；host peer 0.2.2-rc.3+；Windows/non-web 未测。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "输出要求：中文、结论先行、≤140 行；每条结论带 file:line 或命令输出；计划必须能被执行者直接照做（文件、步骤、测试、验收、风险、人日、依赖）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "读 search.ts：确认零字面重合=0 命中、IDF/短语/每文件 3 条/topK 默认 200、CJK 只展开 query bigram；确认无 SearchBackend 接缝（api/engine/services 直接调用）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "关键可行性探针：node:sqlite（本机 node 版本）与 bun:sqlite 是否支持 FTS5？",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "在 .scratch/team/fix-plan/retrieval-capacity/ 建临时 DB，执行 CREATE VIRTUAL TABLE ... USING fts5(...) 与简单 MATCH，报告完整命令与输出。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "可选依赖 better-sqlite3（会破坏零依赖，是否值得）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "设计检索修复：FTS5/BM25 + CJK 分词/索引、topK 默认值、SearchBackend 接口、与现有 usage 记账/注入过滤/脱敏的兼容、迁移与索引重建、性能上限。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "容量：确认无条目上限、256KB 写/1MiB 校验、硬失败→暂停、ad-hoc 只增；设计 Task Group 预算/自动合并/摘要覆盖率/fail-soft/pinned；给出具体阈值建议与理由（基于典型 MEMORY.md 大小/2500 token 摘要）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "分阶段计划：MVP/Full/不做；每步文件/测试/验收/风险/人日/依赖。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "Node v24.20.0 的 node:sqlite：PRAGMA compile_options 含 ENABLE_FTS3/ENABLE_FTS5；CREATE VIRTUAL TABLE ... USING fts5 可用。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "Bun 1.3.14 的 bun:sqlite 也支持 FTS5。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "但 CJK 行为关键：默认 unicode61 下 \"部署\" / \"测试\" 查询 = 0 命中（整段中文被当 1 个 token）；trigram tokenizer 只有 >=3 字才命中（\"部署前\"=1，\"部署\"=0）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "所以 FTS5 不能直接替换现有 CJK bigram；需要写入侧 bigram 预分词（或 query 侧 bigram + 索引侧 bigram 列），或保留 CJK 行扫描兜底。",
+      "redacted": false
+    }
+  ]
+}

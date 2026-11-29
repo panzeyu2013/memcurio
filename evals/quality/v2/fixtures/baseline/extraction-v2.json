@@ -1,0 +1,269 @@
+{
+  "schemaVersion": 1,
+  "suite": "extraction-v2",
+  "runner": {
+    "name": "memcurio-eval-retrieval",
+    "version": 1,
+    "topK": 5
+  },
+  "fixtures": [
+    {
+      "path": "evals/quality/v2/gold/extraction-v2.jsonl",
+      "sha256": "68b6aaf5eff658821c816cfee1f8db196c96c18d58c4b380670fe824b031773e",
+      "units": 40
+    }
+  ],
+  "metrics": {
+    "extractionPrecision": 0.7,
+    "falseMemoryRate": 0.15,
+    "unsupportedRate": 0.15
+  },
+  "units": {
+    "x01-upstream-rc5-audit/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x01-upstream-rc5-audit/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x01-upstream-rc5-audit/f3": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x01-upstream-rc5-audit/f4": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x02-upstream-alpha-audit/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x02-upstream-alpha-audit/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x02-upstream-alpha-audit/f3": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x02-upstream-alpha-audit/f4": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x03-prime-memory-competitor/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x03-prime-memory-competitor/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x03-prime-memory-competitor/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x04-memory-market-research/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x04-memory-market-research/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x04-memory-market-research/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x05-rollback-scope/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x05-rollback-scope/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x05-rollback-scope/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x06-retention-prune-root-cause/f1": {
+      "__split": 1,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x06-retention-prune-root-cause/f2": {
+      "__split": 1,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x06-retention-prune-root-cause/f3": {
+      "__split": 1,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x07-fts5-feasibility/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x07-fts5-feasibility/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x07-fts5-feasibility/f3": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x07-fts5-feasibility/f4": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x08-roadmap-redteam/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x08-roadmap-redteam/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x08-roadmap-redteam/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x09-eval-harness-v1/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x09-eval-harness-v1/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x09-eval-harness-v1/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x10-recovery-review/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x10-recovery-review/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x10-recovery-review/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x11-final-gate/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x11-final-gate/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x11-final-gate/f3": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x11-final-gate/f4": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x12-r3-core-fix/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x12-r3-core-fix/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x12-r3-core-fix/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    }
+  },
+  "provenance": null,
+  "source": {
+    "gitHead": "67c31d8aae1ce360636ef2bd20f86a59b90982ed",
+    "dirtyPaths": 5,
+    "note": "recorded with 5 in-flight path(s) under src/scripts/client; regenerate after those merges land"
+  }
+}

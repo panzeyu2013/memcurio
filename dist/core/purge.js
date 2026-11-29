@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { artifactFilenameForId } from "./artifacts.js";
 import { DEFAULT_MAX_INJECT_TOKENS, evaluateSummary, preferNonGrowingSummary } from "./budget.js";
-import { applyGeneration, discardGeneration, generationMarkerFromMeta, markGenerationCommitted, prepareGeneration, recoverPendingGenerations, } from "./generation.js";
-import { renderRawMemories, removeBlocksCitingOnly, RuleConsolidateProvider, withWorkspaceWriteLease, } from "./consolidate.js";
+import { applyGeneration, discardGeneration, GenerationConflictError, markGenerationCommitted, prepareGeneration, RecoveryPendingError, recoverPendingGenerations, resolveConflictBundle, } from "./generation.js";
+import { ConsolidationContentionError, generationApplyFence, generationRecoveryOptions, generationScope, recordPreWriteHistory, renderRawMemories, removeBlocksCitingOnly, RuleConsolidateProvider, withWorkspaceWriteLease, } from "./consolidate.js";
+import { listMigrationSnapshots, removeMigrationSnapshots } from "./paths.js";
+import { recordSecurityEvent } from "./security-ledger.js";
 import { atomicWrite } from "./transaction.js";
 import { diffWorkspace, listWorkspaceFiles, loadBaseline, readWorkspaceText } from "./workspace.js";
 function snapshotWorkspace(root) {
@@ -89,10 +91,24 @@ export async function purgeRollout(root, rolloutKey, exportPaths = [],
  *  this entry has no production caller yet, so it defaults to the config
  *  default. */
 injectBudgetTokens) {
-    return withWorkspaceWriteLease(root, async (idx, renew) => {
+    return withWorkspaceWriteLease(root, async (idx, renew, owner) => {
         let generationId;
+        // A crash-interrupted generation must be recovered before a purge can
+        // read the workspace it plans to delete from; if recovery cannot make the
+        // store safe the purge aborts (review S2).
         try {
-            recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+            const recovery = recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
+            if (recovery.recovered.length > 0) {
+                idx.audit("recovery.generations", "-", recovery.recovered.join("; ").slice(0, 3_000));
+            }
+        }
+        catch (recoveryErr) {
+            if (recoveryErr instanceof RecoveryPendingError) {
+                idx.audit("recovery.pending", "-", String(recoveryErr).slice(0, 300));
+            }
+            throw recoveryErr;
+        }
+        try {
             const row = idx.stageGet(rolloutKey);
             if (!row) {
                 return null;
@@ -180,20 +196,38 @@ injectBudgetTokens) {
                     }
                 }
             }
-            const generation = prepareGeneration(root, randomUUID().replaceAll("-", ""), beforeWorkspace, afterWorkspace, beforeBaseline, baselineAfterWorkspace(afterWorkspace));
+            // R2-5: a hard purge overwrites MEMORY.md / memory_summary.md. The
+            // evidence it removes is archived by the prune machinery, but the two
+            // managed documents had no rollback version at all; snapshot them before
+            // the generation writes (origin=purge). Best effort, audited on failure.
+            const historyEntries = await recordPreWriteHistory(root, idx, beforeWorkspace, afterWorkspace, "purge");
+            // Count the pre-v12 rollback images before the transaction; they are
+            // removed after COMMIT (a hard purge retires them, security R4S P1).
+            const snapshotPaths = listMigrationSnapshots(root);
+            const generation = prepareGeneration(root, randomUUID().replaceAll("-", ""), beforeWorkspace, afterWorkspace, beforeBaseline, baselineAfterWorkspace(afterWorkspace), generationScope(idx, owner));
             generationId = generation.id;
             try {
                 renew();
-                applyGeneration(root, generation, "after");
+                applyGeneration(root, generation, "after", { fence: generationApplyFence(idx, owner) });
                 renew();
                 let extractionJobs = 0;
                 let sessionRows = 0;
                 let auditRows = 0;
+                let derivedFtsRows = 0;
+                let derivedBlockSources = 0;
                 idx.withTransaction(() => {
                     const purged = idx.stagePurge(rolloutKey);
                     if (!purged) {
                         throw new Error(`rollout disappeared during purge: ${rolloutKey}`);
                     }
+                    // R4C-2: a hard purge cascades into the v12 derived stores in the SAME
+                    // transaction. Leaving the artifact's memory_fts rows, the stale
+                    // fts/block meta and its memory_block_sources rows behind kept the
+                    // deleted body searchable through the index and the filename in the
+                    // pinned keep-set until some later backfill happened to run.
+                    const derived = idx.purgeArtifactDerivedState([...artifactNames]);
+                    derivedFtsRows = derived.ftsRows;
+                    derivedBlockSources = derived.blockSources;
                     const separator = rolloutKey.indexOf("|");
                     const host = separator > 0 ? rolloutKey.slice(0, separator) : "";
                     const sessionId = separator > 0 ? rolloutKey.slice(separator + 1) : "";
@@ -204,12 +238,29 @@ injectBudgetTokens) {
                     auditRows = idx.purgeAuditMatches([rolloutKey, row.artifactId, row.artifactFilename]);
                     auditRows += idx.purgeAuditExact([sessionId]);
                     idx.metaSet("consolidation_generation", generation.id);
+                    idx.metaSet("consolidation_generation_seq", String(generation.seq));
                     // Record the operation without re-introducing any purged identifier.
-                    idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}`);
+                    idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}; history=${String(historyEntries.length)}; derived_fts=${derivedFtsRows}; derived_sources=${derivedBlockSources}; snapshots=${String(snapshotPaths.length)}`);
                 });
                 const committed = markGenerationCommitted(root, generation);
                 discardGeneration(root, committed.id);
                 generationId = undefined;
+                // A pre-v12 migration snapshot is a full copy of the old index and can
+                // still contain the purged stage row/body. A hard purge is an
+                // irreversible privacy deletion, so it also retires those snapshots
+                // (security R4S P1). The live v12 store is already committed at this
+                // point; only the rollback images are removed.
+                const snapshotsRemoved = removeMigrationSnapshots(root).length;
+                void snapshotPaths;
+                // A hard purge is irreversible evidence destruction: mirror it into the
+                // hash-chained ledger so the 20k audit window (which the purge itself
+                // also trims) cannot erase the record. The detail repeats the audit row
+                // verbatim: counts only, never the purged identifiers.
+                recordSecurityEvent(root, {
+                    action: "purge.hard",
+                    ns: "-",
+                    detail: `exports=${String(exportRecords)}; jobs=${String(extractionJobs)}; sessions=${String(sessionRows)}; audit=${String(auditRows)}; skills=${String(skillsRemoved)}; history=${String(historyEntries.length)}; derived_fts=${String(derivedFtsRows)}; derived_sources=${String(derivedBlockSources)}; snapshots=${String(snapshotsRemoved)}`,
+                });
                 return {
                     rolloutKey,
                     artifactId: row.artifactId,
@@ -222,14 +273,37 @@ injectBudgetTokens) {
                 };
             }
             catch (err) {
-                recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+                if (err instanceof GenerationConflictError) {
+                    idx.audit("recovery.conflict", err.detail.rel, `parked ${err.detail.bundlePath}: ${err.detail.reason}`.slice(0, 3_000));
+                    // The purge generation was never committed (apply runs before the
+                    // transaction): converge the parked bundle so a hand edit cannot
+                    // leave the store degraded with a mixed generation (R1R-2/R1R-3).
+                    try {
+                        await resolveConflictBundle(root, err.detail.id, "rollback-to-before", {
+                            bundlePath: err.detail.bundlePath,
+                            actor: "purge",
+                        });
+                    }
+                    catch {
+                        // leave the bundle for the operator
+                    }
+                }
+                if (!(err instanceof ConsolidationContentionError)) {
+                    try {
+                        recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
+                    }
+                    catch {
+                        // Keep the manifest and its degradation marker for the next
+                        // adoption/sweep; the original failure below wins.
+                    }
+                }
                 throw err;
             }
         }
         finally {
             if (generationId) {
                 try {
-                    recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+                    recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
                 }
                 catch {
                     // Preserve the manifest for the next consolidation recovery.

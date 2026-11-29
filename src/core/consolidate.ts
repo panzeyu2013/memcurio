@@ -1,22 +1,45 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 import { Index } from "./db.js";
 import type { AdHocNoteRow } from "./db.js";
+import {
+  CapacityError,
+  citationLineFilename,
+  measureMemoryCapacity,
+  measureWriteCapacity,
+  MEMORY_HARD_BYTES,
+  MEMORY_SOFT_BYTES,
+  parseMemoryBlocks,
+  parseMemoryGroups,
+  parseCitedRolloutFilenames,
+  PRUNE_ARCHIVE_MIN_RETENTION_DAYS,
+  shrinkSummaryIndexToBudget,
+} from "./capacity.js";
 import { pendingAdHocNotes } from "./adhoc.js";
+import { readLenientText } from "./lenient.js";
 import {
   applyGeneration,
   discardGeneration,
-  generationMarkerFromMeta,
+  GenerationConflictError,
+  generationCrashPoint,
   markGenerationCommitted,
   prepareGeneration,
+  RecoveryPendingError,
   recoverPendingGenerations,
+  resolveConflictBundle,
 } from "./generation.js";
-import type { GenerationFileSnapshot, GenerationManifest } from "./generation.js";
+import type {
+  GenerationFileSnapshot,
+  GenerationManifest,
+  GenerationRecoveryOptions,
+  GenerationScope,
+} from "./generation.js";
 import { WorkerProviderError, WorkerTimeoutError } from "./channel.js";
 import type { AgentTurnMessage, LlmChannel, ToolCallRequest, ToolSpec } from "./channel.js";
-import { ensureLayout, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
+import { assertStatePath, ensureLayout, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
+import { recordSecurityEvent } from "./security-ledger.js";
 import {
   assertWorkspaceRel,
   deleteRolloutSummary,
@@ -302,6 +325,18 @@ export interface StageSelection {
 export interface ConsolidatePlan {
   selected: StageSelection[];
   pruned: Array<{ rolloutKey: string; rolloutSlug: string; artifactId: string; artifactFilename: string }>;
+  /** Rows that fell outside the selection window but are CITED by the current
+   *  handbook: their artifact files are kept and their rows stay pending (A3).
+   *  Optional so hand-built plans in tests stay simple. */
+  keptReferenced?: Array<{ rolloutKey: string; artifactId: string; artifactFilename: string }>;
+  /** Store-relative rollout_summaries/ files this plan wants removed from disk
+   *  after a successful commit (plan-pruned rows, explicitly deleted rows, and
+   *  orphan files). The artifact sync never unlinks them; the commit stages
+   *  them in the prune outbox and drains archive+ledger after COMMIT (A2). */
+  prunedArtifactRels?: string[];
+  /** True when the current handbook could not be read in full: the plan must
+   *  not prune by citation this round (fail-safe, review R1T-3). */
+  keepSetDegraded?: boolean;
   /** Expected artifact contents after sync: raw_memories.md + rollout summaries. */
   artifacts: Record<string, string>;
   notes: AdHocNoteRow[];
@@ -453,7 +488,21 @@ export async function planConsolidation(
   try {
     const rows = idx.stageSelectRows({ maxUnusedDays: config.maxUnusedDays, maxInputs: config.maxInputs });
     const outside = idx.stageOutsideWindow(config.maxUnusedDays);
-    const pruned = outside.filter((r) => !rows.some((s) => s.rolloutKey === r.rolloutKey));
+    // A3 keep-set stage 1: a rollout summary cited by the current handbook is
+    // load-bearing evidence. Its row must not enter the prune set here, or the
+    // plan artifact sync would delete the summary file BEFORE the provider can
+    // keep the citation (review C3: a keep-set fixed at commit time is too
+    // late). The post-provider keep-set (runConsolidation) re-checks the set
+    // against the handbook the provider actually wrote.
+    // R1T-3: an oversized/unreadable handbook degrades to "citations unknown":
+    // pruning by citation is skipped entirely for this round (fail-safe) rather
+    // than deleting evidence the strict reader merely failed to see.
+    const keepSet = currentMemoryKeepSet(root, idx);
+    const citedFilenames = new Set(keepSet.filenames);
+    const pruned = keepSet.degraded
+      ? []
+      : outside.filter((r) => !rows.some((s) => s.rolloutKey === r.rolloutKey) && !citedFilenames.has(r.artifactFilename));
+    const keptReferenced = keepSet.degraded ? [] : outside.filter((r) => citedFilenames.has(r.artifactFilename));
     const notes = await pendingAdHocNotes(root, { adopt: opts?.adopt ?? false, settle: opts?.settle ?? false });
     // Summary files are kept for EVERY active row (selected + pending inside
     // the window, including pendings beyond maxInputs). Deleting a file when
@@ -471,7 +520,11 @@ export async function planConsolidation(
     // stage DB and re-enter a later batch.
     const projection = projectRawMemories(rows, { truncate: true, afterKey: lastProjectedRolloutKey(root) });
     artifacts["raw_memories.md"] = projection.text;
-    for (const r of activeRows) {
+    // Kept-but-outside-window rows must ALSO stay in the artifact set: the
+    // generation sync materializes every rollout summary that is not in
+    // artifacts as a deletion, so omitting a cited row here would still delete
+    // its file even though the prune list excluded it (A3).
+    for (const r of [...activeRows, ...keptReferenced]) {
       const body = r.rolloutSummary.trim();
       // Cap the summary file at the workspace limit: the read path throws on
       // oversized files, so an uncapped render would wedge every consumer
@@ -492,6 +545,10 @@ export async function planConsolidation(
     const deletedFilenames = new Set(
       idx.stageList().filter((r) => r.status === "deleted").map((r) => r.artifactFilename),
     );
+    // A2: the rels whose physical deletion the commit must stage in the prune
+    // outbox. The artifact sync and the commit generation keep these files on
+    // disk; only the post-COMMIT drain (archive + ledger) removes them.
+    const prunedArtifactSet = new Set<string>();
     for (const rel of Object.keys(baseline)) {
       if (!rel.startsWith("rollout_summaries/")) {
         continue;
@@ -499,6 +556,53 @@ export async function planConsolidation(
       const name = rel.slice("rollout_summaries/".length);
       if (!(rel in artifacts) && (prunedFilenames.has(name) || deletedFilenames.has(name))) {
         artifacts[rel] = "";
+        prunedArtifactSet.add(rel);
+      }
+    }
+    // A3: a summary cited by the handbook but with NO stage row at all (the row
+    // was recycled by an older build before the citation existed) must not be
+    // materialized as a deletion by the artifact sync either. The citation is
+    // the keep evidence, and the engine orphan sweep uses the same set. Rows
+    // that still exist (live or explicitly deleted) are governed by the row
+    // logic above — a deleted row's summary is pruned on purpose. Only a file
+    // that still exists is preserved; a dangling citation (file already gone)
+    // keeps cleaning up as before.
+    const artifactRowFilenames = new Set([...activeRows, ...keptReferenced].map((r) => r.artifactFilename));
+    const rowFilenames = new Set(idx.stageList().map((r) => r.artifactFilename));
+    for (const name of citedFilenames) {
+      if (artifactRowFilenames.has(name) || rowFilenames.has(name)) {
+        continue;
+      }
+      const rel = `rollout_summaries/${name}`;
+      if (rel in artifacts) {
+        continue;
+      }
+      try {
+        artifacts[rel] = readWorkspaceText(root, rel);
+      } catch {
+        // Unreadable/oversized: the normal readers already fail on it; leave
+        // the artifact sync's cleanup in charge.
+      }
+    }
+
+    for (const [rel, content] of Object.entries(artifacts)) {
+      if (rel.startsWith("rollout_summaries/") && content === "") {
+        prunedArtifactSet.add(rel);
+      }
+    }
+    if (!keepSet.degraded) {
+      // Files on disk that the artifact expectation does not mention at all are
+      // orphans (row already recycled by an older build, or a summary whose row
+      // was hard-deleted). The artifact sync used to unlink them; now the
+      // commit schedules them in the prune outbox like every other deletion. A
+      // cited file is never an orphan (A3), and a degraded keep-set disables
+      // the sweep entirely (R1T-3).
+      for (const slug of rolloutSlugs(root)) {
+        const rel = `rollout_summaries/${slug}`;
+        if (rel in artifacts || citedFilenames.has(slug)) {
+          continue;
+        }
+        prunedArtifactSet.add(rel);
       }
     }
 
@@ -543,6 +647,12 @@ export async function planConsolidation(
         previewLines.push(`  ${p.rolloutKey} -> ${p.artifactFilename} deleted`);
       }
     }
+    if (keptReferenced.length) {
+      previewLines.push(`retained (cited by MEMORY.md): ${keptReferenced.length}`);
+      for (const p of keptReferenced) {
+        previewLines.push(`  ${p.rolloutKey} kept -> ${p.artifactFilename}`);
+      }
+    }
     if (notes.length) {
       previewLines.push(`ad-hoc notes pending: ${notes.length}`);
       for (const n of notes) {
@@ -568,11 +678,18 @@ export async function planConsolidation(
         artifactId: r.artifactId,
         artifactFilename: r.artifactFilename,
       })),
+      keptReferenced: keptReferenced.map((r) => ({
+        rolloutKey: r.rolloutKey,
+        artifactId: r.artifactId,
+        artifactFilename: r.artifactFilename,
+      })),
       artifacts,
       notes,
       diff,
       preview: previewLines.join("\n"),
       changed: diff.length > 0 || notes.length > 0,
+      prunedArtifactRels: keepSet.degraded ? [] : [...prunedArtifactSet].sort(),
+      keepSetDegraded: keepSet.degraded,
     };
   } finally {
     idx.close();
@@ -592,11 +709,21 @@ export async function planConsolidation(
  *  does); it shares the generation-protocol stage with runConsolidation and
  *  purgeRollout, so a caller that skips the lease interleaves writes with an
  *  active consolidation. */
-export function syncArtifacts(root: string, plan: ConsolidatePlan): void {
+export function syncArtifacts(
+  root: string,
+  plan: ConsolidatePlan,
+  scope: GenerationScope,
+  recovery: GenerationRecoveryOptions,
+): void {
   ensureLayout(root);
   const beforeWorkspace = snapshotWorkspace(root);
   const beforeBaseline = snapshotBaseline(root);
-  const afterWorkspace = virtualArtifactWorkspace(root, plan);
+  // R1T-1: the artifact sync only publishes ADDITIONS/UPDATES (raw_memories.md
+  // and new summaries). Plan-pruned rollout summaries stay on disk here and are
+  // deleted by the commit's prune outbox after COMMIT; deleting them before the
+  // provider used to leave "file gone, row pending, no audit" behind whenever
+  // the provider failed (review probe A).
+  const afterWorkspace = virtualArtifactWorkspace(root, plan, { keepAllDeletions: true });
   const generation = prepareGeneration(
     root,
     randomUUID().replaceAll("-", ""),
@@ -604,18 +731,47 @@ export function syncArtifacts(root: string, plan: ConsolidatePlan): void {
     afterWorkspace,
     beforeBaseline,
     beforeBaseline,
+    scope,
   );
   try {
     applyGeneration(root, generation, "after");
-    const committed = markGenerationCommitted(root, generation);
-    discardGeneration(root, committed.id);
+    // R1R-1: never mark this generation committed. It has no SQLite commit of
+    // its own, so a committed-phase manifest would be an unauthenticated
+    // "committed-without-marker" after a crash between mark and discard, which
+    // recovery must park as a blocking conflict (permanently degraded store).
+    // Dropping the marker instead leaves a prepared manifest: a crash after
+    // apply is recovered by rolling the artifact side back (artifacts are
+    // recomputable), which is exactly the pre-sync state.
+    discardGeneration(root, generation.id);
   } catch (err) {
     // Reindex/repair has no SQLite commit of its own. A prepared manifest is
-    // therefore rolled back on failure; the next normal startup/plan also
-    // sees the manifest and can deterministically recover it.
-    recoverPendingGenerations(root);
+    // therefore rolled back immediately; the owner's own lease must be treated
+    // as dead for this pass (this process still holds the write lease, so no
+    // other writer can be alive — review R1R-3).
+    try {
+      recoverPendingGenerations(root, ownerDeadRecoveryOptions(recovery, scope.owner));
+    } catch {
+      // Keep the manifest (and its degradation marker) for adoption/sweep;
+      // the original failure below is what the caller must see.
+    }
     throw err;
   }
+}
+
+/** Recovery options that treat ONE owner as dead. The caller still holds the
+ *  workspace write lease under that owner, so no other writer may be alive and
+ *  its own manifest can be rolled back safely; the default isLeaseLive would
+ *  otherwise classify the caller itself as a live writer and turn the
+ *  "immediate rollback" into a no-op (review R1R-3). */
+export function ownerDeadRecoveryOptions(
+  recovery: GenerationRecoveryOptions,
+  owner: string,
+): GenerationRecoveryOptions {
+  const isLeaseLive = recovery.isLeaseLive;
+  return {
+    ...recovery,
+    isLeaseLive: (manifestOwner: string) => manifestOwner !== owner && (isLeaseLive?.(manifestOwner) ?? false),
+  };
 }
 
 // ------------------------------------------------------------ providers
@@ -629,6 +785,11 @@ export interface ConsolidateInput {
    *  provider sees the workspace (codex-style): the agent must remove
    *  MEMORY.md content supported only by these resources. */
   prunedResources?: string[];
+  /** Store-relative rollout_summaries/ files the retention plan will delete
+   *  after this run when the provider does not keep their citations. The agent
+   *  is told which evidence is going away so it can remove memory supported
+   *  only by them (A2/R1T-1: the files are still on disk during the run). */
+  prunedSummaries?: string[];
   /** Injection budget the read path will apply to memory_summary.md. The
    *  writer must fit inside the body share of exactly this number; the engine
    *  passes the live value, tests may omit it (default applied by the runner). */
@@ -647,6 +808,10 @@ export interface ConsolidateResult {
   /** Note files the provider actually incorporated. Notes omitted here stay
    * pending so a provider cannot acknowledge work it ignored. */
   consumedNoteFilenames?: string[];
+  /** Remember notes the deterministic writer could not fit under the ad hoc
+   *  capacity ceiling. They stay pending and the engine surfaces the deferral
+   *  instead of blocking the whole store (A12/A13 fail-soft, review R1T-4). */
+  deferredNoteFilenames?: string[];
   /** False means the provider failed or exhausted its loop; no partial edits
    *  may be committed even if it accumulated tool writes before failing. */
   completed?: boolean;
@@ -659,7 +824,7 @@ export interface ConsolidateProvider {
 
 // ------------------------------------------------ rule provider (fallback)
 
-const ADHOC_GROUP = "# Task Group: ad hoc (memcurio remember)";
+export const ADHOC_GROUP = "# Task Group: ad hoc (memcurio remember)";
 
 /** Deterministic consolidation for tests and for runs without an LLM. Never
  *  invents facts and never deletes memory mechanically: remember notes are
@@ -732,6 +897,14 @@ export class RuleConsolidateProvider implements ConsolidateProvider {
     // Notes with injection payloads (pre-dating the entry-point rejection)
     // are skipped rather than written: validateEdits would reject them and
     // brick every later consolidation.
+    // A12/A13 fail-soft (review R1T-4): the deterministic writer has no model
+    // that could move ad-hoc facts into Task Groups, so a full ad hoc group used
+    // to make EVERY later run throw CapacityError and park the store as
+    // blocked(capacity) forever. Instead, notes that no longer fit under the
+    // hard ceiling are DEFERRED: they stay pending, the rest of the run commits,
+    // and the runner surfaces the deferral (audit + status) instead of silently
+    // swallowing the remember.
+    const deferredNoteFilenames: string[] = [];
     for (const note of input.notes) {
       if (!sanitizeForInjection(note.content).safe) {
         report.push(`note skipped (injection pattern): ${note.filename}`);
@@ -741,12 +914,23 @@ export class RuleConsolidateProvider implements ConsolidateProvider {
         const line = `- ${note.content.replaceAll("\n", " ")}`;
         const already = memory.split("\n").some((l) => l.trim() === line.trim());
         if (!already) {
+          let candidate: string;
           if (!memory.includes(ADHOC_GROUP)) {
             const head = memory.trimEnd();
-            memory = `${head ? `${head}\n\n` : ""}${ADHOC_GROUP}\nscope: entries added directly via memcurio remember\napplies_to: cwd=all\n\n## Reusable knowledge\n\n${line}\n`;
+            candidate = `${head ? `${head}\n\n` : ""}${ADHOC_GROUP}\nscope: entries added directly via memcurio remember\napplies_to: cwd=all\n\n## Reusable knowledge\n\n${line}\n`;
           } else {
-            memory = appendToGroup(memory, ADHOC_GROUP, `## Reusable knowledge\n\n${line}`);
+            candidate = appendToGroup(memory, ADHOC_GROUP, `## Reusable knowledge\n\n${line}`);
           }
+          // Measure the candidate with the shared capacity model: the ad-hoc
+          // group may only grow while it fits under its hard ceiling, and the
+          // same model is what the commit's validateEdits enforces.
+          const capacity = measureMemoryCapacity(candidate, memory, { adhocHeader: ADHOC_GROUP });
+          if (capacity.violations.length > 0) {
+            deferredNoteFilenames.push(note.filename);
+            report.push(`remember note deferred (capacity): ${note.filename}`);
+            continue;
+          }
+          memory = candidate;
         }
         consumedNoteFilenames.push(note.filename);
         report.push(`remember note applied: ${note.filename}`);
@@ -784,7 +968,14 @@ export class RuleConsolidateProvider implements ConsolidateProvider {
     apply("MEMORY.md", memory);
     apply("memory_summary.md", summary);
 
-    return { edits, report: report.join("\n"), rejected: [], consumedNoteFilenames, completed: true };
+    return {
+      edits,
+      report: report.join("\n"),
+      rejected: [],
+      consumedNoteFilenames,
+      deferredNoteFilenames,
+      completed: true,
+    };
   }
 }
 
@@ -954,17 +1145,20 @@ export function removeBlocksCitingOnly(memory: string, deleted: Set<string>, rep
     if (!inBlock) {
       return;
     }
+    // Same single citation parser as the keep-set/provenance validator
+    // (capacity.ts): a loose "- foo.md" match used to treat a non-citation
+    // bullet as rollout evidence (round-3 optimality O1).
     const cites = blockLines
-      .map((l) => /^\s*-\s*([^\s(]+\.md)/.exec(l)?.[1])
+      .map((l) => citationLineFilename(l))
       .filter((f): f is string => Boolean(f));
-    const onlyDeleted = cites.length > 0 && cites.every((c) => deleted.has(c.replace(/^rollout_summaries\//, "")));
+    const onlyDeleted = cites.length > 0 && cites.every((c) => deleted.has(c));
     if (onlyDeleted) {
       removedBlocks += 1;
     } else {
       // Mixed block: drop citation lines pointing at deleted files (they
       // would dangle once the files are gone), keep the rest verbatim.
       const kept = blockLines.filter((line) => {
-        const name = /^\s*-\s*([^\s(]+\.md)/.exec(line)?.[1]?.replace(/^rollout_summaries\//, "");
+        const name = citationLineFilename(line);
         if (name && deleted.has(name)) {
           cleanedCitations += 1;
           return false;
@@ -1248,8 +1442,16 @@ export class LlmLoopConsolidateProvider implements ConsolidateProvider {
     const edits: ConsolidateEdit[] = [];
     const rejected: Array<{ rel: string; reason: string }> = [];
     const safeInput = sanitizeConsolidateInput(input);
+    // The provider-facing workspace is redacted; capacity accounting must use
+    // the raw bytes the commit will validate against (review P2-3).
+    const rawWorkspace = input.workspace;
     const pendingNoteNames = new Set(safeInput.notes.map((note) => note.filename));
-    const system = buildConsolidationSystemPrompt(safeInput, safeInput.prunedResources ?? [], this.promptBudgetBytes);
+    const system = buildConsolidationSystemPrompt(
+      safeInput,
+      safeInput.prunedResources ?? [],
+      this.promptBudgetBytes,
+      safeInput.prunedSummaries ?? [],
+    );
     let messages: AgentTurnMessage[] = [{ role: "user", text: AGENT_BEGIN }];
     let readBytes = 0;
     let readDiffFile = false;
@@ -1389,7 +1591,7 @@ export class LlmLoopConsolidateProvider implements ConsolidateProvider {
           messages.push(toolResultMessage(call, "ok: consolidation finished", false));
           continue;
         }
-        let outcome = this.#executeTool(call.name, call.arguments, safeInput, edits, rejected);
+        let outcome = this.#executeTool(call.name, call.arguments, safeInput, edits, rejected, rawWorkspace);
         if (call.name === "read_file" && !outcome.isError) {
           const parsedCall = parseToolArguments(call.arguments);
           if (parsedCall.ok && String((parsedCall.args as { rel?: unknown }).rel ?? "") === PHASE2_DIFF_FILENAME) {
@@ -1430,6 +1632,10 @@ export class LlmLoopConsolidateProvider implements ConsolidateProvider {
     input: ConsolidateInput,
     edits: ConsolidateEdit[],
     rejected: Array<{ rel: string; reason: string }>,
+    /** UNREDACTED workspace: the capacity baseline must be the bytes commit
+     *  validation will compare against, or the tool gate and the commit gate
+     *  disagree on a secret-redacted file (review P2-3). */
+    rawWorkspace: Record<string, string>,
   ): { content: string; isError: boolean } {
     const parsed = parseToolArguments(rawArguments);
     if (!parsed.ok) {
@@ -1516,13 +1722,27 @@ export class LlmLoopConsolidateProvider implements ConsolidateProvider {
           }
           staged = normalized;
         }
+        // A12: the hard capacity gate belongs at the write tool, not at commit:
+        // a model that overshoots must learn it NOW (with the byte numbers) and
+        // spend its remaining steps shrinking, instead of losing the whole run
+        // after a long provider call. newSize < oldSize is always allowed.
+        const capacity = measureWriteCapacity(rel, rawWorkspace[rel] ?? "", staged, { adhocHeader: ADHOC_GROUP });
+        const exceeded = capacity?.violations[0];
+        if (exceeded) {
+          rejected.push({ rel, reason: `capacity: ${exceeded.message}` });
+          return {
+            content: `rejected: capacity (current ${String(exceeded.currentBytes)}B, target ${String(exceeded.targetBytes)}B, hard ${String(exceeded.limitBytes)}B). Shrink the file: drop stale detail or duplicate bullets, never durable facts.`,
+            isError: true,
+          };
+        }
+        const capacityNote = capacity && capacity.soft.length > 0 ? ` (capacity warning: ${capacity.soft.join("; ")})` : "";
         const existing = edits.findIndex((e) => e.rel === rel);
         if (existing >= 0) {
           edits[existing] = { rel, content: staged };
         } else {
           edits.push({ rel, content: staged });
         }
-        return { content: "ok: write staged (applied after the run)", isError: false };
+        return { content: `ok: write staged (applied after the run)${capacityNote}`, isError: false };
       }
       default:
         return { content: `unknown tool: ${name}`, isError: true };
@@ -1559,9 +1779,17 @@ function buildConsolidationSystemPrompt(
   input: ConsolidateInput,
   prunedResources: string[] = [],
   promptBudgetBytes: number = MAX_CONSOLIDATION_PROMPT_BYTES,
+  prunedSummaries: string[] = [],
 ): string {
+  // Defense in depth behind the entry-point scan (adhoc.ts): the file is the
+  // source of truth for a pending note, so a note hand-edited after that scan
+  // — or a direct caller of this provider — could otherwise put an injection
+  // payload into the Phase-2 system prompt. Scan the RAW content here too, and
+  // never send a matching note as prompt data (round-3 review S3).
+  const safeNotes = input.notes.filter((note) => sanitizeForInjection(note.content).safe);
+  const omittedNotes = input.notes.length - safeNotes.length;
   const notesText = cappedInline(
-    input.notes.length ? input.notes.map((n) => `[${n.kind}] ${n.filename}:\n${n.content}`).join("\n\n") : "(none)",
+    safeNotes.length ? safeNotes.map((n) => `[${n.kind}] ${n.filename}:\n${n.content}`).join("\n\n") : "(none)",
     NOTES_INLINE_MAX_BYTES,
     "the files under extensions/ad_hoc/notes/",
   );
@@ -1592,9 +1820,14 @@ function buildConsolidationSystemPrompt(
       adHocInstructions,
     );
   }
+  sections.push("=== PENDING NOTES ===", notesText);
+  if (omittedNotes > 0) {
+    sections.push(
+      "",
+      `${String(omittedNotes)} pending note(s) were omitted from this prompt: their content matched an injection pattern and is never passed to the agent.`,
+    );
+  }
   sections.push(
-    "=== PENDING NOTES ===",
-    notesText,
     "",
     "=== PRIMARY INPUTS (read these with the tools) ===",
     `Memory workspace root: ${input.memoryRoot}`,
@@ -1630,6 +1863,17 @@ function buildConsolidationSystemPrompt(
       "The following extension resource files were pruned by the retention policy; remove MEMORY.md",
       "content that is supported ONLY by these resources:",
       ...prunedResources.map((rel) => `- ${rel}`),
+    );
+  }
+  if (prunedSummaries.length) {
+    sections.push(
+      "",
+      "=== PRUNED ROLLOUT SUMMARIES ===",
+      "The following rollout summary files are being deleted by the retention policy AFTER this run.",
+      "Their evidence will be gone: remove MEMORY.md content supported ONLY by them and do not add",
+      "citations to them. A citation YOU keep in MEMORY.md rescues its row and file, so keep a",
+      "citation only when its summary still backs a durable memory:",
+      ...prunedSummaries.map((rel) => `- ${rel}`),
     );
   }
   const promptBudget = input.injectBudgetTokens ?? DEFAULT_MAX_INJECT_TOKENS;
@@ -1690,6 +1934,9 @@ function buildConsolidationSystemPrompt(
     "  task's evidence - never a block-wide catch-all list and never every session that touched the",
     "  topic. Several files in one task are for iterative attempts or follow-ups of the same task.",
     "  Never emit an uncited durable fact.",
+    "- Retention flags: on a block you keep, preserve an existing 'pinned:' / 'stale:' header line",
+    "  verbatim; never add or remove one (the operator owns retention flags; a rewrite that drops",
+    "  one is rejected at commit).",
     "- Forgetting: files deleted in the diff mean their memory support is gone; surgically remove",
     "  only the MEMORY.md blocks/sections uniquely supported by deleted inputs. Keep mixed blocks,",
     "  removing only stale references. Do NOT delete a block merely because its content looks",
@@ -1737,6 +1984,215 @@ export interface ConsolidationRunResult {
   message: string;
 }
 
+/** Citations (rollout_summaries/<file>.md filenames) referenced by a MEMORY.md
+ *  handbook, in first-seen order. Single source of truth shared by the
+ *  provenance validator below and the A3 retention keep-set: two parsers would
+ *  let the keep-set protect a different set of rollouts than the validator
+ *  accepts, which is exactly the drift review C3 called out. */
+export function parseCitations(content: string): string[] {
+  return parseCitedRolloutFilenames(content);
+}
+
+/** Citation keep-set state of the CURRENT on-disk MEMORY.md (A3). */
+export interface MemoryKeepSet {
+  /** rollout_summaries/<file>.md filenames the handbook cites. */
+  filenames: string[];
+  /** True when the handbook EXISTS but could not be read in full (oversized
+   *  hand edit, directory, permission/IO error): the citation set is UNKNOWN,
+   *  not empty. Destructive retention must be skipped for this round instead of
+   *  deleting citations it merely failed to see (review R1T-3). */
+  degraded: boolean;
+  /** True when MEMORY.md is above the strict workspace limit (a lenient
+   *  head+tail read may have missed citations in the omitted middle). */
+  oversized: boolean;
+  /** Where the citation set came from (B4): the v12 block mirror when it
+   *  matches the current file content token, otherwise the shared parser.
+   *  "none" means MEMORY.md is missing (nothing is cited). */
+  source?: "blocks" | "parser" | "none";
+  /** Sources protected because their block is pinned (`pinned: user`): a
+   *  pinned source is never pruned, even when the current handbook no longer
+   *  cites it. Always a subset of {@link filenames}. */
+  pinned?: string[];
+}
+
+/** Content-token fresh block keep-set (B4). The block tables are preferred over
+ *  re-parsing MEMORY.md because they carry classification the parser cannot:
+ *  `stale` blocks only ever contribute prune candidates, while `pinned` blocks
+ *  protect their sources unconditionally.
+ *
+ *  Freshness is the sha256 content token written by the backfill
+ *  (memory_blocks_content_hash). A STALE table never votes on live/stale
+ *  classification — the file is authoritative — but its pinned sources are
+ *  still unioned in: protection can only ever add keep evidence, so a
+ *  conservative extra keep can never delete anything (the pinned guarantee). */
+function blockProtectedSources(
+  idx: Index,
+  content: string,
+): { cited: string[]; pinned: string[]; fresh: boolean } {
+  const fresh = idx.memoryBlocksContentHash() === createHash("sha256").update(content).digest("hex");
+  const keep = idx.blockKeepFilenames();
+  // R4V-1: the content token alone cannot prove the mirror is intact. A store
+  // whose block rows were LOST (self-heal by a build that did not clear the
+  // derived meta, a manual DELETE) keeps the token, so "fresh" would report an
+  // EMPTY citation set for a handbook full of citations and every one of them
+  // would lose its retention protection. An empty mirror next to a parsing
+  // handbook is a lost mirror: degrade to the parser (fail-safe).
+  if (fresh && idx.memoryBlocksCount() === 0 && parseCitations(content).length > 0) {
+    return { cited: [], pinned: keep.pinned, fresh: false };
+  }
+  return { cited: fresh ? keep.cited : [], pinned: keep.pinned, fresh };
+}
+
+function blockCitationKeepSet(
+  idx: Index,
+  content: string,
+): { filenames: string[]; pinned: string[]; fresh: boolean } {
+  const sources = blockProtectedSources(idx, content);
+  const pinned = sources.pinned;
+  if (!sources.fresh) {
+    return { filenames: [...new Set([...parseCitations(content), ...pinned])], pinned, fresh: false };
+  }
+  return { filenames: [...new Set([...sources.cited, ...pinned])], pinned, fresh: true };
+}
+
+/** Read the current handbook with the LENIENT reader and produce its citation
+ *  keep-set. A strict read made an oversized/unreadable handbook look like "no
+ *  citations", which then deleted cited rows and their files. Here the failure
+ *  is explicit: `degraded` means "do not prune by citation this round".
+ *
+ *  When an Index is passed, the v12 block mirror is preferred (fresh content
+ *  token only); without one (or with a stale/missing mirror) the shared parser
+ *  is the fallback — the same grammar either way, so the keep-set can never
+ *  protect a different citation set than the provenance validator accepts. */
+export function currentMemoryKeepSet(root: string, idx?: Index): MemoryKeepSet {
+  try {
+    const read = readLenientText(root, "MEMORY.md");
+    if (read.missing) {
+      // No handbook at all: nothing is cited, pruning by citation is safe.
+      return { filenames: [], degraded: false, oversized: false, source: "none", pinned: [] };
+    }
+    if (read.truncated) {
+      // Partial content: neither the block mirror nor the parser can be
+      // trusted; the destructive paths see `degraded` and skip entirely.
+      return { filenames: parseCitations(read.text), degraded: true, oversized: read.oversize, source: "parser", pinned: [] };
+    }
+    const blocks = idx === undefined ? undefined : blockCitationKeepSet(idx, read.text);
+    if (blocks !== undefined) {
+      return {
+        filenames: blocks.filenames,
+        degraded: false,
+        oversized: read.oversize,
+        // "blocks" only when the mirror matches the current file; a stale
+        // mirror still contributes its pinned sources (union) but the live/
+        // stale classification comes from the parser.
+        source: blocks.fresh ? "blocks" : "parser",
+        pinned: blocks.pinned,
+      };
+    }
+    return { filenames: parseCitations(read.text), degraded: false, oversized: read.oversize, source: "parser", pinned: [] };
+  } catch {
+    // The path exists but no reader can serve it: never treat that as "empty".
+    return { filenames: [], degraded: true, oversized: false };
+  }
+}
+
+/** R2-7: a citation the commit is about to break must degrade, not fail the
+ *  whole run. The validator used to reject ANY citation into the final
+ *  deletion set, including a rowless orphan file the model legitimately kept
+ *  citing: the provider could then neither commit nor repair the citation, so
+ *  every later run failed the same deterministic way (R1T-2 residual). */
+interface StaleCitationPrune {
+  content: string;
+  /** Filenames whose citation line was dropped. */
+  droppedCitations: string[];
+  /** Task Groups dropped because no provenance remained. */
+  droppedGroups: number;
+}
+
+/** Remove citation lines for summaries this consolidation deletes while their
+ *  staged row is a tombstone (the evidence was deleted on purpose and must not
+ *  silently come back). A group left without any citation is dropped whole:
+ *  the validator would reject an uncited Task Group. Ad-hoc groups are exempt
+ *  from citation duty and are kept (their stale lines are still removed). */
+function pruneStaleCitations(content: string, stale: ReadonlySet<string>): StaleCitationPrune {
+  const droppedCitations: string[] = [];
+  let droppedGroups = 0;
+  if (stale.size === 0 || !content.trim()) {
+    return { content, droppedCitations, droppedGroups };
+  }
+  const parsed = parseMemoryGroups(content, { adhocHeader: ADHOC_GROUP });
+  if (parsed.citedFilenames.every((name) => !stale.has(name))) {
+    return { content, droppedCitations, droppedGroups };
+  }
+  const lines = content.split("\n");
+  const drop = new Set<number>();
+  for (let index = 0; index < parsed.groups.length; index += 1) {
+    const group = parsed.groups[index];
+    if (!group) {
+      continue;
+    }
+    const staleHere = group.citations.filter((name) => stale.has(name));
+    if (staleHere.length === 0) {
+      continue;
+    }
+    const end = parsed.groups[index + 1]?.lineIndex ?? lines.length;
+    const staleSet = new Set(staleHere);
+    for (let line = group.lineIndex; line < end; line += 1) {
+      const name = citationLineFilename(lines[line] ?? "");
+      if (name !== undefined && staleSet.has(name)) {
+        drop.add(line);
+        droppedCitations.push(name);
+      }
+    }
+    const survivors = group.citations.filter((name) => !staleSet.has(name));
+    if (!group.adhoc && survivors.length === 0) {
+      for (let line = group.lineIndex; line < end; line += 1) {
+        drop.add(line);
+      }
+      droppedGroups += 1;
+    }
+  }
+  if (drop.size === 0) {
+    return { content, droppedCitations, droppedGroups };
+  }
+  return {
+    content: lines.filter((_, index) => !drop.has(index)).join("\n"),
+    droppedCitations,
+    droppedGroups,
+  };
+}
+
+/** R2-7: a citation to a rollout summary that exists on disk but has NO stage
+ *  row is load-bearing evidence (the A3 rowless-citation rule): the file is
+ *  the only copy, so it is rescued from the deletion set instead of dangling
+ *  after COMMIT. Tombstoned rows are NOT rescued — pruneStaleCitations drops
+ *  their citation instead (the database says that evidence was deleted). */
+function rescueRowlessCitations(
+  idx: Index,
+  root: string,
+  citedDeletionRels: readonly string[],
+): string[] {
+  const rescued: string[] = [];
+  for (const rel of citedDeletionRels) {
+    if (!rel.startsWith("rollout_summaries/")) {
+      continue;
+    }
+    const name = rel.slice("rollout_summaries/".length);
+    try {
+      if (idx.stageByArtifactFilename(name) !== undefined) {
+        continue;
+      }
+      if (!existsSync(rolloutSummaryPath(root, name))) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
+    rescued.push(rel);
+  }
+  return rescued;
+}
+
 /** Validate proposed edits before they touch disk: workspace confinement
  *  (enforced by writeWorkspaceText), markdown sanity for memory_summary.md,
  *  and engine-side secret/injection scans on the final bytes. */
@@ -1744,24 +2200,19 @@ function validateMemoryProvenance(content: string, root: string, deletedSummarie
   if (!content.trim()) {
     return;
   }
-  const starts = [...content.matchAll(/^# Task Group: /gm)].map((match) => match.index);
-  if (!starts.length || content.slice(0, starts[0]).trim()) {
+  const parsed = parseMemoryGroups(content, { adhocHeader: ADHOC_GROUP });
+  if (!parsed.groups.length || parsed.preamble.trim()) {
     throw new Error("consolidation edit rejected: MEMORY.md contains uncited content before the first Task Group");
   }
-  for (let index = 0; index < starts.length; index++) {
-    const group = content.slice(starts[index], starts[index + 1] ?? content.length);
-    const header = group.split("\n", 1)[0]?.trim() ?? "";
+  for (const group of parsed.groups) {
+    const header = group.header;
     if (header === ADHOC_GROUP) {
       continue;
     }
     if (!/^# Task Group: \S/.test(header)) {
       throw new Error("consolidation edit rejected: MEMORY.md contains a malformed Task Group");
     }
-    const citedNames = new Set(
-      [...group.matchAll(/^\s*-\s+rollout_summaries\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}\.md)(?:\s|$)/gm)]
-        .map((match) => match[1])
-        .filter((name): name is string => Boolean(name)),
-    );
+    const citedNames = new Set(group.citations);
     if (!citedNames.size) {
       throw new Error(`consolidation edit rejected: ${header} has no rollout summary provenance`);
     }
@@ -1788,9 +2239,78 @@ function validateMemoryProvenance(content: string, root: string, deletedSummarie
   }
 }
 
+/** R4C-1: a provider rewrite must not silently CHANGE a retention flag a
+ *  surviving block already carries. The v12 pin/stale protection is derived from
+ *  the block HEADER paragraph, so a validator-accepted rewrite that keeps the
+ *  block header but deletes `pinned: user` reads as an explicit unpin in
+ *  blocksReplace — and the previously pinned source becomes a prune candidate on
+ *  the next drain (the inverse of the R4V-2 union fix). Adding `stale: true` is
+ *  the same danger from the other side: a provider-issued demotion of live
+ *  evidence into the prune set. Retention flags are operator-owned metadata.
+ *
+ *  Identity is the block header (memoryBlockId): a block the provider removes or
+ *  renames entirely is not an unpin — its soft-deleted mirror row keeps the pin,
+ *  so the guarantee outlives the text. Only an edit that KEEPS the block and
+ *  strips its flag is refused. Hand edits bypass this commit path by design:
+ *  editing MEMORY.md directly remains the explicit unpin/stale-clear operation.
+ *
+ *  Duplicate headers are merged with the same union blocksReplace uses, so this
+ *  check can never disagree with the mirror it protects. */
+function validateBlockFlagPreservation(previous: string, next: string): void {
+  if (!previous.trim()) {
+    return;
+  }
+  interface FlagView {
+    pinned: boolean;
+    stale: boolean;
+    taskGroup: string;
+  }
+  const collect = (content: string): Map<string, FlagView> => {
+    const views = new Map<string, FlagView>();
+    for (const draft of parseMemoryBlocks(content)) {
+      const prior = views.get(draft.blockId);
+      if (prior === undefined) {
+        views.set(draft.blockId, { pinned: draft.pinned, stale: draft.stale, taskGroup: draft.taskGroup });
+        continue;
+      }
+      prior.pinned = prior.pinned || draft.pinned;
+      prior.stale = prior.stale || draft.stale;
+    }
+    return views;
+  };
+  const before = collect(previous);
+  for (const [blockId, current] of collect(next)) {
+    const prior = before.get(blockId);
+    if (prior === undefined) {
+      continue;
+    }
+    // Retention flags are operator-owned: the provider may not DROP one (that
+    // would unpin a source / resurrect stale evidence) nor ADD one (a provider-
+    // added stale: true is a one-command demotion of live evidence into the
+    // prune set). A block the provider keeps must carry the flags it had.
+    if (prior.pinned !== current.pinned) {
+      throw new Error(
+        `consolidation edit rejected: ${current.taskGroup} changes its pinned: user flag (a provider must preserve block flags; removing the block or a hand edit is the explicit unpin)`,
+      );
+    }
+    if (prior.stale !== current.stale) {
+      throw new Error(
+        `consolidation edit rejected: ${current.taskGroup} changes its stale: true flag (a provider must preserve block flags)`,
+      );
+    }
+  }
+}
+
 function validateEdits(
   edits: ConsolidateEdit[],
-  opts: { requireProvenance: boolean; root: string; deletedSummaries: ReadonlySet<string> },
+  opts: {
+    requireProvenance: boolean;
+    root: string;
+    deletedSummaries: ReadonlySet<string>;
+    /** MEMORY.md as it is on disk before this run: the growth baseline for the
+     *  A12 hard capacity gate (a shrinking write is always allowed). */
+    previousMemory?: string;
+  },
 ): ConsolidateEdit[] {
   const cleaned: ConsolidateEdit[] = [];
   for (const e of edits) {
@@ -1802,6 +2322,17 @@ function validateEdits(
     if (utf8ByteLength(content) > MAX_WORKSPACE_FILE_BYTES) {
       throw new Error(`consolidation edit rejected: ${rel} exceeds the workspace file size limit`);
     }
+    // A12: mirror the write_file hard gate at commit time. The provider tool
+    // already refused a growing over-hard write, but a provider that stages
+    // edits through another path (or a rule-provider rewrite) must hit the
+    // same deterministic gate before anything touches the generation. Growth
+    // beyond hard is a CapacityError (a typed rejection the engine parks as
+    // blocked(capacity) without burning the retry budget); shrinking is
+    // always allowed so a legacy oversized store can be repaired.
+    const exceeded = measureWriteCapacity(rel, opts.previousMemory ?? "", content, { adhocHeader: ADHOC_GROUP })?.violations[0];
+    if (exceeded) {
+      throw new CapacityError(exceeded);
+    }
     const redacted = redactSecrets(content);
     if (redacted.redacted) {
       throw new Error(`consolidation edit rejected: ${rel} contains secrets (redact before writing)`);
@@ -1812,6 +2343,12 @@ function validateEdits(
     }
     if (rel === "MEMORY.md" && opts.requireProvenance) {
       validateMemoryProvenance(content, opts.root, opts.deletedSummaries);
+    }
+    // R4C-1: retention flags survive a rewrite. This runs for the deterministic
+    // writer too: the rule provider never drops a flag today, and a future one
+    // must hit the same invariant instead of silently unpinning a source.
+    if (rel === "MEMORY.md") {
+      validateBlockFlagPreservation(opts.previousMemory ?? "", content);
     }
     cleaned.push({ rel, content });
   }
@@ -1835,18 +2372,21 @@ function sanitizeConsolidateInput(input: ConsolidateInput): ConsolidateInput {
   };
 }
 
-/** Codex-style extension-resource retention: remove markdown resources under
- *  extensions/<name>/resources/ that are older than the retention window.
+/** Codex-style extension-resource retention: the ELIGIBILITY SCAN for markdown
+ *  resources under extensions/<name>/resources/ that are older than the
+ *  retention window.
  *  Matches codex's pruning contract: only extensions that carry an
  *  instructions.md are considered, only `.md` files with the timestamp
  *  filename prefix `YYYY-MM-DDTHH-MM-SS` are eligible, and the age is taken
  *  from the filename timestamp (not mtime), so a copied resource keeps its
- *  original age. The deletions are reported but not diffed into the
- *  consolidation baseline. Symlinks are never followed: each path is resolved
- *  per-segment against the memory workspace (resolveWorkspacePath rejects
- *  escapes) and only regular files (lstat) are removed, so pruning cannot
- *  delete anything outside the workspace. */
-export function pruneExtensionResources(root: string, retentionDays: number): string[] {
+ *  original age.
+ *
+ *  A2 two-phase prune: this function is PURE (no unlink, no ledger write). The
+ *  runner calls it before the provider so the agent can be told which
+ *  resources are being pruned ("prunedResources"), while the physical deletion
+ *  only happens after the commit transaction succeeds (review S1/S7 + C1:
+ *  "provider 失败资源仍在"). */
+export function scanPrunableResources(root: string, retentionDays: number): string[] {
   // Defense-in-depth against the direct-API bypass: a 0 (or negative) window
   // would delete every eligible resource, so the minimum retention is always
   // one day regardless of what the caller passes.
@@ -1863,7 +2403,7 @@ export function pruneExtensionResources(root: string, retentionDays: number): st
     return [];
   }
   const cutoff = Date.now() - retentionDays * 86_400_000;
-  const removed: string[] = [];
+  const eligible: string[] = [];
   for (const name of extNames) {
     // Per-segment realpath containment: a symlinked extensions/<name> or
     // <name>/resources pointing outside the workspace makes resolution throw
@@ -1905,35 +2445,397 @@ export function pruneExtensionResources(root: string, retentionDays: number): st
         }
         const path = join(resources, file);
         // lstat: never follow symlinks, so a hand-placed link inside
-        // resources cannot redirect the deletion outside the workspace.
+        // resources can never become a deletion target (nor an archived copy
+        // of an external file) outside the workspace.
         if (!lstatSync(path).isFile()) {
           continue;
         }
         // Re-verify after resolution that the entry still lives inside the
-        // resolved resources dir before unlinking.
+        // resolved resources dir before it becomes a prune candidate.
         const resolved = resolveWorkspacePath(root, `extensions/${name}/resources/${file}`);
         if (!resolved.startsWith(`${resources}${sep}`)) {
           continue;
         }
-        rmSync(resolved, { force: true });
-        removed.push(`extensions/${name}/resources/${file}`);
+        eligible.push(`extensions/${name}/resources/${file}`);
       } catch {
         // best effort; a concurrent writer may have removed the file
       }
     }
   }
+  return eligible;
+}
+
+/** Managed markdown files larger than the workspace limit. Such a file cannot
+ *  enter the generation protocol (whole-file before/after snapshots) and every
+ *  reader refuses it, so an automatic repair is impossible until the file is
+ *  repaired by hand. Detected up-front so the failure is an actionable repair
+ *  hint instead of a random phase throwing "file exceeds limit". */
+export function detectOversizedManagedDocs(root: string): Array<{ rel: string; bytes: number }> {
+  const oversized: Array<{ rel: string; bytes: number }> = [];
+  for (const rel of listWorkspaceFiles(root)) {
+    try {
+      const stat = statSync(resolveWorkspacePath(root, rel));
+      if (stat.isFile() && stat.size > MAX_WORKSPACE_FILE_BYTES) {
+        oversized.push({ rel, bytes: stat.size });
+      }
+    } catch {
+      // Unreadable entries are not a capacity problem; the normal read path
+      // reports them.
+    }
+  }
+  return oversized;
+}
+
+/** One-time actionable hint for a legacy oversized store. The actual automatic
+ *  repair (raw-byte staging so a >1MiB file can enter a generation) belongs to
+ *  the lenient-read work; until then only a manual split/trim can unblock it. */
+export class WorkspaceOversizedError extends Error {
+  readonly files: ReadonlyArray<{ rel: string; bytes: number }>;
+  constructor(files: ReadonlyArray<{ rel: string; bytes: number }>) {
+    const listing = files.map((file) => `${file.rel} (${String(file.bytes)}B)`).join(", ");
+    super(
+      `workspace file(s) exceed the ${String(MAX_WORKSPACE_FILE_BYTES)} byte limit: ${listing}. ` +
+        "Repair by hand: split or trim the file below the limit (keep the rollout_summaries citations); " +
+        "an oversized file cannot be snapshotted by the generation protocol, so automatic consolidation cannot repair it.",
+    );
+    this.name = "WorkspaceOversizedError";
+    this.files = files;
+  }
+}
+
+/** Store-relative archive root for pruned content ("state/pruned"). */
+export const PRUNE_ARCHIVE_SUBDIR = "state/pruned";
+
+export interface PruneDeleteOptions {
+  /** Ledger idempotency key. When omitted a random id is minted so a direct
+   *  call still records its deletions when an index is supplied. */
+  generationId?: string;
+  /** Ledger sink. Omitted by direct/test callers: they get the deletion only. */
+  index?: Index;
+  /** Archive retention window ("at least one retention window"). */
+  retentionDays?: number;
+  /** Clock seam for tests. */
+  now?: () => Date;
+}
+
+export interface PruneDeleteResult {
+  /** Files this call actually unlinked. */
+  deleted: string[];
+  /** Files already gone (a resumed drain after a crash between unlink and
+   *  ledger write). Recorded in the ledger, never counted as a new unlink. */
+  missing: string[];
+  /** Store-relative archive paths written for this batch. */
+  archived: string[];
+  failed: Array<{ rel: string; error: string }>;
+  /** Ledger rows first written by this call = deletions durably recorded. */
+  ledgered: number;
+}
+
+/** Compact UTC stamp used as the archive directory name (sortable, filesystem
+ *  safe on every platform: no colons). */
+export function formatPruneArchiveStamp(date: Date): string {
+  const iso = date.toISOString();
+  return `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}T${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}${iso.slice(20, 23)}Z`;
+}
+
+function parsePruneArchiveStamp(name: string): number | undefined {
+  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z$/.exec(name);
+  if (!match) {
+    return undefined;
+  }
+  const [, year, month, day, hour, minute, second, millis] = match;
+  const parsed = Date.UTC(
+    Number(year),
+    Number(month) - 1,
+    Number(day),
+    Number(hour),
+    Number(minute),
+    Number(second),
+    Number(millis),
+  );
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** Outcome of archiving one prune candidate. `blocked` is NOT `missing`: a
+ *  symlink or a directory leaves the file on disk, so it must stay in the outbox
+ *  and surface as a failure instead of being recorded as a completed deletion
+ *  (review P2-10). */
+type ArchiveOutcome =
+  | { kind: "archived"; rel: string }
+  | { kind: "missing" }
+  | { kind: "blocked"; reason: string };
+
+/** Copy a prune candidate into the archive before it is unlinked. The lexical
+ *  path is lstat'ed FIRST: resolveWorkspacePath follows a symlinked final
+ *  component, so a hand-placed link could otherwise make the "deletion" unlink
+ *  its target (or record a broken link as a completed deletion). A symlink or a
+ *  non-regular file is never copied, never deleted and never ledgered as gone. */
+function archivePrunedFile(root: string, rel: string, stamp: string): ArchiveOutcome {
+  const safe = assertWorkspaceRel(rel);
+  const lexical = join(memoryWorkspace(root), safe);
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(lexical);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { kind: "missing" };
+    }
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    return { kind: "blocked", reason: "target is a symlink (never followed)" };
+  }
+  if (!stat.isFile()) {
+    return { kind: "blocked", reason: "target is not a regular file" };
+  }
+  // Parent-directory containment (the final component is proven regular above).
+  const resolved = resolveWorkspacePath(root, safe);
+  // The archive target lives under state/pruned: a symlinked component there
+  // would make the copy (and the later sweep) act outside the store (round-3
+  // review S1). A blocked fence leaves the file on disk and the outbox row
+  // pending, exactly like the symlink-candidate case above.
+  const archiveRel = `${PRUNE_ARCHIVE_SUBDIR}/${stamp}/${safe}`;
+  let target: string;
+  try {
+    target = assertStatePath(root, archiveRel);
+  } catch (err) {
+    return { kind: "blocked", reason: err instanceof Error ? err.message : String(err) };
+  }
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  copyFileSync(resolved, target);
+  return { kind: "archived", rel: archiveRel };
+}
+
+/** Drop archive directories older than one retention window (never younger
+ *  than PRUNE_ARCHIVE_MIN_RETENTION_DAYS). Best effort: a read-only archive
+ *  must never fail the deletion path that already succeeded. */
+export function sweepPruneArchives(root: string, retentionDays = 0, now: Date = new Date()): string[] {
+  const keepDays = Math.max(PRUNE_ARCHIVE_MIN_RETENTION_DAYS, Number.isFinite(retentionDays) ? retentionDays : 0);
+  // state/pruned is fenced: an unsafe archive tree means "sweep nothing" and
+  // is reported to the caller instead of silently deleting through a symlink
+  // (round-3 review S1).
+  const base = assertStatePath(root, PRUNE_ARCHIVE_SUBDIR);
+  let names: string[];
+  try {
+    names = readdirSync(base);
+  } catch {
+    return [];
+  }
+  const cutoff = now.getTime() - keepDays * 86_400_000;
+  const removed: string[] = [];
+  for (const name of names) {
+    const at = parsePruneArchiveStamp(name);
+    if (at === undefined || at >= cutoff) {
+      continue;
+    }
+    try {
+      // Re-validate the directory entry: readdir names are plain, but a
+      // symlink planted as an archive directory must not be recursed into.
+      rmSync(assertStatePath(root, `${PRUNE_ARCHIVE_SUBDIR}/${name}`), { recursive: true, force: true });
+      removed.push(name);
+    } catch {
+      // best effort
+    }
+  }
   return removed;
+}
+
+/** A2 commit-after deletion: archive + unlink one batch of prune candidates and
+ *  record every completed deletion in the ledger. Never called inside the
+ *  commit transaction — the transaction only stages the outbox intents (no
+ *  rmSync), which is what keeps a failed provider from deleting evidence
+ *  (review C2). */
+export function deletePrunableResources(
+  root: string,
+  rels: readonly string[],
+  opts: PruneDeleteOptions = {},
+): PruneDeleteResult {
+  const now = opts.now?.() ?? new Date();
+  const stamp = formatPruneArchiveStamp(now);
+  const generationId = opts.generationId ?? randomUUID().replaceAll("-", "");
+  const retentionDays = Math.max(1, opts.retentionDays ?? DEFAULT_PIPELINE_CONFIG.resourceRetentionDays);
+  const result: PruneDeleteResult = { deleted: [], missing: [], archived: [], failed: [], ledgered: 0 };
+  for (const rel of rels) {
+    try {
+      const safe = assertWorkspaceRel(rel);
+      const outcome = archivePrunedFile(root, safe, stamp);
+      if (outcome.kind === "blocked") {
+        // The file is still on disk: the outbox row must stay (the drain keeps
+        // failed rows) and the operator sees why the deletion did not happen.
+        result.failed.push({ rel: safe, error: outcome.reason });
+        continue;
+      }
+      const archiveRel = outcome.kind === "archived" ? outcome.rel : undefined;
+      let bytes = 0;
+      if (archiveRel === undefined) {
+        // Already gone: the outbox intent is complete.
+        result.missing.push(safe);
+      } else {
+        try {
+          bytes = lstatSync(join(root, archiveRel)).size;
+        } catch {
+          bytes = 0;
+        }
+        result.archived.push(archiveRel);
+        if (safe.startsWith("rollout_summaries/")) {
+          deleteRolloutSummary(root, safe.slice("rollout_summaries/".length));
+        } else {
+          rmSync(resolveWorkspacePath(root, safe), { force: true });
+        }
+        result.deleted.push(safe);
+      }
+      if (opts.index) {
+        const recorded = opts.index.pruneLedgerRecord({
+          generationId,
+          rel: safe,
+          deletedAt: now.toISOString(),
+          bytes,
+          archiveRel: archiveRel ?? null,
+        });
+        if (recorded) {
+          result.ledgered += 1;
+        }
+      }
+    } catch (err) {
+      result.failed.push({ rel, error: String(err) });
+    }
+  }
+  try {
+    sweepPruneArchives(root, retentionDays, now);
+  } catch (err) {
+    // The deletions above already succeeded; an unsafe archive tree only
+    // disables the archive sweep. Surface it as a prune failure instead of
+    // failing the completed batch.
+    if (opts.index) {
+      try {
+        opts.index.audit("prune.failed", PRUNE_ARCHIVE_SUBDIR, String(err).slice(0, 300));
+      } catch {
+        void 0;
+      }
+    }
+  }
+  if (opts.index) {
+    try {
+      opts.index.pruneLedgerPrune();
+    } catch {
+      // Ledger maintenance must never fail a completed deletion batch.
+    }
+  }
+  return result;
+}
+
+/** Codex-style extension-resource retention (compatibility facade): scan then
+ *  delete in one call, for direct API/CLI callers outside the commit path.
+ *  The runner itself uses scanPrunableResources() before the provider and the
+ *  outbox drain after COMMIT. */
+export function pruneExtensionResources(
+  root: string,
+  retentionDays: number,
+  opts: Omit<PruneDeleteOptions, "retentionDays"> = {},
+): string[] {
+  return deletePrunableResources(root, scanPrunableResources(root, retentionDays), { ...opts, retentionDays }).deleted;
+}
+
+export interface PruneDrainResult {
+  /** Files actually unlinked by this drain. */
+  deleted: string[];
+  /** pruned rels under extensions/ (deleted or already missing). */
+  resources: string[];
+  /** pruned rels under rollout_summaries/. */
+  artifacts: string[];
+  archived: string[];
+  failed: Array<{ rel: string; error: string }>;
+  /** Outbox rows still pending after this drain (0 unless a delete failed). */
+  pending: number;
+}
+
+/** Drain the prune outbox: complete every physical deletion staged by an
+ *  earlier commit transaction. Called after a successful commit AND at the
+ *  start of every run, so a crash between COMMIT and the unlink (or a failed
+ *  unlink) self-heals on the next run instead of leaking or forgetting files.
+ *  Idempotent through the ledger: a rel recorded earlier is dropped without a
+ *  second delete or a second archive. */
+export function drainPruneOutbox(
+  root: string,
+  idx: Index,
+  opts: { retentionDays?: number; now?: () => Date } = {},
+): PruneDrainResult {
+  const now = opts.now?.() ?? new Date();
+  const result: PruneDrainResult = { deleted: [], resources: [], artifacts: [], archived: [], failed: [], pending: 0 };
+  for (const row of idx.pruneOutboxList()) {
+    if (idx.pruneLedgerHas(row.generationId, row.rel)) {
+      idx.pruneOutboxDelete(row.generationId, row.rel);
+      continue;
+    }
+    const outcome = deletePrunableResources(root, [row.rel], {
+      generationId: row.generationId,
+      index: idx,
+      ...(opts.retentionDays === undefined ? {} : { retentionDays: opts.retentionDays }),
+      now: () => now,
+    });
+    result.deleted.push(...outcome.deleted);
+    result.archived.push(...outcome.archived);
+    result.failed.push(...outcome.failed);
+    const completed = outcome.deleted.length + outcome.missing.length;
+    if (completed > 0) {
+      if (row.rel.startsWith("extensions/")) {
+        result.resources.push(row.rel);
+      } else if (row.rel.startsWith("rollout_summaries/")) {
+        result.artifacts.push(row.rel);
+      }
+    }
+    if (outcome.failed.length === 0) {
+      idx.pruneOutboxDelete(row.generationId, row.rel);
+    }
+  }
+  result.pending = idx.pruneOutboxCount();
+  return result;
 }
 
 export const WORKSPACE_WRITE_LEASE_KEY = "workspace";export const WORKSPACE_WRITE_LEASE_MS = 15 * 60_000;
 const WORKSPACE_WRITE_RENEW_MS = 60_000;
 
+/** Recovery inputs for the current SQLite connection: the committed (id, seq)
+ * generation marker is authoritative for forward-vs-rollback, and the lease
+ * probe fences a manifest whose writer may still be alive. */
+export function generationRecoveryOptions(idx: Index, preOwnerIsDead?: string): GenerationRecoveryOptions {
+  const committed = idx.consolidationGeneration();
+  return {
+    ...(committed.id !== undefined ? { marker: committed.id } : {}),
+    seq: committed.seq,
+    isLeaseLive: (owner: string) =>
+      owner !== preOwnerIsDead && idx.consolidationLeaseOwner(WORKSPACE_WRITE_LEASE_KEY) === owner,
+  };
+}
+
+/** Reserve the next sequence for a generation prepared under the lease. Only
+ * the lease holder may allocate, so two writers can never claim one seq. */
+export function generationScope(idx: Index, owner: string): GenerationScope {
+  return { owner, seq: idx.consolidationGeneration().seq + 1 };
+}
+
+/** Per-target apply fence: the lease owner that prepared the manifest must
+ * still hold the workspace lease, otherwise the apply stops before writing
+ * (review S4 "ContentionError 后不写"). */
+export function generationApplyFence(idx: Index, owner: string): (manifestOwner: string) => void {
+  return (manifestOwner: string): void => {
+    if (
+      manifestOwner !== owner ||
+      !idx.consolidationRenew(WORKSPACE_WRITE_LEASE_KEY, owner, new Date().toISOString(), WORKSPACE_WRITE_LEASE_MS)
+    ) {
+      throw new ConsolidationContentionError("workspace lease lost during generation apply; retry");
+    }
+  };
+}
+
 /** Serialize operational artifact writers against Phase 2 and hard purge.
  * The callback receives the same Index connection that owns the lease so the
- * owner cannot be accidentally closed while recovery/reindex is running. */
+ * owner cannot be accidentally closed while recovery/reindex is running. The
+ * lease owner is handed to the callback so a prepared generation can record
+ * and fence on it. */
 export async function withWorkspaceWriteLease<T>(
   root: string,
-  work: (idx: Index, renew: () => void) => Promise<T> | T,
+  work: (idx: Index, renew: () => void, owner: string) => Promise<T> | T,
 ): Promise<T> {
   ensureLayout(root);
   const idx = await Index.create(indexDb(root));
@@ -1958,7 +2860,7 @@ export async function withWorkspaceWriteLease<T>(
   }, WORKSPACE_WRITE_RENEW_MS);
   (renewTimer as unknown as { unref?: () => void }).unref?.();
   try {
-    const result = await work(idx, renew);
+    const result = await work(idx, renew, owner);
     renew();
     return result;
   } finally {
@@ -1968,6 +2870,80 @@ export async function withWorkspaceWriteLease<T>(
     } finally {
       idx.close();
     }
+  }
+}
+
+export interface WorkspaceRecoveryOutcome {
+  /** clean: nothing to do; recovered: at least one manifest was applied;
+   *  skipped: a live writer held the lease (best effort, never fatal);
+   *  pending: the store still needs recovery (read face stays degraded);
+   *  error: an unexpected failure (audited, adoption continues). */
+  status: "clean" | "recovered" | "skipped" | "pending" | "error";
+  recovered: string[];
+  conflicts: string[];
+  error?: string;
+}
+
+/** Store-level crash-recovery entry for adoption and the dormant sweep.
+ * Acquires the workspace write lease (so recovery can never interleave with a
+ * live writer), drains every pending generation against the committed SQLite
+ * marker, and clears the read-face degradation marker when the store is safe
+ * again. Deliberately never throws: a busy lease is contention (audited and
+ * skipped) and must never fail adoption (review P1-2). */
+export async function recoverWorkspaceState(
+  root: string,
+  opts: { reason?: string; isPaused?: () => boolean } = {},
+): Promise<WorkspaceRecoveryOutcome> {
+  if (opts.isPaused?.()) {
+    return { status: "skipped", recovered: [], conflicts: [] };
+  }
+  const reason = opts.reason ?? "-";
+  try {
+    return await withWorkspaceWriteLease(root, (idx, renew) => {
+      try {
+        const result = recoverPendingGenerations(root, generationRecoveryOptions(idx));
+        idx.metaDelete("recovery_pending");
+        if (result.recovered.length > 0) {
+          idx.audit("recovery.generations", reason, result.recovered.join("; ").slice(0, 3_000));
+        }
+        renew();
+        return {
+          status: result.recovered.length > 0 ? "recovered" : "clean",
+          recovered: result.recovered,
+          conflicts: result.conflicts,
+        };
+      } catch (err) {
+        if (err instanceof RecoveryPendingError) {
+          idx.audit("recovery.pending", reason, String(err).slice(0, 300));
+          for (const conflict of err.result.conflicts) {
+            idx.audit("recovery.conflict", reason, `parked ${conflict}`);
+          }
+          return { status: "pending", recovered: err.result.recovered, conflicts: err.result.conflicts };
+        }
+        throw err;
+      }
+    });
+  } catch (err) {
+    const message = String(err).slice(0, 300);
+    if (err instanceof ConsolidationContentionError) {
+      await auditRecoveryQuietly(root, "recovery.skipped", reason, "workspace lease busy");
+      return { status: "skipped", recovered: [], conflicts: [] };
+    }
+    await auditRecoveryQuietly(root, "recovery.error", reason, message);
+    return { status: "error", recovered: [], conflicts: [], error: message };
+  }
+}
+
+async function auditRecoveryQuietly(root: string, action: string, ns: string, detail: string): Promise<void> {
+  try {
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.audit(action, ns, detail);
+    } finally {
+      idx.close();
+    }
+  } catch {
+    // best effort: recovery diagnostics must never fail the caller
   }
 }
 
@@ -1986,7 +2962,11 @@ function snapshotBaseline(root: string): Record<string, GenerationFileSnapshot> 
   return Object.fromEntries(Object.entries(loadBaseline(root)).map(([rel, content]) => [rel, { present: true, content }]));
 }
 
-function virtualArtifactWorkspace(root: string, plan: ConsolidatePlan): Record<string, GenerationFileSnapshot> {
+function virtualArtifactWorkspace(
+  root: string,
+  plan: ConsolidatePlan,
+  opts: { keepDeletions?: ReadonlySet<string>; keepAllDeletions?: boolean } = {},
+): Record<string, GenerationFileSnapshot> {
   const workspace = snapshotWorkspace(root);
   const artifactRels = new Set([
     ...rolloutSlugs(root).map((slug) => `rollout_summaries/${slug}`),
@@ -1997,6 +2977,13 @@ function virtualArtifactWorkspace(root: string, plan: ConsolidatePlan): Record<s
     const content = plan.artifacts[rel] ?? "";
     if (content) {
       workspace[rel] = { present: true, content };
+    } else if (opts.keepAllDeletions === true || opts.keepDeletions?.has(rel) === true) {
+      // A2 two-phase prune: the artifact sync (and the commit generation) must
+      // NOT unlink a plan-pruned rollout summary. The physical deletion is
+      // staged in the commit transaction's prune outbox and drained (archive +
+      // ledger) only after COMMIT. Keeping the on-disk snapshot here means a
+      // failed provider, a crash before commit, or a provider that keeps the
+      // citation all leave the evidence file in place (review R1T-1/R1T-2).
     } else {
       delete workspace[rel];
     }
@@ -2049,6 +3036,89 @@ function stageRevision(idx: Index): string {
   });
 }
 
+/** Converge a conflict bundle parked by THIS process's own apply. The database
+ *  never committed that generation (the apply side runs before the commit
+ *  transaction), so rolling the applied side back while keeping the hand edit is
+ *  the only correct outcome (review R1R-2/R1R-3). A resolution failure leaves
+ *  the bundle in place for the operator instead of hiding it. */
+async function convergeOwnConflict(root: string, err: unknown): Promise<boolean> {
+  if (!(err instanceof GenerationConflictError)) {
+    return false;
+  }
+  try {
+    await resolveConflictBundle(root, err.detail.id, "rollback-to-before", {
+      bundlePath: err.detail.bundlePath,
+      actor: "consolidation",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Managed documents the history ring (A8) can undo; restore.ts owns the ring
+ *  format and only accepts these two. Kept local because restore.ts imports
+ *  withWorkspaceWriteLease from this module: a module-scope import back would
+ *  create a cycle, so the record call below is a cached dynamic import. */
+const HISTORY_DOCS = ["MEMORY.md", "memory_summary.md"] as const;
+
+/** R2-5: the history ring used to be written by restore alone, so a bad
+ *  consolidation commit or a hard purge had no rollback version at all
+ *  (contract/operations promised "every overwrite leaves a snapshot").
+ *  Record the PRE-write image of every managed document this run overwrites.
+ *  Called BEFORE the generation exists, so a crash can only leave an extra
+ *  harmless snapshot (identical to the on-disk bytes), never a snapshot of an
+ *  uncommitted state. Best effort: an unsafe state/history is audited as
+ *  history.failed and must not wedge the memory pipeline (restore itself
+ *  refuses such a store). Returns the recorded entry names. */
+export async function recordPreWriteHistory(
+  root: string,
+  idx: Index,
+  before: Record<string, GenerationFileSnapshot>,
+  after: Record<string, GenerationFileSnapshot>,
+  origin: "consolidate" | "purge",
+): Promise<string[]> {
+  const changed = HISTORY_DOCS.filter((rel) => {
+    const current = before[rel];
+    if (!current?.present) {
+      return false;
+    }
+    const next = after[rel];
+    return next === undefined || !next.present || next.content !== current.content;
+  });
+  if (changed.length === 0) {
+    return [];
+  }
+  let recordHistoryEntry: (typeof import("./restore.js"))["recordHistoryEntry"];
+  try {
+    ({ recordHistoryEntry } = await import("./restore.js"));
+  } catch (err) {
+    const detail = `cannot load the history writer: ${String(err)}`.slice(0, 300);
+    idx.audit("history.failed", origin, detail);
+    recordSecurityEvent(root, { action: "history.failed", ns: origin, detail });
+    return [];
+  }
+  const entries: string[] = [];
+  const failures: string[] = [];
+  for (const rel of changed) {
+    const current = before[rel];
+    if (!current?.present) {
+      continue;
+    }
+    try {
+      entries.push(recordHistoryEntry(root, rel, current.content, { origin }).entry);
+    } catch (err) {
+      failures.push(`${rel}: ${String(err)}`);
+    }
+  }
+  if (failures.length > 0) {
+    const detail = failures.join("; ").slice(0, 300);
+    idx.audit("history.failed", origin, detail);
+    recordSecurityEvent(root, { action: "history.failed", ns: origin, detail });
+  }
+  return entries;
+}
+
 /** Phase 2 entry point. When execute is false only the plan + preview are
  *  produced (no disk writes). When true: sync artifacts, run the provider,
  *  validate + apply edits in one transaction, mark notes applied, update
@@ -2069,6 +3139,12 @@ export async function runConsolidation(
   const injectBudget = opts.injectBudgetTokens ?? DEFAULT_MAX_INJECT_TOKENS;
   ensureLayout(root);
   if (!opts.execute) {
+    // Dry-run still reports the oversized-store repair hint: the plan itself
+    // cannot read such a file, so a raw read error would be a dead end.
+    const oversized = detectOversizedManagedDocs(root);
+    if (oversized.length > 0) {
+      throw new WorkspaceOversizedError(oversized);
+    }
     const plan = await planConsolidation(root, opts.config);
     return { plan, result: null, applied: false, message: plan.preview };
   }
@@ -2078,12 +3154,15 @@ export async function runConsolidation(
     idx.close();
     throw new ConsolidationContentionError("consolidation already in progress for this workspace");
   }
+  let leaseLost = false;
   const renewTimer = setInterval(() => {
     try {
       if (!idx.consolidationRenew(WORKSPACE_WRITE_LEASE_KEY, owner, new Date().toISOString(), WORKSPACE_WRITE_LEASE_MS)) {
+        leaseLost = true;
         console.warn("[memcurio] consolidation lease was lost");
       }
     } catch (err) {
+      leaseLost = true;
       console.warn(`[memcurio] consolidation lease renewal failed: ${String(err)}`);
     }
   }, WORKSPACE_WRITE_RENEW_MS);
@@ -2095,7 +3174,63 @@ export async function runConsolidation(
   let generation: GenerationManifest | undefined;
   let committed = false;
   try {
-    recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+    // Crash recovery comes first and aborts the run when it cannot make the
+    // store safe: committing over a half-applied generation would snapshot a
+    // mixed state as the next baseline (review S2).
+    try {
+      const recovery = recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
+      if (recovery.recovered.length > 0) {
+        idx.audit("recovery.generations", "-", recovery.recovered.join("; ").slice(0, 3_000));
+      }
+      idx.metaDelete("recovery_pending");
+    } catch (recoveryErr) {
+      if (recoveryErr instanceof RecoveryPendingError) {
+        idx.audit("recovery.pending", "-", String(recoveryErr).slice(0, 300));
+        for (const conflict of recoveryErr.result.conflicts) {
+          idx.audit("recovery.conflict", "-", `parked ${conflict}`);
+        }
+      }
+      throw recoveryErr;
+    }
+    // A2: finish deletions staged by an earlier run that committed but was
+    // killed before (or failed while) unlinking. Doing this BEFORE the new plan
+    // reads the workspace means an orphaned outbox never accumulates, and a
+    // crash mid-drain is harmless (the ledger makes it idempotent).
+    try {
+      const recoveredPrunes = drainPruneOutbox(root, idx, {
+        retentionDays: opts.config?.resourceRetentionDays ?? DEFAULT_PIPELINE_CONFIG.resourceRetentionDays,
+      });
+      if (
+        recoveredPrunes.deleted.length > 0 ||
+        recoveredPrunes.resources.length > 0 ||
+        recoveredPrunes.artifacts.length > 0 ||
+        recoveredPrunes.failed.length > 0 ||
+        recoveredPrunes.pending > 0
+      ) {
+        idx.audit(
+          "prune.recovered",
+          "-",
+          `deleted=${String(recoveredPrunes.deleted.length)}, resources=${String(recoveredPrunes.resources.length)}, artifacts=${String(recoveredPrunes.artifacts.length)}, failed=${String(recoveredPrunes.failed.length)}, pending=${String(recoveredPrunes.pending)}`,
+        );
+      }
+    } catch (drainErr) {
+      // A stuck outbox is not a reason to block consolidation; it is retried on
+      // the next run and after the next commit.
+      idx.audit("prune.failed", "-", `startup drain failed: ${String(drainErr).slice(0, 260)}`);
+    }
+    // A >1MiB managed doc cannot enter the generation protocol. Fail with an
+    // actionable one-time repair hint instead of a random phase's "exceeds
+    // limit" internal error (the automatic repair needs raw-byte staging in
+    // generation.ts, outside this increment).
+    const oversizedDocs = detectOversizedManagedDocs(root);
+    if (oversizedDocs.length > 0) {
+      if (idx.metaGet("oversized_repair_hint") !== "1") {
+        idx.audit("consolidate.oversized", "-", new WorkspaceOversizedError(oversizedDocs).message.slice(0, 300));
+        idx.metaSet("oversized_repair_hint", "1");
+      }
+      throw new WorkspaceOversizedError(oversizedDocs);
+    }
+    idx.metaDelete("oversized_repair_hint");
     const beforePlanStageRevision = stageRevision(idx);
     await planConsolidation(root, opts.config, { adopt: true, settle: true });
     if (opts.isPaused?.()) throw new Error("consolidation paused: workspace memory is disabled");
@@ -2166,13 +3301,15 @@ export async function runConsolidation(
     // commit below advances it, so a failed provider leaves the workspace diff
     // that drives the next retry intact.
     if (opts.isPaused?.()) throw new Error("consolidation paused: workspace memory is disabled");
-    syncArtifacts(root, freshPlan);
+    syncArtifacts(root, freshPlan, generationScope(idx, owner), generationRecoveryOptions(idx));
     // Codex-style extension-resource retention, BEFORE the provider sees the
-    // workspace (alignment F2): the pruned resources are surfaced in the
+    // workspace (alignment F2): the prune candidates are surfaced in the
     // provider prompt so the agent removes MEMORY.md content supported only
-    // by them. The commit-time call below is idempotent — files already gone
-    // return [].
-    const prunedResources = pruneExtensionResources(
+    // by them. A2 two-phase: this is the pure SCAN only. Deleting here would
+    // destroy evidence even when the provider fails (review S1/S7); the
+    // physical deletion is staged in the commit transaction and drained after
+    // COMMIT.
+    const prunedResources = scanPrunableResources(
       root,
       opts.config?.resourceRetentionDays ?? DEFAULT_PIPELINE_CONFIG.resourceRetentionDays,
     );
@@ -2190,6 +3327,9 @@ export async function runConsolidation(
       notes: freshPlan.notes.map((n) => ({ kind: n.kind, filename: n.filename, content: n.content })),
       memoryRoot: memoryWorkspace(root),
       prunedResources,
+      // Prompt candidates are capped (the outbox still stages every rel): a
+      // store with hundreds of orphans must not blow the prompt budget.
+      prunedSummaries: freshPlan.keepSetDegraded ? [] : (freshPlan.prunedArtifactRels ?? []).slice(0, 20),
       injectBudgetTokens: injectBudget,
     };
     const result = await provider.consolidate(input);
@@ -2205,15 +3345,6 @@ export async function runConsolidation(
     if (result.completed === false) {
       throw new Error(`consolidation provider did not complete: ${result.report || "unknown failure"}`);
     }
-    // Summary files this consolidation will delete (pruned or deleted rows).
-    // They still exist on disk while the provider runs; provenance validation
-    // must treat them as already gone so the model cannot keep citations that
-    // dangle the moment files are applied.
-    const deletedSummaries = new Set(
-      freshPlan.diff
-        .filter((d) => d.rel.startsWith("rollout_summaries/") && !d.hunks.some((h) => h.kind === "add"))
-        .map((d) => d.rel.replace(/^rollout_summaries\//, "")),
-    );
     // Codex INIT parity: a store with no summary at all must leave this run
     // with one. Both the read-path guide and the window
     // injection key off memory_summary.md, so a provider that consolidated
@@ -2245,26 +3376,156 @@ export async function runConsolidation(
       providerEdits.push({ rel: "memory_summary.md", content: renderMinimalSummary(memoryAfter, injectBudget) });
       summaryInitialized = true;
     }
-    const edits = validateEdits(providerEdits, { requireProvenance: provider.name !== "rule", root, deletedSummaries });
+    // A3 keep-set: the handbook AFTER the provider wrote it decides which
+    // rollout summaries are load-bearing. It must be computed here — before
+    // the commit decides prunes — because re-extraction resets
+    // selected_for_phase2 (stageUpsert), so that flag cannot carry the
+    // protection. The set feeds (a) the plan-pruned row filter below,
+    // (b) stagePruneRetention's keepKeys and (c) the orphan sweep in engine.ts
+    // (review C3: a keep-set fixed at post-commit time is too late).
+    const memoryAfterProvider =
+      [...providerEdits].reverse().find((edit) => edit.rel === "MEMORY.md")?.content ??
+      input.workspace["MEMORY.md"] ??
+      "";
+    // B4: the pre-run block mirror also feeds this keep-set. A pinned source is
+    // NEVER pruned, even when the provider drops its block from the handbook:
+    // the pin is an explicit user guarantee, not a property of the new text. The
+    // mirror's live/stale classification only applies when the provider did not
+    // rewrite MEMORY.md (otherwise the new text is authoritative and the mirror
+    // is stale); pinned sources are unioned unconditionally — protection can
+    // only add keep evidence, never delete it.
+    const inputMemory = input.workspace["MEMORY.md"] ?? "";
+    const preMirror = blockProtectedSources(idx, inputMemory);
+    const keepFilenames = new Set(parseCitations(memoryAfterProvider));
+    for (const name of preMirror.pinned) {
+      keepFilenames.add(name);
+    }
+    if (memoryAfterProvider === inputMemory) {
+      for (const name of preMirror.cited) {
+        keepFilenames.add(name);
+      }
+    }
+    const prunablePlan = freshPlan.pruned.filter((entry) => !keepFilenames.has(entry.artifactFilename));
+    // R1T-2: the provenance validator must treat EXACTLY the directories this
+    // run still deletes as gone. The plan's artifact sync no longer unlinks
+    // plan-pruned files before the provider, so a provider that keeps a
+    // citation to one of them is legal: the keep-set below rescues the row and
+    // its file. Only citations to the FINAL deletion set (plan-pruned rows the
+    // provider did not keep + files the plan already considered deleted) are
+    // rejected; deriving the set from the pre-provider diff used to fail the
+    // whole run on a citation the commit was about to keep.
+    const keptArtifactRels = new Set(
+      freshPlan.pruned
+        .filter((entry) => keepFilenames.has(entry.artifactFilename))
+        .map((entry) => `rollout_summaries/${entry.artifactFilename}`),
+    );
+    // R2-7: a citation to an on-disk summary with NO stage row is keep evidence
+    // (the file is the only copy), so rescue it from the deletion set exactly
+    // like the A3 rowless-citation rule. Tombstoned rows are handled below by
+    // dropping the stale citation instead of resurrecting deleted evidence.
+    const citedDeletionRels = (freshPlan.prunedArtifactRels ?? []).filter(
+      (rel) => !keptArtifactRels.has(rel) && keepFilenames.has(rel.replace(/^rollout_summaries\//, "")),
+    );
+    const rescuedRowless = rescueRowlessCitations(idx, root, citedDeletionRels);
+    for (const rel of rescuedRowless) {
+      keptArtifactRels.add(rel);
+    }
+    const planDeletionRels = (freshPlan.prunedArtifactRels ?? []).filter((rel) => !keptArtifactRels.has(rel));
+    const deletedSummaries = new Set(planDeletionRels.map((rel) => rel.replace(/^rollout_summaries\//, "")));
+    const deferredNotes = result.deferredNoteFilenames ?? [];
+    if (deferredNotes.length > 0) {
+      // A visible fail-soft signal instead of a permanently blocked store: the
+      // rule provider could not fit these remember notes under the ad hoc hard
+      // ceiling and left them pending (review R1T-4).
+      idx.audit(
+        "consolidate.capacity_soft",
+        "extensions/ad_hoc/notes",
+        `${String(deferredNotes.length)} remember note(s) deferred at the ad hoc capacity ceiling: ${deferredNotes.slice(0, 5).join(", ")}`.slice(0, 300),
+      );
+      idx.metaSet("consolidation_deferred_notes", String(deferredNotes.length));
+    } else {
+      idx.metaDelete("consolidation_deferred_notes");
+    }
+    // R2-7: a citation to a summary whose row is a tombstone (and which THIS
+    // run deletes) cannot be rescued: the database says that evidence was
+    // deleted on purpose. Drop just those citation lines (and any Task Group
+    // left without provenance) instead of throwing the whole run away, then
+    // validate the degraded edit as usual.
+    let citationPrune: StaleCitationPrune | undefined;
+    if (provider.name !== "rule") {
+      const memoryEditIndex = providerEdits.findIndex((edit) => edit.rel === "MEMORY.md");
+      if (memoryEditIndex >= 0) {
+        const prunedEdit = pruneStaleCitations(providerEdits[memoryEditIndex]?.content ?? "", deletedSummaries);
+        if (prunedEdit.droppedCitations.length > 0) {
+          providerEdits[memoryEditIndex] = { rel: "MEMORY.md", content: prunedEdit.content };
+          citationPrune = prunedEdit;
+          idx.audit(
+            "consolidate.citation_dropped",
+            "MEMORY.md",
+            `citations=${String(prunedEdit.droppedCitations.length)}, blocks=${String(prunedEdit.droppedGroups)}, names=${prunedEdit.droppedCitations.slice(0, 5).join(", ")}`.slice(0, 300),
+          );
+        }
+      }
+    }
+    const edits = validateEdits(providerEdits, {
+      requireProvenance: provider.name !== "rule",
+      root,
+      deletedSummaries,
+      previousMemory: input.workspace["MEMORY.md"] ?? "",
+    });
     const applied = edits.length > 0;
+    if (!applied && deferredNotes.length > 0 && planDeletionRels.length === 0) {
+      // Nothing changed except the deferral: do not prepare a generation or
+      // write a consolidate.done row for a no-op. A plan that still has
+      // deletions to stage continues below so the outbox can drain them.
+      return {
+        plan: freshPlan,
+        result,
+        applied: false,
+        message: `no changes: ${String(deferredNotes.length)} remember note(s) deferred at the ad hoc capacity ceiling`,
+      };
+    }
     const beforeWorkspace = snapshotWorkspace(root);
     const beforeBaseline = snapshotBaseline(root);
-    const afterWorkspace = virtualArtifactWorkspace(root, freshPlan);
+    // A2 two-phase prune: the generation keeps every deferred-deletion file on
+    // disk (its physical unlink is drained after COMMIT), while the BASELINE
+    // excludes them so the next plan sees no phantom diff. Keep-set survivors
+    // are present on both sides.
+    const afterWorkspace = virtualArtifactWorkspace(root, freshPlan, { keepAllDeletions: true });
+    const baselineWorkspace = virtualArtifactWorkspace(root, freshPlan, { keepDeletions: keptArtifactRels });
     for (const edit of edits) {
       afterWorkspace[edit.rel] = { present: true, content: edit.content };
+      baselineWorkspace[edit.rel] = { present: true, content: edit.content };
     }
     // Codex parity (phase2.rs:406-418): the artifact SET is what the next
     // session reads, so the effective files are validated before a generation
     // exists. An untouched-but-invalid summary fails the run here (baseline
     // untouched) instead of being committed as if it were fine.
     const effectiveRaw = afterWorkspace["memory_summary.md"]?.content ?? "";
-    const effectiveSummary = normalizeSummaryStructure(effectiveRaw);
-    const summaryRepaired = effectiveSummary !== effectiveRaw;
-    const summaryTokens = estimateTokens(effectiveSummary.trim());
+    let effectiveSummary = normalizeSummaryStructure(effectiveRaw);
+    let summaryRepaired = effectiveSummary !== effectiveRaw;
     if (effectiveSummary !== effectiveRaw) {
       afterWorkspace["memory_summary.md"] = { present: true, content: effectiveSummary };
     }
-    const effectiveViolation = evaluateSummary(effectiveRaw, injectBudget).violation;
+    let effectiveViolation = evaluateSummary(effectiveRaw, injectBudget).violation;
+    // A13 fail-soft: an over-budget summary is repaired by dropping ROUTING
+    // INDEX lines until it fits; a MEMORY.md block is never dropped to make
+    // room. Only the summary's own engine-style bullets are candidates, so a
+    // model-written topic index (or the profile/preferences sections) is left
+    // alone and a still-invalid summary keeps failing as before.
+    let summaryIndexTrimmed = false;
+    if (effectiveViolation?.code === "budget") {
+      const currentSummary = afterWorkspace["memory_summary.md"]?.content ?? "";
+      const fitted = shrinkSummaryIndexToBudget(currentSummary, summaryBodyBudget(injectBudget));
+      if (fitted !== currentSummary) {
+        afterWorkspace["memory_summary.md"] = { present: true, content: fitted };
+        effectiveSummary = fitted;
+        summaryRepaired = true;
+        summaryIndexTrimmed = true;
+        effectiveViolation = evaluateSummary(fitted, injectBudget).violation;
+      }
+    }
+    const summaryTokens = estimateTokens(effectiveSummary.trim());
     // The deterministic writer cannot repair what needs a model (compress an
     // oversized body, remove rollout paths): failing it would freeze every
     // store without a model channel. Capability, not violation code, decides.
@@ -2272,28 +3533,57 @@ export async function runConsolidation(
     if (effectiveViolation && !unresolvedByRule) {
       throw new ConsolidationSummaryError(effectiveViolation.reason);
     }
+    // R2-5: snapshot the PRE-commit handbook/summary into state/history before
+    // the generation protocol writes them. A bad consolidation is then undoable
+    // through the operator restore path (origin=consolidate) instead of only
+    // being repairable by the next provider run.
+    const historyEntries = await recordPreWriteHistory(root, idx, beforeWorkspace, afterWorkspace, "consolidate");
     generation = prepareGeneration(
       root,
       randomUUID().replaceAll("-", ""),
       beforeWorkspace,
       afterWorkspace,
       beforeBaseline,
-      baselineAfterWorkspace(afterWorkspace),
+      baselineAfterWorkspace(baselineWorkspace),
+      generationScope(idx, owner),
     );
     try {
-      applyGeneration(root, generation, "after");
+      applyGeneration(root, generation, "after", { fence: generationApplyFence(idx, owner) });
       idx.withTransaction(() => {
+        generationCrashPoint("in-commit");
         const consumed = new Set(result.consumedNoteFilenames ?? []);
-        for (const note of freshPlan.notes.filter((n) => consumed.has(n.filename))) {
-          idx.noteMarkApplied([note.id]);
+        const consumedNotes = freshPlan.notes.filter((n) => consumed.has(n.filename));
+        // R4V-P2: a note revoked while the provider was running must not become
+        // "revoked + applied": the tombstone claims it was never merged, and a
+        // row marked applied would contradict that audit trail (and was possible
+        // with no guard between the plan read and this commit). noteMarkApplied
+        // skips it; report the skip instead of losing the consumed accounting.
+        const appliedNoteIds = new Set(idx.noteMarkApplied(consumedNotes.map((note) => note.id)));
+        for (const note of consumedNotes) {
+          if (!appliedNoteIds.has(note.id)) {
+            const currentNote = idx.noteGet(note.id);
+            if (currentNote !== undefined && currentNote.revokedAt !== null) {
+              idx.audit("adhoc.skip", "-", `note revoked before commit; not marked applied (${note.filename})`);
+            }
+            continue;
+          }
           // Record the merged file content so an in-place edit of the note
           // file is detected as new work next time (codex-style).
           idx.noteSyncContent(note.id, note.content);
         }
         idx.stageMarkSelected(freshPlan.selected.map((s) => s.rolloutKey));
-        for (const p of freshPlan.pruned) {
+        // A3: a plan-pruned row whose artifact is CITED by the post-provider
+        // handbook is not marked deleted: the citation wins over the age
+        // window. (Rows pruned by stagePruneRetention below are protected by
+        // the keepKeys filter instead.)
+        for (const p of prunablePlan) {
           idx.stageMarkDeleted([p.rolloutKey]);
         }
+        // A3 keep-set for retention: the handbook cites
+        // rollout_summaries/<file>.md, retention prunes by rollout_key.
+        // Re-extraction resets selected_for_phase2, so protecting only that
+        // column would still recycle a cited row on the next window expiry.
+        const keepRolloutKeys = idx.stageKeysForArtifactFilenames([...keepFilenames]);
         // Codex-style retention cleanup: pruned rows are dead weight now.
         // stagePruneRetention also recycles never-selected rows outside the
         // unused-days window (age-based retention) and returns the deleted
@@ -2301,44 +3591,135 @@ export async function runConsolidation(
         // removed by the plan's generation, but an age-recycled row can sit
         // INSIDE the selection window (recent generated_at, ancient
         // source_updated_at after a backlogged upsert) and be unselected —
-        // its file is not in the plan's deletions, so it is cleaned up here,
-        // best-effort (the row is gone; leaving the orphan file would keep
-        // stale MEMORY.md citations alive forever).
+        // its file is not in the plan's deletions, so its unlink is staged
+        // below in the A2 outbox.
         const retentionRows = idx.stagePruneRetention(
           200,
           opts.config?.maxUnusedDays ?? DEFAULT_PIPELINE_CONFIG.maxUnusedDays,
+          keepRolloutKeys,
         );
         const retentionPruned = retentionRows.length;
-        for (const r of retentionRows) {
-          if (!r.artifact_filename) {
-            continue;
-          }
-          try {
-            deleteRolloutSummary(root, r.artifact_filename);
-          } catch {
-            // best effort; a concurrent writer may have removed the file
-          }
+        const retentionArtifactRels = retentionRows
+          .filter((row) => Boolean(row.artifact_filename))
+          .map((row) => `rollout_summaries/${String(row.artifact_filename)}`);
+        // A2 two-phase prune: the commit transaction only STAGES every
+        // physical deletion (plan-pruned rollout summaries the provider did
+        // not keep + retention artifacts + the extension resources scanned
+        // before the provider). No rmSync here: a rollback must never lose a
+        // file the database still references (review C2), and a failed
+        // provider must leave its evidence on disk (review S1/S7/R1T-1).
+        const stagedPrunes = idx.pruneOutboxStage(generation?.id ?? "", [
+          ...planDeletionRels,
+          ...retentionArtifactRels,
+          ...prunedResources,
+        ]);
+        // A12/A13: report soft capacity pressure; capacity is NEVER a reason to
+        // drop a MEMORY.md block (only summary index lines are dropped, by the
+        // fail-soft normalizer). Over-hard content is legal here only because
+        // the write shrank (the hard gate rejects growth in validateEdits).
+        const capacityReport = measureWriteCapacity(
+          "MEMORY.md",
+          beforeWorkspace["MEMORY.md"]?.content ?? "",
+          afterWorkspace["MEMORY.md"]?.content ?? "",
+          { adhocHeader: ADHOC_GROUP },
+        );
+        if (capacityReport && capacityReport.soft.length > 0) {
+          idx.audit(
+            "consolidate.capacity_soft",
+            "MEMORY.md",
+            `target=${String(capacityReport.bytes)}B (soft ${String(MEMORY_SOFT_BYTES)}B): ${capacityReport.soft.join("; ").slice(0, 260)}`,
+          );
         }
-        // Codex-style extension-resource retention.
-        const resourcesPruned = pruneExtensionResources(root, opts.config?.resourceRetentionDays ?? DEFAULT_PIPELINE_CONFIG.resourceRetentionDays).length;
+        if (capacityReport && capacityReport.bytes > MEMORY_HARD_BYTES && capacityReport.bytes < capacityReport.previousBytes) {
+          idx.audit(
+            "consolidate.capacity_over_hard",
+            "MEMORY.md",
+            `shrink allowed: ${String(capacityReport.previousBytes)}B -> ${String(capacityReport.bytes)}B (hard ${String(MEMORY_HARD_BYTES)}B)`,
+          );
+        }
+        // Publish BOTH halves of the commit: the generation id lets recovery
+        // authenticate a forward apply, the sequence makes an older pending
+        // manifest impossible to mistake for the committed one (review S1).
         idx.metaSet("consolidation_generation", generation?.id ?? "");
+        idx.metaSet("consolidation_generation_seq", String(generation?.seq ?? 0));
         idx.audit(
           "consolidate.done",
           "-",
-          `provider=${provider.name}, edits=${edits.length}, selected=${freshPlan.selected.length}, pruned=${freshPlan.pruned.length}, retention=${retentionPruned}, resources=${resourcesPruned}, rejected=${result.rejected.length}, summary_tokens=${String(summaryTokens)}/${String(summaryBodyBudget(injectBudget))}${summaryInitialized ? ", init=memory_summary.md" : ""}${summaryRepaired ? ", summary_repaired" : ""}${unresolvedByRule ? `, summary_unresolved(${effectiveViolation?.code ?? "shape"})` : ""}`,
+          `provider=${provider.name}, edits=${edits.length}, selected=${freshPlan.selected.length}, pruned=${prunablePlan.length}, kept_referenced=${freshPlan.pruned.length - prunablePlan.length}, retention=${retentionPruned}, prune_staged=${stagedPrunes.length}, rejected=${result.rejected.length}, summary_tokens=${String(summaryTokens)}/${String(summaryBodyBudget(injectBudget))}${summaryInitialized ? ", init=memory_summary.md" : ""}${summaryRepaired ? ", summary_repaired" : ""}${unresolvedByRule ? `, summary_unresolved(${effectiveViolation?.code ?? "shape"})` : ""}${rescuedRowless.length > 0 ? `, citation_rescued=${String(rescuedRowless.length)}` : ""}${citationPrune ? `, citation_dropped=${String(citationPrune.droppedCitations.length)}` : ""}${historyEntries.length > 0 ? `, history=${String(historyEntries.length)}` : ""}`,
         );
+        if (summaryIndexTrimmed) {
+          idx.audit(
+            "consolidate.capacity_soft",
+            "memory_summary.md",
+            `dropped routing index line(s) to fit ${String(summaryBodyBudget(injectBudget))} tokens (blocks kept)`,
+          );
+        }
         for (const r of result.rejected) {
           idx.audit("consolidate.rejected", r.rel, r.reason);
         }
       });
+      generationCrashPoint("after-commit");
       generation = markGenerationCommitted(root, generation);
       discardGeneration(root, generation.id);
+      idx.metaDelete("recovery_pending");
+      // A2: the database commit is durable; now perform the physical deletions
+      // it staged. The ledger makes this idempotent, and a crash here (or a
+      // failed unlink) is repaired by the next run's start-of-run drain. The
+      // audit numbers come from the drain, so they are the deletions that
+      // actually happened (review: audit must not under-report a prune that
+      // ran in a different phase).
+      try {
+        const drained = drainPruneOutbox(root, idx, {
+          retentionDays: opts.config?.resourceRetentionDays ?? DEFAULT_PIPELINE_CONFIG.resourceRetentionDays,
+        });
+        // P2: only a drain that did something is a prune receipt; a
+        // successful commit with zero deletions used to add a "deleted=0"
+        // write-path row every run.
+        if (
+          drained.deleted.length > 0 ||
+          drained.resources.length > 0 ||
+          drained.artifacts.length > 0 ||
+          drained.failed.length > 0 ||
+          drained.pending > 0
+        ) {
+          idx.audit(
+            "prune.done",
+            "-",
+            `deleted=${String(drained.deleted.length)}, resources=${String(drained.resources.length)}, artifacts=${String(drained.artifacts.length)}, archived=${String(drained.archived.length)}, failed=${String(drained.failed.length)}, pending=${String(drained.pending)}`,
+          );
+        }
+        for (const failure of drained.failed) {
+          idx.audit("prune.failed", failure.rel, failure.error.slice(0, 300));
+        }
+      } catch (err) {
+        // The commit already won. A deletion failure must not turn a committed
+        // consolidation into a reported failure; the outbox keeps the pending
+        // intents for the next run.
+        idx.audit("prune.failed", "-", `post-commit drain failed: ${String(err).slice(0, 260)}`);
+      }
       committed = true;
     } catch (err) {
       // The manifest remains authoritative if a database commit or a file
-      // operation failed. Recovery chooses the side matching SQLite's marker;
-      // this also covers a process killed between two file writes.
-      recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+      // operation failed. Recovery chooses the side matching the SQLite
+      // marker; this also covers a process killed between two file writes. A
+      // lost lease (ContentionError) must NOT trigger a recovery attempt: the
+      // winning writer owns the files now.
+      if (err instanceof GenerationConflictError) {
+        idx.audit("recovery.conflict", err.detail.rel, `parked ${err.detail.bundlePath}: ${err.detail.reason}`.slice(0, 3_000));
+        // A mid-apply hand edit is converged immediately: the applied side is
+        // rolled back (hand edit kept), so the store never stays permanently
+        // degraded with a mixed generation (review R1R-2).
+        await convergeOwnConflict(root, err);
+      }
+      if (!leaseLost && !(err instanceof ConsolidationContentionError)) {
+        try {
+          recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
+          idx.metaDelete("recovery_pending");
+        } catch {
+          // Keep the manifest and its degradation marker: adoption/sweep (or
+          // the next run) retries; the original failure below wins.
+        }
+      }
       throw err;
     }
     return {
@@ -2348,8 +3729,18 @@ export async function runConsolidation(
       message: `consolidated: ${edits.length} file(s) updated by ${provider.name}${summaryInitialized ? " (memory_summary.md initialized)" : ""}`,
     };
   } catch (err) {
-    if (!committed && generation) {
-      recoverPendingGenerations(root, generationMarkerFromMeta(idx.metaGet("consolidation_generation")));
+    // A conflict parked by the pre-commit artifact sync (no generation variable
+    // yet) or by the commit apply: converge it so a hand edit cannot leave the
+    // store blocked forever.
+    await convergeOwnConflict(root, err);
+    if (!committed && generation && !leaseLost && !(err instanceof ConsolidationContentionError)) {
+      try {
+        recoverPendingGenerations(root, generationRecoveryOptions(idx, owner));
+        idx.metaDelete("recovery_pending");
+      } catch {
+        // Recovery itself failed: the marker keeps readers degraded and the
+        // next adoption/sweep retries before any new commit.
+      }
     }
     throw err;
   } finally {

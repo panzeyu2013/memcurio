@@ -1,0 +1,166 @@
+{
+  "schemaVersion": 1,
+  "alias": "s05",
+  "topic": "rollback-scope",
+  "source": {
+    "sha256": "de8876ac78979073c4fc4024b0d2c27e52b87036ce8c0ff563396da4fdfa7a3d",
+    "bytes": 416862,
+    "origin": "subagent",
+    "agentPreset": "ptc",
+    "createdAt": "2026-11-27T14:27:56.040Z"
+  },
+  "stats": {
+    "userTurns": 6,
+    "assistantTurns": 2,
+    "injectedTurnsDropped": 4,
+    "unsafeDropped": 0,
+    "duplicatesDropped": 0,
+    "candidates": 59
+  },
+  "lines": [
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "仓库：<workspace>（@memcurio/dsh-plugin v0.0.14，DSH 原生记忆插件，TypeScript + node:sqlite）。",
+      "redacted": true
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "当前是工作树评审，git status 有 21 个进入前已存在的修改文件；行号以工作树为准。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "pinned",
+      "text": "硬约束：只读 tracked 文件；不修改 src/tests/docs/package.json/dist/lib；不 git commit/checkout/stash；不 build；不重启 30800/30801；不写 <home>/.dsh-chamber；实验/笔记只写 .scratch/team/fix-plan/<你的区域>/。",
+      "redacted": true
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "不要跑全量测试；可跑单文件或最小探针，必须在 scratch 隔离。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "注入“每上下文窗口至多一次”在 compaction 竞态下可能漏注入；每个 subagent 是新窗口，2500 token 摘要会重复注入。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "“失败零提交”对 MEMORY.md/SQLite 成立，但 syncArtifacts 与 pruneExtensionResources 在 provider 前改盘/删文件，失败不回滚。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "“Markdown 真源可恢复”只到 .baseline 备份；recoverPendingGenerations 只在整合/purge 调用，插件 adoption/sweep 不调用；没有 restore API。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "用量遥测与主消费路径脱钩：注入不计 usage，memory_read MEMORY.md 不计；只有 rollout 读/cite/search 命中计；30 天窗口可能删在用块，无引用块反而永久保留。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "纯词法检索零字面重合=0 命中，无 backend 接缝；memory_search 默认 topK=200 与“4-6 lookups”矛盾。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "无条目上限；MEMORY.md 模型单次写 256KB、校验 1MiB；到顶硬失败→3 次自暂停；rule 路径 ad-hoc 组只增不减。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "memory_remember 是软门；注入扫描是正则黑名单；无逐条来源/删除 UI。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "18.9k LOC、schema v11、GC/gate/generation/client；host peer 0.2.2-rc.3+；Windows/non-web 未测。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "输出要求：中文、结论先行、≤140 行；每条结论带 file:line 或命令输出；计划必须能被执行者直接照做（文件、步骤、测试、验收、风险、人日、依赖）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "画出现有 Phase-2 提交时序：prepareGeneration → applyGeneration(after) → SQLite 事务（mark/notes/selection/generation marker）→ markGenerationCommitted → discard",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "确认 recoverPendingGenerations 的调用点（consolidate/purge/插件 adoption/sweep）与语义；确认 .baseline 只用于 diff、无 restore；确认 syncArtifacts/pruneExtensionResources 在 provider 前执行且失败不回滚。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "adoption/sweep/before-injection 的 recovery 接入点与幂等性（会不会重复应用、会不会覆盖用户手改）",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "显式 restore API（CLI/工具/运维入口）：从 baseline/备份恢复 MEMORY.md/memory_summary.md，冲突检测、审计、权限",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "把 prune 移到 commit 后，或 stage 删除 + commit 时执行；被删 resource 的不可再生问题",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "generation 协议是否需要“单文件原子替换 + 目录 fsync”或 journal；多文件 apply 非原子的边界",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "故障注入测试矩阵：kill 在 prepare 后/apply 中/DB 事务中/commit 后；断言注入/search 不读到半提交；断言恢复后旧/新一致；给出测试文件与伪代码。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "分阶段计划：MVP/Full/不做；每步文件/测试/验收/风险/人日/依赖。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "特别标注“数据丢失风险最高”的一步，以及上线顺序（先恢复接入还是先移 prune）。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": "recoverPendingGenerations 调用点只有 consolidate.ts:2098/2341/2352 与 purge.ts:142/281/287；插件 adoption/sweep/pre-step 均无调用。",
+      "redacted": false
+    },
+    {
+      "role": "user",
+      "kind": "knowledge",
+      "text": ".baseline 只有 loadBaseline/saveBaseline 用于 diff，没有 restore 路径。",
+      "redacted": false
+    }
+  ]
+}

@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { chmodSync, readFileSync, statSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, relative } from "node:path";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "./artifacts.js";
+import type { MemoryBlockDraft } from "./capacity.js";
+import { MIGRATION_LOCK_REL, migrationLockPath, migrationSnapshotPath, pruneMigrationSnapshots } from "./paths.js";
 import type { DbDriver, SqlRow } from "./sqlite.js";
-import { isSqliteBusyError, openDb, runWithSqliteBusyRetry } from "./sqlite.js";
+import { isSqliteBusyError, openDb, openDbSync, runWithSqliteBusyRetry } from "./sqlite.js";
 import { HOSTS } from "./events.js";
 import { redactSecrets } from "./sanitize.js";
 
@@ -47,7 +51,15 @@ CREATE TABLE IF NOT EXISTS ad_hoc_notes(
   kind TEXT NOT NULL,
   content TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  applied INTEGER NOT NULL DEFAULT 0
+  applied INTEGER NOT NULL DEFAULT 0,
+  -- v12 provenance/revoke (ALTERed onto legacy stores by migrate(); fresh
+  -- stores get them here so both paths converge on one schema):
+  -- session_id/origin record who wrote the note, revoked_at tombstones it
+  -- without deleting the file or the row (B7: a revoked note is never merged,
+  -- but the evidence stays on disk for audit).
+  session_id TEXT,
+  origin TEXT,
+  revoked_at TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions(
   session_id TEXT PRIMARY KEY,
@@ -96,6 +108,68 @@ CREATE TABLE IF NOT EXISTS consolidation_leases(
   lease_until TEXT NOT NULL,
   acquired_at TEXT NOT NULL
 );
+-- A2 two-phase prune (review C2): the commit transaction only STAGES the
+-- physical deletions here; the files are unlinked after COMMIT and every
+-- unlink is recorded in the ledger below. (generation_id, rel) is the
+-- idempotency key, so a retried transaction or a drained outbox can never
+-- double-delete or lose a pending deletion across a crash.
+CREATE TABLE IF NOT EXISTS prune_outbox(
+  generation_id TEXT NOT NULL,
+  rel TEXT NOT NULL,
+  staged_at TEXT NOT NULL,
+  PRIMARY KEY(generation_id, rel)
+);
+CREATE TABLE IF NOT EXISTS prune_ledger(
+  generation_id TEXT NOT NULL,
+  rel TEXT NOT NULL,
+  deleted_at TEXT NOT NULL,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  archive_rel TEXT,
+  PRIMARY KEY(generation_id, rel)
+);
+CREATE INDEX IF NOT EXISTS idx_prune_ledger_deleted ON prune_ledger(deleted_at DESC);
+`;
+
+/** Schema v12 additions (Track B): the MEMORY.md block mirror (blocks +
+ *  per-block sources), the FTS5 content table and the note revoke index. Kept
+ *  OUT of BASE on purpose: a v11 store must be snapshotted BEFORE any v12 object
+ *  exists, so the pre-v12 image in state/snap is a true pre-migration database.
+ *  Every statement is IF NOT EXISTS, so a v12 store that lost an object
+ *  (manual drop, downgrade/upgrade) self-heals on the next open. */
+const V12 = `
+CREATE TABLE IF NOT EXISTS memory_blocks(
+  block_id TEXT PRIMARY KEY,
+  task_group TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  last_reinforced_at TEXT NOT NULL,
+  last_exposed_at TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  importance REAL NOT NULL DEFAULT 1,
+  stale INTEGER NOT NULL DEFAULT 0,
+  content_hash TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE TABLE IF NOT EXISTS memory_block_sources(
+  block_id TEXT NOT NULL,
+  rollout_key TEXT NOT NULL,
+  artifact_filename TEXT NOT NULL,
+  PRIMARY KEY(block_id, rollout_key)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_block_sources_artifact ON memory_block_sources(artifact_filename);
+CREATE INDEX IF NOT EXISTS idx_memory_blocks_live ON memory_blocks(deleted_at, stale);
+CREATE INDEX IF NOT EXISTS idx_ad_hoc_notes_revoked ON ad_hoc_notes(revoked_at);
+-- Memory FTS index (B5 fills it; B3 only creates it): rel/line/blocked are
+-- metadata columns (UNINDEXED), text holds the line, grams holds the CJK
+-- bigram tokens so two-character queries can match. unicode61 is the only
+-- tokenizer that behaves identically on both drivers.
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+  rel UNINDEXED,
+  line UNINDEXED,
+  text,
+  blocked UNINDEXED,
+  grams,
+  tokenize='unicode61'
+);
 `;
 
 export interface Stage1OutputRow {
@@ -115,6 +189,24 @@ export interface Stage1OutputRow {
   status: "pending" | "selected" | "deleted";
 }
 
+/** One physical deletion staged by the commit transaction (A2). */
+export interface PruneOutboxRow {
+  generationId: string;
+  rel: string;
+  stagedAt: string;
+}
+
+/** One completed physical deletion (A2 ledger); (generationId, rel) is the
+ *  idempotency key. Used for audit/status, never as a re-prunable candidate
+ *  list (the files are already gone). */
+export interface PruneLedgerRow {
+  generationId: string;
+  rel: string;
+  deletedAt: string;
+  bytes: number;
+  archiveRel: string | null;
+}
+
 export interface AdHocNoteRow {
   id: string;
   filename: string;
@@ -122,6 +214,75 @@ export interface AdHocNoteRow {
   content: string;
   createdAt: string;
   applied: boolean;
+  /** v12 provenance: session that wrote the note (null for legacy rows). */
+  sessionId: string | null;
+  /** v12 provenance: origin channel (e.g. host tool name, "adoption"). */
+  origin: string | null;
+  /** v12 revoke tombstone: revoked notes are never merged and are never
+   *  re-adopted, but the row and its file are kept (B7). */
+  revokedAt: string | null;
+}
+
+/** The ONE "still needs consolidation" predicate (R4V-P4): a note is pending
+ *  work only while it is NEVER applied AND not tombstoned by a revoke. Every
+ *  surface (status counts, search, the engine's actionable check) must agree;
+ *  the core owns it so a caller-side copy cannot drift. Layered conditions
+ *  (e.g. "needs a model channel") wrap this predicate, they never redefine it. */
+export function isPendingNote(note: { applied: boolean; revokedAt?: string | null }): boolean {
+  return !note.applied && (note.revokedAt ?? null) === null;
+}
+
+/** One MEMORY.md Task Group block mirrored into the v12 block table. */
+export interface MemoryBlockRow {
+  blockId: string;
+  /** Trimmed `# Task Group:` header line (the block's identity source). */
+  taskGroup: string;
+  firstSeenAt: string;
+  lastReinforcedAt: string;
+  lastExposedAt: string | null;
+  pinned: boolean;
+  importance: number;
+  stale: boolean;
+  contentHash: string;
+  deletedAt: string | null;
+}
+
+/** One (block, rollout) provenance edge: the block cites
+ *  rollout_summaries/<artifactFilename>. rolloutKey is the stage-1 key when the
+ *  row still exists, otherwise the synthetic `~` + filename used so a rowless
+ *  citation (the file is the only evidence) can still be recorded. */
+export interface MemoryBlockSourceRow {
+  blockId: string;
+  rolloutKey: string;
+  artifactFilename: string;
+}
+
+/** Result of one block-table rebuild. */
+export interface MemoryBlocksSync {
+  inserted: number;
+  updated: number;
+  reinforced: number;
+  softDeleted: number;
+  sources: number;
+}
+
+/** One line of the derived FTS index (B5). `grams` is the pre-tokenized column
+ *  (word tokens + adjacent CJK bigrams); a blocked line carries grams only, its
+ *  `text` must stay empty so promptware is not recoverable from the index. */
+export interface MemoryFtsInsertRow {
+  rel: string;
+  line: number;
+  text: string;
+  blocked: boolean;
+  grams: string;
+}
+
+/** One stored FTS index row as the query path reads it back. */
+export interface MemoryFtsRow {
+  rel: string;
+  line: number;
+  text: string;
+  blocked: boolean;
 }
 
 export type ExtractionJobStatus = "pending" | "processing" | "blocked" | "completed" | "dead";
@@ -191,6 +352,22 @@ interface NoteRow {
   content: string;
   created_at: string;
   applied: number;
+  session_id: string | null;
+  origin: string | null;
+  revoked_at: string | null;
+}
+
+interface MemoryBlockSqlRow {
+  block_id: string;
+  task_group: string;
+  first_seen_at: string;
+  last_reinforced_at: string;
+  last_exposed_at: string | null;
+  pinned: number;
+  importance: number;
+  stale: number;
+  content_hash: string;
+  deleted_at: string | null;
 }
 
 interface ExtractionJobSqlRow {
@@ -216,7 +393,32 @@ interface ExtractionJobSqlRow {
 
 function rowToNote(r: NoteRow): AdHocNoteRow {
   const kind = r.kind === "remember" || r.kind === "forget" || r.kind === "update" ? r.kind : "remember";
-  return { id: r.id, filename: r.filename, kind, content: r.content, createdAt: r.created_at, applied: r.applied === 1 };
+  return {
+    id: r.id,
+    filename: r.filename,
+    kind,
+    content: r.content,
+    createdAt: r.created_at,
+    applied: r.applied === 1,
+    sessionId: r.session_id ?? null,
+    origin: r.origin ?? null,
+    revokedAt: r.revoked_at ?? null,
+  };
+}
+
+function rowToBlock(r: MemoryBlockSqlRow): MemoryBlockRow {
+  return {
+    blockId: r.block_id,
+    taskGroup: r.task_group,
+    firstSeenAt: r.first_seen_at,
+    lastReinforcedAt: r.last_reinforced_at,
+    lastExposedAt: r.last_exposed_at,
+    pinned: r.pinned === 1,
+    importance: r.importance,
+    stale: r.stale === 1,
+    contentHash: r.content_hash,
+    deletedAt: r.deleted_at,
+  };
 }
 
 function rowToExtractionJob(r: ExtractionJobSqlRow): ExtractionJobRow {
@@ -292,7 +494,7 @@ export class Index {
       // already spent the busy budget, so it still propagates.
       runWithSqliteBusyRetry(() => {
         driver.exec(BASE);
-        migrate(driver);
+        migrate(driver, path);
       });
       return new Index(driver, path);
     } catch (err) {
@@ -423,7 +625,11 @@ export class Index {
 
   /** Restore a validated backup row without resetting lifecycle/usage state.
    * Artifact identity is always re-derived from rolloutKey so a backup cannot
-   * inject conflicting filenames or IDs. */
+   * inject conflicting filenames or IDs.
+   * @internal Test-only seeding helper: shipped code never calls stageRestore
+   * (round-3 optimality O4 kept it because the db/capacity/consolidate/recovery
+   * test suites seed restored rows through it; deleting it needs those suites
+   * rewritten to raw INSERTs). Not part of the supported api.ts surface. */
   stageRestore(out: {
     rolloutKey: string;
     rawMemory: string;
@@ -544,8 +750,18 @@ export class Index {
    *  COALESCE(last_usage, source_updated_at) is older than now - maxUnusedDays
    *  days are also recycled (age-based retention). When it is omitted or <= 0
    *  only status='deleted' rows qualify — a 0 default must never wipe pending
-   *  rows. Returns the recycled rows so callers can clean up their artifacts. */
-  stagePruneRetention(batch = 200, maxUnusedDays?: number): { rollout_key: string; artifact_filename: string | null }[] {
+   *  rows. Returns the recycled rows so callers can clean up their artifacts.
+   *
+   *  keepKeys (A3) is the reference keep-set: rollout keys cited by the
+   *  handbook MEMORY.md survive regardless of their selected_for_phase2 flag
+   *  or age. The flag cannot carry this protection by itself — re-extraction
+   *  resets selected_for_phase2 to 0 (stageUpsert), so a cited row would
+   *  otherwise become eligible on the very next window expiry. */
+  stagePruneRetention(
+    batch = 200,
+    maxUnusedDays?: number,
+    keepKeys: readonly string[] = [],
+  ): { rollout_key: string; artifact_filename: string | null }[] {
     // Single statement (DELETE ... RETURNING) so the prune is atomic even
     // outside an explicit transaction: a concurrent commit cannot mark a
     // row selected between the scan and the delete (cross-process race).
@@ -561,10 +777,51 @@ export class Index {
         ? Math.min(Math.max(1, maxUnusedDays), 36_500)
         : undefined;
     const cutoff = safeDays !== undefined ? new Date(Date.now() - safeDays * 86_400_000).toISOString() : null;
+    // The keep-set travels through a TEMP table instead of a dynamic IN list:
+    // the row set must stay one atomic DELETE...RETURNING statement (a
+    // concurrent commit cannot mark a row selected between the scan and the
+    // delete, cross-process), and a temporary table has no bound-variable
+    // ceiling. The TEMP table is per connection and cleared on every call.
+    const keepFilter = keepKeys.length > 0 ? "AND rollout_key NOT IN (SELECT key FROM temp.prune_keep)" : "";
+    if (keepKeys.length > 0) {
+      this.driver.exec("CREATE TEMP TABLE IF NOT EXISTS prune_keep(key TEXT PRIMARY KEY)");
+      this.driver.exec("DELETE FROM temp.prune_keep");
+      for (const key of keepKeys) {
+        this.driver.run("INSERT OR IGNORE INTO temp.prune_keep(key) VALUES (?)", [key]);
+      }
+    }
     return this.driver.all<{ rollout_key: string; artifact_filename: string | null }>(
-      "DELETE FROM stage1_outputs WHERE rollout_key IN (SELECT rollout_key FROM stage1_outputs WHERE selected_for_phase2 = 0 AND (status = 'deleted' OR (? IS NOT NULL AND COALESCE(last_usage, source_updated_at) < ?)) ORDER BY COALESCE(last_usage, source_updated_at) ASC, source_updated_at ASC LIMIT ?) RETURNING rollout_key, artifact_filename",
+      `DELETE FROM stage1_outputs WHERE rollout_key IN (SELECT rollout_key FROM stage1_outputs WHERE selected_for_phase2 = 0 AND (status = 'deleted' OR (? IS NOT NULL AND COALESCE(last_usage, source_updated_at) < ?)) ${keepFilter} ORDER BY COALESCE(last_usage, source_updated_at) ASC, source_updated_at ASC LIMIT ?) RETURNING rollout_key, artifact_filename`,
       [cutoff, cutoff, batch],
     );
+  }
+
+  /** Bulk artifact-filename -> rollout_key resolution for the A3 keep-set: the
+   *  handbook cites rollout_summaries/<file>.md, while retention prunes by
+   *  rollout_key. Unknown filenames (hand-written or already pruned rows) are
+   *  skipped: they cannot protect a row that does not exist. */
+  stageKeysForArtifactFilenames(filenames: readonly string[]): string[] {
+    // One query per chunk instead of one per citation (review P2-5: the keep-set
+    // resolution ran an N+1 point query for every citation in the handbook).
+    const unique = [...new Set(filenames)].filter((name) => typeof name === "string" && name.length > 0);
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    const chunkSize = 400;
+    for (let start = 0; start < unique.length; start += chunkSize) {
+      const chunk = unique.slice(start, start + chunkSize);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = this.driver.all<{ rollout_key: string }>(
+        `SELECT rollout_key FROM stage1_outputs WHERE artifact_filename IN (${placeholders})`,
+        chunk,
+      );
+      for (const row of rows) {
+        if (row.rollout_key && !seen.has(row.rollout_key)) {
+          seen.add(row.rollout_key);
+          keys.push(row.rollout_key);
+        }
+      }
+    }
+    return keys;
   }
 
   stageSetUsage(key: string): void {
@@ -597,12 +854,134 @@ export class Index {
     return row;
   }
 
+  // ------------------------------------------------ prune outbox / ledger (A2)
+
+  /** Stage physical deletions INSIDE the commit transaction. Nothing is
+   *  unlinked here: the outbox row is the durable intent, drained after COMMIT
+   *  (or by the next run after a crash). INSERT OR IGNORE makes staging
+   *  idempotent on (generation_id, rel). Returns the rels that were newly
+   *  staged (a duplicate is already pending and needs no second drain). */
+  pruneOutboxStage(generationId: string, rels: readonly string[], stagedAt = new Date().toISOString()): string[] {
+    const staged: string[] = [];
+    for (const rel of rels) {
+      this.driver.run(
+        "INSERT OR IGNORE INTO prune_outbox(generation_id, rel, staged_at) VALUES (?,?,?)",
+        [generationId, rel, stagedAt],
+      );
+      const inserted = this.driver.get<{ c: number }>("SELECT changes() AS c")?.c ?? 0;
+      if (inserted > 0) {
+        staged.push(rel);
+      }
+    }
+    return staged;
+  }
+
+  /** Every deletion still awaiting its post-commit unlink, oldest first. A
+   *  non-empty result after a crash is what the next run drains. */
+  pruneOutboxList(): PruneOutboxRow[] {
+    return this.driver
+      .all<{ generation_id: string; rel: string; staged_at: string }>(
+        "SELECT generation_id, rel, staged_at FROM prune_outbox ORDER BY staged_at ASC, rel ASC",
+      )
+      .map((row) => ({ generationId: row.generation_id, rel: row.rel, stagedAt: row.staged_at }));
+  }
+
+  pruneOutboxCount(): number {
+    return this.driver.get<{ c: number }>("SELECT COUNT(*) AS c FROM prune_outbox")?.c ?? 0;
+  }
+
+  pruneOutboxDelete(generationId: string, rel: string): void {
+    this.driver.run("DELETE FROM prune_outbox WHERE generation_id = ? AND rel = ?", [generationId, rel]);
+  }
+
+  /** Record one COMPLETED physical deletion. (generation_id, rel) is the
+   *  idempotency key, so a drained outbox that is re-examined after a crash
+   *  (file already gone) records at most one ledger row. Returns true only for
+   *  the first record: callers count that as one actual deletion. */
+  pruneLedgerRecord(entry: {
+    generationId: string;
+    rel: string;
+    deletedAt?: string;
+    bytes?: number;
+    archiveRel?: string | null;
+  }): boolean {
+    this.driver.run(
+      "INSERT OR IGNORE INTO prune_ledger(generation_id, rel, deleted_at, bytes, archive_rel) VALUES (?,?,?,?,?)",
+      [
+        entry.generationId,
+        entry.rel,
+        entry.deletedAt ?? new Date().toISOString(),
+        entry.bytes ?? 0,
+        entry.archiveRel ?? null,
+      ],
+    );
+    return (this.driver.get<{ c: number }>("SELECT changes() AS c")?.c ?? 0) > 0;
+  }
+
+  pruneLedgerHas(generationId: string, rel: string): boolean {
+    return (
+      this.driver.get<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM prune_ledger WHERE generation_id = ? AND rel = ?",
+        [generationId, rel],
+      )?.c ?? 0
+    ) > 0;
+  }
+
+  pruneLedgerCount(): number {
+    return this.driver.get<{ c: number }>("SELECT COUNT(*) AS c FROM prune_ledger")?.c ?? 0;
+  }
+
+  /** Bound the ledger like the audit table (review P2-6): every physical
+   *  deletion appends a row forever otherwise. Oldest rows are dropped beyond
+   *  `maxRows`; a batch of 255 recent rows is kept as the steady-state slack so
+   *  this never runs on every insert. */
+  pruneLedgerPrune(maxRows = 20_000): number {
+    const capped = Math.max(1, Math.floor(maxRows));
+    const count = this.pruneLedgerCount();
+    if (count <= capped + 255) {
+      return 0;
+    }
+    this.driver.run(
+      `DELETE FROM prune_ledger WHERE rowid IN (
+         SELECT rowid FROM prune_ledger ORDER BY rowid DESC LIMIT -1 OFFSET ?
+       )`,
+      [capped],
+    );
+    return this.driver.get<{ c: number }>("SELECT changes() AS c")?.c ?? 0;
+  }
+
+  pruneLedgerRecent(limit = 20): PruneLedgerRow[] {
+    const capped = Math.max(1, Math.min(Math.floor(limit), 200));
+    return this.driver
+      .all<{ generation_id: string; rel: string; deleted_at: string; bytes: number; archive_rel: string | null }>(
+        "SELECT generation_id, rel, deleted_at, bytes, archive_rel FROM prune_ledger ORDER BY deleted_at DESC LIMIT ?",
+        [capped],
+      )
+      .map((row) => ({
+        generationId: row.generation_id,
+        rel: row.rel,
+        deletedAt: row.deleted_at,
+        bytes: row.bytes,
+        archiveRel: row.archive_rel,
+      }));
+  }
+
   // ------------------------------------------------------------ ad hoc notes
 
-  noteAdd(n: { id: string; filename: string; kind: "remember" | "forget" | "update"; content: string; createdAt: string; applied?: boolean }): void {
+  noteAdd(n: {
+    id: string;
+    filename: string;
+    kind: "remember" | "forget" | "update";
+    content: string;
+    createdAt: string;
+    applied?: boolean;
+    /** v12 provenance (B7): session/origin that wrote the note. */
+    sessionId?: string | null;
+    origin?: string | null;
+  }): void {
     this.driver.run(
-      "INSERT INTO ad_hoc_notes(id, filename, kind, content, created_at, applied) VALUES (?,?,?,?,?,?)",
-      [n.id, n.filename, n.kind, n.content, n.createdAt, n.applied ? 1 : 0],
+      "INSERT INTO ad_hoc_notes(id, filename, kind, content, created_at, applied, session_id, origin) VALUES (?,?,?,?,?,?,?,?)",
+      [n.id, n.filename, n.kind, n.content, n.createdAt, n.applied ? 1 : 0, n.sessionId ?? null, n.origin ?? null],
     );
   }
 
@@ -612,10 +991,90 @@ export class Index {
       .map(rowToNote);
   }
 
-  noteMarkApplied(ids: string[]): void {
-    for (const id of ids) {
-      this.driver.run("UPDATE ad_hoc_notes SET applied = 1 WHERE id = ?", [id]);
+  noteGet(id: string): AdHocNoteRow | undefined {
+    // bun:sqlite's get() returns null (not undefined) for a missing row; the
+    // driver type only promises T | undefined, so normalize both.
+    const row = this.driver.get<NoteRow>("SELECT * FROM ad_hoc_notes WHERE id = ?", [id]);
+    return row === undefined || row === null ? undefined : rowToNote(row);
+  }
+
+  /** Tombstone one note (B7). Only a NEVER-APPLIED note is revocable: an
+   *  applied note has already been merged into the summary, so "revoking" it
+   *  would silently rewrite committed memory — the caller must use the
+   *  forget/purge path instead. The row and its file are never deleted; only
+   *  revoked_at is set, and a second revoke is a no-op on the timestamp. */
+  noteRevoke(id: string, revokedAt: string): "revoked" | "already_revoked" | "applied" | "not_found" {
+    const row = this.noteGet(id);
+    if (row === undefined) {
+      return "not_found";
     }
+    if (row.revokedAt !== null) {
+      return "already_revoked";
+    }
+    if (row.applied) {
+      return "applied";
+    }
+    this.driver.run("UPDATE ad_hoc_notes SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND applied = 0", [
+      revokedAt,
+      id,
+    ]);
+    return "revoked";
+  }
+
+  /** Delete the given REVOKED note rows for quota-reclaim compaction (B7
+   *  follow-up). Two guards keep the compaction from ever touching live input:
+   *  a row must still be `applied = 0` and its tombstone must still be strictly
+   *  older than `revokedBefore`; a row another process already re-applied (or
+   *  a caller that raced the cutoff) simply does not change. The note FILE is
+   *  removed by the caller (core/adhoc compactRevokedNotes) before this runs;
+   *  this method only owns the rows, and the caller wraps it in a transaction
+   *  with the `notes.compacted` audit row. Returns the ids actually deleted. */
+  noteDeleteRevoked(ids: string[], revokedBefore: string): string[] {
+    const deleted: string[] = [];
+    for (let start = 0; start < ids.length; start += 400) {
+      const chunk = ids.slice(start, start + 400);
+      const marks = chunk.map(() => "?").join(",");
+      const rows = this.driver.all<{ id: string }>(
+        `SELECT id FROM ad_hoc_notes
+          WHERE applied = 0 AND revoked_at IS NOT NULL AND revoked_at < ? AND id IN (${marks})`,
+        [revokedBefore, ...chunk],
+      );
+      if (rows.length === 0) {
+        continue;
+      }
+      this.driver.run(
+        `DELETE FROM ad_hoc_notes
+          WHERE applied = 0 AND revoked_at IS NOT NULL AND revoked_at < ? AND id IN (${marks})`,
+        [revokedBefore, ...chunk],
+      );
+      for (const row of rows) {
+        deleted.push(row.id);
+      }
+    }
+    return deleted;
+  }
+
+  /** Mark the given notes applied and return the ids this call actually
+   *  applied. The revoked guard is load-bearing (R4V-P2): a note can be revoked
+   *  between the plan that listed it and this commit, and a row that is both
+   *  `revoked` (tombstone: "never merged") and `applied` would make the audit
+   *  trail contradict itself. A revoked or already-applied row simply does not
+   *  change; the caller decides what to report. */
+  noteMarkApplied(ids: string[]): string[] {
+    const applied: string[] = [];
+    for (let start = 0; start < ids.length; start += 400) {
+      const chunk = ids.slice(start, start + 400);
+      const rows = this.driver.all<{ id: string }>(
+        `UPDATE ad_hoc_notes SET applied = 1
+          WHERE revoked_at IS NULL AND applied = 0 AND id IN (${chunk.map(() => "?").join(",")})
+        RETURNING id`,
+        chunk,
+      );
+      for (const row of rows) {
+        applied.push(row.id);
+      }
+    }
+    return applied;
   }
 
   /** Record the file's current content after a note was merged, so an
@@ -623,6 +1082,269 @@ export class Index {
    *  consolidation (codex-style: note edits are diff input). */
   noteSyncContent(id: string, content: string): void {
     this.driver.run("UPDATE ad_hoc_notes SET content = ? WHERE id = ?", [content, id]);
+  }
+
+  // ------------------------------------------------------- memory FTS (B5)
+
+  /** Definition from sqlite_master for the index table. The FTS5 backend
+   *  validates it before writing: a hand-repaired PLAIN table with the same name
+   *  would silently accept the rows and then fail every MATCH. */
+  memoryFtsDefinition(): string | undefined {
+    return this.driver.get<{ sql: string | null }>(
+      "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts'",
+    )?.sql ?? undefined;
+  }
+
+  /** Empty the index body. Callers own the transaction: B5 replaces the whole
+   *  snapshot under one BEGIN IMMEDIATE (DELETE + INSERT), so a concurrent
+   *  reader never sees a half-filled index. */
+  memoryFtsClear(): void {
+    this.driver.run("DELETE FROM memory_fts");
+  }
+
+  memoryFtsInsert(rows: readonly MemoryFtsInsertRow[]): void {
+    for (const row of rows) {
+      this.driver.run("INSERT INTO memory_fts(rel, line, text, blocked, grams) VALUES (?,?,?,?,?)", [
+        row.rel,
+        row.line,
+        row.text,
+        row.blocked ? 1 : 0,
+        row.grams,
+      ]);
+    }
+  }
+
+  memoryFtsCount(): number {
+    return this.driver.get<{ c: number }>("SELECT count(*) AS c FROM memory_fts")?.c ?? 0;
+  }
+
+  /** Candidate rows for one MATCH expression, in index order (bounded by the
+   *  caller's ceiling: the shared reranker owns relevance, not SQLite). */
+  memoryFtsSearch(expression: string, limit: number): MemoryFtsRow[] {
+    const rows = this.driver.all<Record<string, unknown>>(
+      "SELECT rel, line, text, blocked FROM memory_fts WHERE memory_fts MATCH ? LIMIT ?",
+      [expression, Math.max(0, Math.floor(limit))],
+    );
+    return rows.map((row) => ({
+      rel: String(row.rel ?? ""),
+      line: Number(row.line ?? 0),
+      text: String(row.text ?? ""),
+      blocked: Number(row.blocked ?? 0) !== 0,
+    }));
+  }
+
+  /** Rows matching one term expression: the document-frequency input for IDF. */
+  memoryFtsMatchCount(expression: string): number {
+    return this.driver.get<{ c: number }>("SELECT count(*) AS c FROM memory_fts WHERE memory_fts MATCH ?", [expression])?.c ?? 0;
+  }
+
+  // ------------------------------------------------------ memory blocks (v12)
+
+  /** Content token of the handbook the block tables currently mirror (sha256 of
+   *  the raw file, see capacity.memoryBlocksToken). Undefined on a store that
+   *  was never backfilled: the caller must rebuild, not assume "fresh". */
+  memoryBlocksContentHash(): string | undefined {
+    return this.metaGet("memory_blocks_content_hash");
+  }
+
+  memoryBlocksSyncedAt(): string | undefined {
+    return this.metaGet("memory_blocks_synced_at");
+  }
+
+  /** Number of mirrored blocks (live AND soft-deleted). The content token alone
+   *  cannot prove the mirror is intact: an EMPTY table with a live token means
+   *  the rows were lost (self-heal by an older build, manual DELETE), not that
+   *  the handbook cites nothing, so the keep-set falls back to the parser and
+   *  the backfill rebuilds instead of trusting "fresh" (R4V-1). */
+  memoryBlocksCount(): number {
+    return this.driver.get<{ c: number }>("SELECT COUNT(*) AS c FROM memory_blocks")?.c ?? 0;
+  }
+
+  /** Rebuild the block mirror from ONE handbook parse (caller wraps this in
+   *  withTransaction). Idempotent and content-token driven:
+   *  - a block seen for the first time is inserted (first_seen_at = now);
+   *  - an existing block whose content hash changed is "reinforced"
+   *    (last_reinforced_at = now), an unchanged one keeps its timestamp;
+   *  - a block that vanished from the handbook is SOFT-deleted: deleted_at is
+   *    set and its source rows are kept (a pinned block's sources must survive a
+   *    handbook rewrite, and the historical provenance is audit evidence);
+   *  - sources are fully replaced per block so a dropped citation disappears and
+   *    a citation whose stage row now exists picks up its real rollout_key.
+   * Returns the counts for the caller's audit line. */
+  blocksReplace(drafts: readonly MemoryBlockDraft[], opts: { syncedAt: string; contentHash: string }): MemoryBlocksSync {
+    const now = opts.syncedAt;
+    const existing = new Map(
+      this.driver.all<MemoryBlockSqlRow>("SELECT * FROM memory_blocks").map((row) => [row.block_id, row]),
+    );
+    // Resolve every cited artifact filename -> rollout_key in ONE batched pass
+    // (the keep-set bulk lookup pattern): a rowless citation is real evidence
+    // (the file is the only copy) and gets the synthetic key "~<filename>".
+    const resolved = new Map<string, string>();
+    const uniqueCitations = [...new Set(drafts.flatMap((draft) => draft.citations))];
+    for (let start = 0; start < uniqueCitations.length; start += 400) {
+      const chunk = uniqueCitations.slice(start, start + 400);
+      const rows = this.driver.all<{ artifact_filename: string; rollout_key: string }>(
+        `SELECT artifact_filename, rollout_key FROM stage1_outputs WHERE artifact_filename IN (${chunk.map(() => "?").join(",")})`,
+        chunk,
+      );
+      for (const row of rows) {
+        resolved.set(row.artifact_filename, row.rollout_key);
+      }
+    }
+    // A dangling duplicate header (an invalid handbook the validator rejects,
+    // but a hand edit can still produce) would otherwise let the LAST block
+    // overwrite the first one's sources and drop live citations from the
+    // keep-set. Merge duplicates into one draft: first header wins for
+    // identity/flags, citations are unioned.
+    const mergedDrafts = new Map<string, MemoryBlockDraft>();
+    for (const draft of drafts) {
+      const previousDraft = mergedDrafts.get(draft.blockId);
+      if (previousDraft === undefined) {
+        mergedDrafts.set(draft.blockId, { ...draft, citations: [...draft.citations] });
+        continue;
+      }
+      previousDraft.citations = [...new Set([...previousDraft.citations, ...draft.citations])];
+      previousDraft.pinned = previousDraft.pinned || draft.pinned;
+      previousDraft.stale = previousDraft.stale || draft.stale;
+    }
+    const result: MemoryBlocksSync = { inserted: 0, updated: 0, reinforced: 0, softDeleted: 0, sources: 0 };
+    const seen = new Set<string>();
+    for (const draft of mergedDrafts.values()) {
+      seen.add(draft.blockId);
+      const previous = existing.get(draft.blockId);
+      const pinned = draft.pinned ? 1 : 0;
+      const stale = draft.stale ? 1 : 0;
+      if (previous === undefined) {
+        this.driver.run(
+          "INSERT INTO memory_blocks(block_id, task_group, first_seen_at, last_reinforced_at, pinned, stale, content_hash, deleted_at) VALUES (?,?,?,?,?,?,?,NULL)",
+          [draft.blockId, draft.taskGroup, now, now, pinned, stale, draft.contentHash],
+        );
+        result.inserted += 1;
+      } else {
+        const reinforced = previous.content_hash !== draft.contentHash;
+        this.driver.run(
+          "UPDATE memory_blocks SET task_group = ?, last_reinforced_at = ?, pinned = ?, stale = ?, content_hash = ?, deleted_at = NULL WHERE block_id = ?",
+          [draft.taskGroup, reinforced ? now : previous.last_reinforced_at, pinned, stale, draft.contentHash, draft.blockId],
+        );
+        result.updated += 1;
+        if (reinforced) result.reinforced += 1;
+      }
+      // R4V-2: a PINNED block's old sources are never dropped by a same-block
+      // rewrite. The pin is an explicit user guarantee ("never prune this
+      // source") that must outlive whatever citation text the provider wrote;
+      // deleting the rows here would make the source a prune candidate on the
+      // very next plan. An explicit unpin (draft.pinned = false) restores
+      // normal replacement, so a citation that is genuinely gone can drop again.
+      if (pinned === 0) {
+        this.driver.run("DELETE FROM memory_block_sources WHERE block_id = ?", [draft.blockId]);
+      }
+      for (const filename of draft.citations) {
+        this.driver.run(
+          "INSERT OR REPLACE INTO memory_block_sources(block_id, rollout_key, artifact_filename) VALUES (?,?,?)",
+          [draft.blockId, resolved.get(filename) ?? `~${filename}`, filename],
+        );
+        result.sources += 1;
+      }
+    }
+    for (const [blockId, previous] of existing) {
+      if (seen.has(blockId) || previous.deleted_at !== null) {
+        continue;
+      }
+      this.driver.run("UPDATE memory_blocks SET deleted_at = ? WHERE block_id = ?", [now, blockId]);
+      result.softDeleted += 1;
+    }
+    this.metaSet("memory_blocks_content_hash", opts.contentHash);
+    this.metaSet("memory_blocks_synced_at", now);
+    return result;
+  }
+
+  /** All hydrated blocks (deleted ones included by default: a soft-deleted
+   *  pinned block is still keep evidence). */
+  blocksList(options: { includeDeleted?: boolean } = {}): MemoryBlockRow[] {
+    const rows = this.driver.all<MemoryBlockSqlRow>(
+      options.includeDeleted === false
+        ? "SELECT * FROM memory_blocks WHERE deleted_at IS NULL ORDER BY task_group ASC"
+        : "SELECT * FROM memory_blocks ORDER BY task_group ASC",
+    );
+    return rows.map(rowToBlock);
+  }
+
+  blockSources(): MemoryBlockSourceRow[] {
+    return this.driver
+      .all<{ block_id: string; rollout_key: string; artifact_filename: string }>(
+        "SELECT block_id, rollout_key, artifact_filename FROM memory_block_sources ORDER BY artifact_filename ASC",
+      )
+      .map((row) => ({ blockId: row.block_id, rolloutKey: row.rollout_key, artifactFilename: row.artifact_filename }));
+  }
+
+  /** The handbook's citation keep-set as mirrored in the block tables:
+   *  - `cited`: sources of blocks that are LIVE (not soft-deleted) and NOT
+   *    stale. A stale block only ever contributes prune candidates.
+   *  - `pinned`: sources of blocks pinned by the handbook header
+   *    (`pinned: user`), regardless of live/stale state — a pinned source is
+   *    never pruned.
+   *  Callers must first prove the table mirrors the current file (content
+   *  token); this method deliberately has no freshness check of its own. */
+  blockKeepFilenames(): { cited: string[]; pinned: string[] } {
+    const pinned = this.driver
+      .all<{ artifact_filename: string }>(
+        `SELECT DISTINCT s.artifact_filename AS artifact_filename
+           FROM memory_block_sources s JOIN memory_blocks b ON b.block_id = s.block_id
+          WHERE b.pinned = 1 ORDER BY s.artifact_filename ASC`,
+      )
+      .map((row) => row.artifact_filename);
+    const pinnedSet = new Set(pinned);
+    const cited = this.driver
+      .all<{ artifact_filename: string }>(
+        `SELECT DISTINCT s.artifact_filename AS artifact_filename
+           FROM memory_block_sources s JOIN memory_blocks b ON b.block_id = s.block_id
+          WHERE b.deleted_at IS NULL AND b.stale = 0 ORDER BY s.artifact_filename ASC`,
+      )
+      .map((row) => row.artifact_filename)
+      .filter((filename) => !pinnedSet.has(filename));
+    return { cited, pinned };
+  }
+
+  /** Hard-purge cascade into the v12 derived stores (R4C-2). Callers own the
+   *  transaction: the purge commit runs this next to the stage-row deletion so a
+   *  crash rolls the derived cleanup back with the rest of the purge.
+   *
+   *  A hard purge deletes a rollout's artifact file and its stage row, but the
+   *  derived stores still describe the pre-purge workspace:
+   *  - the artifact's `memory_fts` rows keep its body matchable (and readable
+   *    through a LIKE over the index body), even though the file is gone;
+   *  - `memory_fts_meta` keeps a revision/row count that no longer describes the
+   *    file set (it heals on the next fts5 search, but a purge must not depend on
+   *    a later read to stop exposing the deleted body);
+   *  - `memory_blocks_content_hash` keeps the pre-purge block mirror "fresh" and
+   *    `memory_block_sources` rows keep the deleted artifact filename in the
+   *    pinned keep-set. A hard purge outranks a pin: the pin protects evidence
+   *    from retention, not from an explicit destruction request.
+   *  All three derived meta keys are dropped, so the next backfill/search rebuilds
+   *  from the post-purge workspace instead of trusting the stale token/revision. */
+  purgeArtifactDerivedState(artifactFilenames: readonly string[]): { ftsRows: number; blockSources: number } {
+    const names = [...new Set(artifactFilenames.filter((name) => typeof name === "string" && name.length > 0))];
+    if (names.length === 0) {
+      return { ftsRows: 0, blockSources: 0 };
+    }
+    let ftsRows = 0;
+    let blockSources = 0;
+    const chunkSize = 400;
+    for (let start = 0; start < names.length; start += chunkSize) {
+      const chunk = names.slice(start, start + chunkSize);
+      const rels = chunk.map((name) => `rollout_summaries/${name}`);
+      this.driver.run(`DELETE FROM memory_fts WHERE rel IN (${rels.map(() => "?").join(",")})`, rels);
+      ftsRows += this.driver.get<{ c: number }>("SELECT changes() AS c")?.c ?? 0;
+      this.driver.run(
+        `DELETE FROM memory_block_sources WHERE artifact_filename IN (${chunk.map(() => "?").join(",")})`,
+        chunk,
+      );
+      blockSources += this.driver.get<{ c: number }>("SELECT changes() AS c")?.c ?? 0;
+    }
+    this.metaDelete("memory_fts_meta");
+    this.metaDelete("memory_blocks_content_hash");
+    this.metaDelete("memory_blocks_synced_at");
+    return { ftsRows, blockSources };
   }
 
   // -------------------------------------------------------------- sessions
@@ -1293,6 +2015,36 @@ export class Index {
     this.driver.run("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", [key, value]);
   }
 
+  // ------------------------------------------- generation recovery helpers
+
+  /** The committed file generation published by the last successful commit:
+   * the generation id whose database transaction won, and the monotonic
+   * sequence that makes a stale manifest detectable (recovery S1). A store
+   * that never committed (or a pre-seq store) reports seq 0. */
+  consolidationGeneration(): { id?: string; seq: number } {
+    const id = this.metaGet("consolidation_generation");
+    const rawSeq = this.metaGet("consolidation_generation_seq");
+    const seq = rawSeq !== undefined && /^\d+$/.test(rawSeq) ? Number.parseInt(rawSeq, 10) : 0;
+    return {
+      ...(id !== undefined && id !== "" ? { id } : {}),
+      seq: Number.isSafeInteger(seq) && seq >= 0 ? seq : 0,
+    };
+  }
+
+  /** Owner of the live (unexpired) consolidation lease, or undefined when free.
+   *  Recovery uses this fence: a manifest whose owner still holds a live lease
+   *  must never be touched, and the apply path revalidates its own owner. */
+  consolidationLeaseOwner(leaseKey: string, now = new Date().toISOString()): string | undefined {
+    const row = this.driver.get<{ owner: string; lease_until: string }>(
+      "SELECT owner, lease_until FROM consolidation_leases WHERE lease_key=?",
+      [leaseKey],
+    );
+    // `get()` returns null on bun:sqlite and undefined on node:sqlite when
+    // there is no row (P2-1: `!== undefined` dereferenced null and threw a
+    // TypeError on every driver without a lease row).
+    return row != null && row.lease_until > now ? row.owner : undefined;
+  }
+
   rawAll<T = SqlRow>(sql: string, params?: unknown[]): T[] {
     return this.driver.all<T>(sql, params);
   }
@@ -1328,18 +2080,27 @@ function busyRetryWaitMs(attempt: number): number | null {
   return attempt < waits.length ? waits[attempt] ?? 1000 : null;
 }
 
-/** Add missing columns atomically and idempotently. The schema is re-read
- *  INSIDE the BEGIN IMMEDIATE transaction, which serializes with any other
- *  migrator: a concurrent first open that added a column between the caller's
- *  schema snapshot and this call is skipped instead of failing Index.create
- *  with "duplicate column name". The duplicate-column catch covers writers
- *  that did not honor the write lock; a real failure still rolls the whole
- *  batch back. Exported for tests. */
+/** Add missing columns atomically and idempotently. A read-only
+ *  `PRAGMA table_info` precheck runs FIRST: a healthy store has every column
+ *  already, so it must not open a write transaction just to discover there is
+ *  nothing to add (P1-1: the unconditional BEGIN IMMEDIATE serialized every
+ *  ordinary open with live writers and made the read faces pay a full 20s busy
+ *  budget). Only a genuinely missing column starts the write transaction; the
+ *  schema is re-read INSIDE it, which serializes with any other migrator: a
+ *  concurrent first open that added a column between this precheck and the
+ *  transaction is skipped instead of failing Index.create with "duplicate
+ *  column name". The duplicate-column catch covers writers that did not honor
+ *  the write lock; a real failure still rolls the whole batch back.
+ *  Exported for tests. */
 export function addMissingColumns(
   driver: DbDriver,
   table: string,
   columns: ReadonlyArray<{ name: string; ddl: string }>,
 ): void {
+  const before = new Set(driver.all<{ name: string }>(`PRAGMA table_info(${table})`).map((row) => row.name));
+  if (columns.every((column) => before.has(column.name))) {
+    return;
+  }
   driver.exec("BEGIN IMMEDIATE");
   try {
     const existing = new Set(driver.all<{ name: string }>(`PRAGMA table_info(${table})`).map((row) => row.name));
@@ -1368,9 +2129,306 @@ export function addMissingColumns(
   }
 }
 
-function migrate(driver: DbDriver): void {
+/** Wait bound for another process's migration lock. A migration is a small
+ *  store copy plus a handful of DDL statements; a wait longer than this means
+ *  the holder is wedged, and failing the open is better than hanging a tool
+ *  call forever. */
+const MIGRATION_LOCK_WAIT_MS = 60_000;
+const MIGRATION_LOCK_POLL_MS = 25;
+/** A lock older than this belongs to a crashed/misbehaving holder: steal it.
+ *  Live-holder detection (pid) is the normal path; this is the backstop for a
+ *  reused pid or a lock written by a process we cannot signal. */
+const MIGRATION_LOCK_STALE_MS = 10 * 60_000;
+/** Grace for a lock file whose pid cannot be read yet (the holder is between
+ *  create and write): a just-created lock must never be stolen in that window. */
+const MIGRATION_LOCK_UNREADABLE_GRACE_MS = 5_000;
+
+/** Can the recorded lock holder still be running? ESRCH means gone; EPERM means
+ *  alive but not signalable. */
+function processAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Identity of the lock file as one thief observed it. A stale lock is only
+ *  removed while this identity is unchanged, so the thief cannot delete a FRESH
+ *  lock that another thief created between the staleness probe and the unlink. */
+function migrationLockIdentity(lockPath: string): string | undefined {
+  try {
+    const stat = statSync(lockPath);
+    return `${String(stat.ino)}:${String(stat.mtimeMs)}:${String(stat.size)}`;
+  } catch {
+    return undefined;
+  }
+}
+
+interface MigrationLockVerdict {
+  stale: boolean;
+  /** Identity of the file whose staleness was judged; undefined when it
+   *  vanished before the probe could stat it. */
+  identity?: string;
+}
+
+function migrationLockIsStale(lockPath: string): MigrationLockVerdict {
+  let mtimeMs: number;
+  let identity: string;
+  try {
+    const stat = statSync(lockPath);
+    mtimeMs = stat.mtimeMs;
+    identity = `${String(stat.ino)}:${String(stat.mtimeMs)}:${String(stat.size)}`;
+  } catch {
+    return { stale: true };
+  }
+  const ageMs = Date.now() - mtimeMs;
+  if (ageMs > MIGRATION_LOCK_STALE_MS) {
+    return { stale: true, identity };
+  }
+  try {
+    const raw = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
+    if (typeof raw.pid === "number") {
+      return { stale: !processAlive(raw.pid), identity };
+    }
+  } catch {
+    // unreadable/empty: the holder is between create and write
+  }
+  return { stale: ageMs > MIGRATION_LOCK_UNREADABLE_GRACE_MS, identity };
+}
+
+/** Run `work` while holding the store's cross-process migration lock (R4V-3).
+ *  O_EXCL creation is the mutex; a live holder is waited on (bounded), a dead
+ *  one is stolen, and the lock is always released in `finally`. Only the
+ *  v11 -> v12 migration path takes it: a healthy v12 open keeps its fast,
+ *  state/-free path. */
+function withMigrationLock<T>(root: string, work: () => T): T {
+  const lockPath = migrationLockPath(root);
+  const deadline = Date.now() + MIGRATION_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw err;
+      }
+    }
+    const verdict = migrationLockIsStale(lockPath);
+    if (verdict.stale) {
+      // Steal only the exact file that was judged stale.
+      if (verdict.identity === undefined || migrationLockIdentity(lockPath) === verdict.identity) {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // another waiter removed it first: retry the O_EXCL create
+        }
+      }
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `store migration is still running in another process after ${String(MIGRATION_LOCK_WAIT_MS)}ms (lock ${relative(root, lockPath)}); retry the operation`,
+      );
+    }
+    sleep(MIGRATION_LOCK_POLL_MS);
+  }
+  try {
+    return work();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // released by the stale-steal path already
+    }
+  }
+}
+
+function readSchemaVersion(driver: DbDriver): { version: string | undefined; current: number } {
   const version = driver.get<{ value: string }>("SELECT value FROM meta WHERE key = 'schema_version'")?.value;
-  const current = typeof version === "string" && /^\d+$/.test(version) ? Number(version) : 1;
+  return { version, current: typeof version === "string" && /^\d+$/.test(version) ? Number(version) : 1 };
+}
+
+/** The v12 objects whose ABSENCE means the store lost v12 (downgrade, manual
+ *  drop); any missing one is recreated by the additive repair below. */
+const V12_OBJECT_NAMES = ["memory_blocks", "memory_block_sources", "memory_fts"] as const;
+
+/** Meta keys DERIVED from the v12 objects. They must not survive a recreation of
+ *  the object they describe: an empty table plus a live content token reads as
+ *  "fresh mirror with no citations", which drops every citation's retention
+ *  protection and (for FTS) blocks the rebuild as up to date (R4V-1). */
+const V12_DERIVED_META_KEYS = ["memory_blocks_content_hash", "memory_blocks_synced_at", "memory_fts_meta"] as const;
+
+/** Audit action recorded once per completed v12 self-heal (R4V-P2): the
+ *  additive repair is a schema write, so operators get one bounded row naming
+ *  the recreated objects and the lock the repair ran under. */
+const V12_REPAIR_AUDIT_ACTION = "migration.v12_repair";
+
+/** P2-5: raised by the v12 self-heal when its in-transaction probe finds a
+ *  missing object while the cross-process migration lock is NOT held (a
+ *  concurrent external DROP landed after migrate()'s lock-free pre-filter).
+ *  migrateStore catches it and re-runs the whole pass under withMigrationLock.
+ *  It is raised BEFORE BEGIN IMMEDIATE, i.e. with no transaction open on this
+ *  connection, so taking the lock from the catch cannot deadlock on our own
+ *  connection; it never escapes the migration. */
+class MigrationNeedsLock extends Error {
+  constructor() {
+    super("store lost a v12 object after the lock-free probe; re-running under the migration lock");
+  }
+}
+
+/** Test seam (P2-5): called immediately before the v12 missing-object probe
+ *  with whether the cross-process migration lock is held. It exists only so a
+ *  unit test can simulate a concurrent external DROP landing between
+ *  migrate()'s lock-free pre-filter and this probe (the window is otherwise
+ *  microseconds wide and not reachable from a test). Shipped code never sets
+ *  it, and it is not part of the supported api.ts surface.
+ *  @internal Test-only hook; production behavior must not depend on it. */
+export const migrationTestSeam: {
+  beforeV12RepairProbe?: (driver: DbDriver, context: { lockHeld: boolean }) => void;
+} = {};
+
+function missingV12Objects(driver: DbDriver): string[] {
+  const existing = new Set(
+    driver.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type IN ('table','view')").map((row) => row.name),
+  );
+  return V12_OBJECT_NAMES.filter((name) => !existing.has(name));
+}
+
+function clearDerivedV12Meta(driver: DbDriver): void {
+  for (const key of V12_DERIVED_META_KEYS) {
+    driver.run("DELETE FROM meta WHERE key = ?", [key]);
+  }
+}
+
+/** Audit one migration outcome. The audit table is best-effort evidence: a
+ *  failed insert must never turn a completed migration into a failed open, and
+ *  a failed migration into an unreadable error. */
+function recordMigrationAudit(driver: DbDriver, action: string, detail: string): void {
+  try {
+    driver.run("INSERT INTO audit(ts, action, ns, detail) VALUES (?,?,?,?)", [
+      new Date().toISOString(),
+      action,
+      "index.sqlite",
+      detail.slice(0, 300),
+    ]);
+  } catch {
+    // diagnostics only
+  }
+}
+
+function removeSnapshotOnFailure(snapshotPath: string): string {
+  try {
+    unlinkSync(snapshotPath);
+    return ", snapshot removed";
+  } catch (err) {
+    return `, snapshot cleanup failed (${String(err).slice(0, 120)})`;
+  }
+}
+
+function migrate(driver: DbDriver, dbPath: string): void {
+  const { version, current } = readSchemaVersion(driver);
+  if (version !== undefined && current < 12) {
+    // R4V-3: a v11 -> v12 open copies the whole database and then switches the
+    // schema; two processes doing that concurrently each produce a snapshot and
+    // race the DDL (VACUUM INTO re-prepares the source schema and fails with
+    // "table ... already exists", or the same-millisecond stamp collides on the
+    // copy target). The lock makes snapshot + DDL one critical section, and the
+    // version is re-read INSIDE it so the loser becomes a no-op instead of
+    // writing a second "pre-v12" image of an already-migrated store.
+    withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath, true));
+    return;
+  }
+  // R4V-P2: an ALREADY-v12 store can lose a v12 object (downgrade, manual
+  // drop) and self-heals additively. The repair is a schema write, so it takes
+  // the same cross-process lock as the migration: without it two processes
+  // that both saw the object missing would each clear the derived meta
+  // (blocking an FTS rebuild the winner already made fresh) and race the
+  // DDL. The probe below is a cheap pre-filter; migrateStore re-reads both the
+  // version and the missing-object set INSIDE the lock, so a process that
+  // waited for a winner's heal becomes a no-op. The lock is never taken twice
+  // on one open: the v11 branch above returns.
+  if (version !== undefined && current >= 12 && missingV12Objects(driver).length > 0) {
+    withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath, true));
+    return;
+  }
+  // P2-5: the probe above is only a pre-filter; migrateSchema probes the same
+  // object set again inside its write transaction, and a concurrent external
+  // DROP can land between the two reads. The fast path therefore passes
+  // lockHeld=false: if the second probe finds a missing object, migrateStore
+  // re-runs this whole pass under withMigrationLock instead of repairing
+  // without the lock.
+  migrateStore(driver, dbPath, false);
+}
+
+function migrateStore(driver: DbDriver, dbPath: string, lockHeld: boolean): void {
+  const { version, current } = readSchemaVersion(driver);
+  let snapshotPath: string | undefined;
+  try {
+    // v12 (Track B/B3): the pre-v12 snapshot is the FIRST migration step,
+    // before any v12 object is created or ALTERed, so state/snap holds a true
+    // pre-migration database. A failure aborts the open: the store stays at its
+    // previous version instead of migrating without a rollback path. (A fresh
+    // store has no version row and nothing to roll back to; a store another
+    // process already migrated while we waited for the lock needs no image.)
+    if (version !== undefined && current < 12) {
+      snapshotPath = backupPreV12Snapshot(driver, dbPath, current);
+    }
+    migrateSchema(driver, current, lockHeld);
+  } catch (err) {
+    // P2-5: the lock-free pass discovered a v12 object missing only at the
+    // in-transaction probe (an external concurrent DROP after the pre-filter).
+    // The sentinel is raised before BEGIN, so nothing was written and no
+    // transaction is open: re-run the whole pass under the migration lock.
+    // The re-read version/object set makes a winner's heal a no-op.
+    if (err instanceof MigrationNeedsLock) {
+      withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath, true));
+      return;
+    }
+    // R4V-P1: a failing migration must not leave (or accumulate) whole-database
+    // copies behind on every retry. Remove THIS attempt's image and leave an
+    // audit trail of both the failure and the cleanup.
+    let cleanup = "";
+    try {
+      cleanup = snapshotPath === undefined ? "" : removeSnapshotOnFailure(snapshotPath);
+    } catch {
+      cleanup = ", snapshot cleanup failed";
+    }
+    // P1-1: a busy failure means another writer still holds the store, so the
+    // failure-audit INSERT would spend a SECOND full busy budget (20s) on top
+    // of the wait that just failed. Nothing was committed (the failed
+    // transaction rolled back) and a busy open is retryable, so skip the
+    // diagnostics row instead of stalling the caller twice.
+    if (!isSqliteBusyError(err)) {
+      recordMigrationAudit(
+        driver,
+        "migration.failed",
+        `from=v${String(current)}${cleanup}: ${String(err instanceof Error ? err.message : err)}`,
+      );
+    }
+    throw err;
+  }
+  if (snapshotPath !== undefined) {
+    // Retention and the success audit are diagnostics: neither may turn a
+    // committed migration into a failed open.
+    try {
+      const removed = pruneMigrationSnapshots(dirname(dbPath));
+      recordMigrationAudit(
+        driver,
+        "migration.v12",
+        `from=v${String(current)}, snapshot=${relative(dirname(dbPath), snapshotPath)}${removed.length > 0 ? `, pruned=${String(removed.length)}` : ""}`,
+      );
+    } catch {
+      // best effort
+    }
+  }
+}
+
+function migrateSchema(driver: DbDriver, current: number, lockHeld: boolean): void {
   if (current < 5) {
     // v5: the v2 pipeline replaces the §-entry store (entries/fts) and the
     // curate bookkeeping (contradictions) with stage1_outputs + ad_hoc_notes.
@@ -1455,4 +2513,214 @@ function migrate(driver: DbDriver): void {
     driver.exec("CREATE INDEX IF NOT EXISTS idx_extraction_jobs_host_session ON extraction_jobs(host, session_id)");
     driver.run("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '11')");
   }
+
+  // Additive repair for BOTH the migration and an already-v12 store: a v12
+  // database written by an older build (downgrade then re-upgrade) lacks these
+  // objects, and manual drops must self-heal instead of failing every later
+  // read. The note columns are ALTERed before the version gate for the same
+  // reason and stay idempotent through addMissingColumns.
+  addMissingColumns(driver, "ad_hoc_notes", V12_NOTE_COLUMNS);
+  // R4V-1: an object that is about to be (re)created invalidates the meta
+  // derived from it. Clear it in the SAME transaction as the DDL, so a healed
+  // store can never end up with an empty table and a live token. The missing
+  // set is recomputed INSIDE the write transaction (not from a pre-lock read):
+  // a process that waited for another one's repair must observe the committed
+  // objects and skip the reset, or it would invalidate a meta the winner just
+  // rebuilt (R4V-P2).
+  if (current < 12) {
+    driver.exec("BEGIN IMMEDIATE");
+    try {
+      if (missingV12Objects(driver).length > 0) {
+        clearDerivedV12Meta(driver);
+      }
+      driver.exec(V12);
+      driver.run("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '12')");
+      driver.exec("COMMIT");
+    } catch (err) {
+      try {
+        driver.exec("ROLLBACK");
+      } catch {
+        void 0;
+      }
+      throw err;
+    }
+  } else {
+    // P2-5: this probe is the authoritative read; migrate()'s pre-filter is
+    // only a cheap pre-check and a concurrent external DROP can land between
+    // the two reads. The repair below is a schema write and must run under the
+    // cross-process migration lock. When this pass does not hold it, raise the
+    // sentinel BEFORE BEGIN so migrateStore can re-run the whole pass under
+    // withMigrationLock (no transaction is open, so the lock is never taken
+    // from inside one). Without this, the lock-free fast path could clear the
+    // derived meta and DDL while another process does the same.
+    migrationTestSeam.beforeV12RepairProbe?.(driver, { lockHeld });
+    if (missingV12Objects(driver).length > 0) {
+      if (!lockHeld) {
+        throw new MigrationNeedsLock();
+      }
+      // A v12 store lost an object: repair it under the migration lock. The
+      // transaction starts after that lock, so a concurrent healer cannot
+      // commit between our probe and our DDL; the set is recomputed under the
+      // lock anyway so a loser reads zero missing and leaves the winner's
+      // derived meta alone.
+      let repaired: string[] = [];
+      driver.exec("BEGIN IMMEDIATE");
+      try {
+        repaired = missingV12Objects(driver);
+        if (repaired.length > 0) {
+          clearDerivedV12Meta(driver);
+          driver.exec(V12);
+        }
+        driver.exec("COMMIT");
+      } catch (err) {
+        try {
+          driver.exec("ROLLBACK");
+        } catch {
+          void 0;
+        }
+        throw err;
+      }
+      if (repaired.length > 0) {
+        // Best effort (recordMigrationAudit never throws): the repair already
+        // committed, so a diagnostics failure must not fail the open. The lock
+        // claim in the detail is truthful by construction: the sentinel above
+        // leaves no lock-free repair path that could mislabel it.
+        recordMigrationAudit(driver, V12_REPAIR_AUDIT_ACTION, `recreated=${repaired.join(",")}, lock=${MIGRATION_LOCK_REL}`);
+      }
+    } else {
+      driver.exec(V12);
+    }
+  }
+}
+
+/** The v12 note provenance/revoke columns, ALTERed onto legacy stores. */
+const V12_NOTE_COLUMNS = [
+  { name: "session_id", ddl: "ALTER TABLE ad_hoc_notes ADD COLUMN session_id TEXT" },
+  { name: "origin", ddl: "ALTER TABLE ad_hoc_notes ADD COLUMN origin TEXT" },
+  { name: "revoked_at", ddl: "ALTER TABLE ad_hoc_notes ADD COLUMN revoked_at TEXT" },
+] as const;
+
+/** Free-space floor for a pre-migration snapshot: the database copy itself plus
+ *  headroom for the v12 tables/indexes the migration is about to create. */
+const SNAPSHOT_SPACE_MARGIN_BYTES = 4 * 1024 * 1024;
+
+/** Bounded retry for a snapshot attempt that lost a schema race (see
+ *  isSchemaChangedError); the copy is removed before each retry. */
+const SNAPSHOT_ATTEMPTS = 3;
+const SNAPSHOT_RETRY_DELAY_MS = 100;
+
+/** Filename-safe snapshot stamp (ISO with ':' and '.' folded to '-'). */
+function snapshotStamp(now: Date): string {
+  return now.toISOString().replace(/[:.]/g, "-");
+}
+
+/**
+ * Pre-v12 snapshot (B3): a consistent whole-database copy under
+ * `state/snap/pre-v12-<stamp>.sqlite`, taken BEFORE any v12 object is created or
+ * ALTERed. A failure (space, I/O, integrity, unsafe state layout) ABORTS the
+ * migration: the store keeps its previous version and the old build can still
+ * open it, rather than migrating a database that has no rollback image.
+ *
+ * VACUUM INTO cannot run inside a transaction and takes its own read snapshot,
+ * so a concurrent writer can never produce a torn copy; the v12 DDL itself then
+ * runs under BEGIN IMMEDIATE (writes stopped for the version switch). The
+ * caller holds the cross-process migration lock (withMigrationLock), so no
+ * cooperating process can move the schema while this copy is being taken.
+ */
+function backupPreV12Snapshot(driver: DbDriver, dbPath: string, fromVersion: number): string {
+  const root = dirname(dbPath);
+  // Space precheck: VACUUM INTO needs roughly one database copy.
+  const pageCount = driver.get<{ page_count: number }>("PRAGMA page_count")?.page_count ?? 0;
+  const pageSize = driver.get<{ page_size: number }>("PRAGMA page_size")?.page_size ?? 0;
+  let bytes = pageCount > 0 && pageSize > 0 ? pageCount * pageSize : 0;
+  try {
+    bytes = Math.max(bytes, statSync(dbPath).size);
+  } catch {
+    // page_count/page_size already sized it
+  }
+  const required = bytes + SNAPSHOT_SPACE_MARGIN_BYTES;
+  try {
+    const space = statfsSync(root);
+    const free = Number(space.bavail) * Number(space.bsize);
+    if (Number.isFinite(free) && free > 0 && free < required) {
+      throw new Error(
+        `pre-v12 migration aborted: not enough free space for the snapshot (free=${String(free)}B, required=${String(required)}B = ${String(bytes)}B database + ${String(SNAPSHOT_SPACE_MARGIN_BYTES)}B margin)`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith("pre-v12 migration aborted: not enough free space")) {
+      throw err;
+    }
+    // statfs unsupported on this platform: the copy itself reports ENOSPC.
+  }
+  // Never copy (or migrate) a corrupt store: the snapshot would be worthless.
+  const integrity = driver.get<{ integrity_check: string }>("PRAGMA integrity_check");
+  if (integrity?.integrity_check !== "ok") {
+    throw new Error(
+      `pre-v12 migration aborted (from v${String(fromVersion)}): source integrity_check failed (${String(integrity?.integrity_check ?? "no result")}); the store was not modified`,
+    );
+  }
+  // Flush the WAL so the snapshot is one settled file. A busy checkpoint (a
+  // concurrent reader) is fine: VACUUM INTO still reads a consistent image.
+  try {
+    driver.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } catch {
+    // busy: the copy below is still consistent
+  }
+  // Bounded retry for a schema that changes UNDER the copy (an older build that
+  // does not take the migration lock can commit DDL while VACUUM INTO reads the
+  // source, which surfaces as "table ... already exists" inside the copy). A
+  // fresh copy of the settled schema is safe; every other failure aborts.
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= SNAPSHOT_ATTEMPTS; attempt += 1) {
+    // A random suffix keeps the target unique even against a process that
+    // bypasses the lock: VACUUM INTO hard-fails when its target exists.
+    const snapshotPath = migrationSnapshotPath(root, `${snapshotStamp(new Date())}-${randomUUID().slice(0, 8)}`);
+    try {
+      driver.exec(`VACUUM INTO '${snapshotPath.replaceAll("'", "''")}'`);
+      verifySnapshotCopy(snapshotPath);
+      // The snapshot contains the same rollout bodies as the store index: keep
+      // it owner-only instead of inheriting the process umask (security R4S P1).
+      chmodSync(snapshotPath, 0o600);
+      return snapshotPath;
+    } catch (err) {
+      lastError = err;
+      try {
+        unlinkSync(snapshotPath);
+      } catch {
+        // best effort: the aborted attempt is the signal that matters
+      }
+      if (!isSchemaChangedError(err) || attempt >= SNAPSHOT_ATTEMPTS) {
+        break;
+      }
+      sleep(SNAPSHOT_RETRY_DELAY_MS);
+    }
+  }
+  throw new Error(
+    `pre-v12 migration aborted (from v${String(fromVersion)}): snapshot creation failed: ${String(lastError)}`,
+    { cause: lastError },
+  );
+}
+
+/** Verify the COPY, not just the source: a snapshot that cannot be opened is
+ *  not a rollback image. Throws (the caller removes the bad copy) so the next
+ *  boot retries cleanly. */
+function verifySnapshotCopy(snapshotPath: string): void {
+  let snapshotDb: DbDriver | undefined;
+  try {
+    snapshotDb = openDbSync(snapshotPath, true);
+    const copy = snapshotDb.get<{ integrity_check: string }>("PRAGMA integrity_check");
+    if (copy?.integrity_check !== "ok") {
+      throw new Error(`snapshot integrity_check failed (${String(copy?.integrity_check ?? "no result")})`);
+    }
+  } finally {
+    snapshotDb?.close();
+  }
+}
+
+/** SQLite failures that mean "the source schema moved under this statement",
+ *  i.e. a fresh attempt against the settled schema can succeed. */
+function isSchemaChangedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /schema has changed|already exists|database schema/i.test(message);
 }

@@ -19,6 +19,14 @@ const entrySchema = Schema.object({
     storeSweepIntervalMs: Schema.number().step(1).min(1_000).max(3_600_000).default(300_000),
     defaultWorkspaceEnabled: Schema.boolean().default(true).volatile(),
     workspaceOverrides: Schema.dict(Schema.object({ enabled: Schema.boolean() })).default({}).volatile(),
+    // A10: write-approval cadence; A11: subagent extraction policy. Both are
+    // live-editable (volatile) and rendered by the settings panel in the
+    // advanced zone, staged in the same atomic Save plan as the other fields
+    // (review R2-6: they were schema-only and therefore uneditable).
+    writeApproval: Schema.union(["off", "once-per-window", "always"]).default("once-per-window").volatile(),
+    subagentExtraction: Schema.union(["keep", "skip"]).default("keep").volatile(),
+    // B5: retrieval backend; default lexical keeps the reference behavior.
+    searchBackend: Schema.union(["lexical", "fts5"]).default("lexical").volatile(),
 });
 /** The one settings schema: the Loader validates every write with it and the
  *  settings service projects the volatile fields into the configuration form.
@@ -64,7 +72,26 @@ export function settingsView(config) {
         ...(model === undefined ? {} : { model }),
         storeRetentionDays: read(config.storeRetentionDays) ?? 0.5,
         storeTrashDays: read(config.storeTrashDays) ?? 7,
+        // R2-6: the panel edits these two, so the view must expose them (defaults
+        // mirror the schema; a malformed value falls back instead of leaking).
+        writeApproval: writeApprovalMode(config),
+        subagentExtraction: subagentExtractionMode(config),
+        searchBackend: searchBackendMode(config),
     };
+}
+/** Live A10 write-approval cadence (default once-per-window). */
+export function writeApprovalMode(config) {
+    const value = read(config.writeApproval);
+    return value === "off" || value === "always" || value === "once-per-window" ? value : "once-per-window";
+}
+/** Live A11 subagent extraction policy (default keep). */
+export function subagentExtractionMode(config) {
+    return read(config.subagentExtraction) === "skip" ? "skip" : "keep";
+}
+/** Live B5 retrieval backend (default lexical). A malformed/stale value falls
+ *  back to the reference backend instead of failing every search. */
+export function searchBackendMode(config) {
+    return read(config.searchBackend) === "fts5" ? "fts5" : "lexical";
 }
 /** Non-empty trimmed half of the worker route. */
 function routeHalf(value) {

@@ -29,6 +29,8 @@ import type { Context, Volatile } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import type {} from "@deepseek-ai/dsh-settings";
 
+import type { SearchBackendKind } from "../core/search-backend.js";
+
 import { normalizeWorkspaceOverrides, type WorkspaceOverrides } from "./workspace-policy.js";
 
 /** Settings namespace: the profile entry id carried by this package's patch. */
@@ -47,7 +49,23 @@ export interface MemcurioSettings {
   storeRetentionDays: number;
   /** How long a quarantined store stays restorable before it is purged. */
   storeTrashDays: number;
+  /** A10 write-approval cadence (rendered by the settings panel, review R2-6). */
+  writeApproval: WriteApprovalMode;
+  /** A11 subagent extraction policy (rendered by the settings panel). */
+  subagentExtraction: SubagentExtractionMode;
+  /** B5 retrieval backend: `lexical` is the reference full-scan path (the
+   *  default), `fts5` answers from the derived token index. */
+  searchBackend: SearchBackendMode;
 }
+
+/** B5 retrieval backend selection; the CLI/MCP tools stay on `lexical` unless
+ *  the operator opts into the index. */
+export type SearchBackendMode = SearchBackendKind;
+
+/** A10 write-approval cadence for memory notes. */
+export type WriteApprovalMode = "off" | "once-per-window" | "always";
+/** A11 extraction policy for subagent sessions. */
+export type SubagentExtractionMode = "keep" | "skip";
 
 /** Plugin entry config. The Loader hands `apply` a resolved object whose
  *  editable fields are stable `Volatile` references (a settings write is
@@ -80,6 +98,23 @@ export interface Config {
   storeEmptyStoreHours?: number;
   /** Steady-state sweep cadence in ms (profile level; tests and tuning). */
   storeSweepIntervalMs?: number;
+  /** How often the plugin may ask the host for a memory-WRITE approval (A10):
+   *  - `off` — never ask; additive remember writes proceed with a self-audit,
+   *    destructive forget/update writes fail closed;
+   *  - `once-per-window` (default) — ask at most once per context window and
+   *    reuse the answer for that window (host audit stays 1/window);
+   *  - `always` — ask on every write: remember asks but additive denial still
+   *    fails the call, destructive asks every time. */
+  writeApproval?: Volatile<WriteApprovalMode> | WriteApprovalMode;
+  /** A11: whether a subagent session's conversation is fed to Phase-1
+   *  extraction. Default `keep` (same behavior as a top-level session); `skip`
+   *  stops collecting message/tool evidence for child sessions so their turns
+   *  never become rollout summaries. Static injection and the memory tools are
+   *  unaffected. */
+  subagentExtraction?: Volatile<SubagentExtractionMode> | SubagentExtractionMode;
+  /** B5 retrieval backend. Volatile like the other behavior switches: a
+   *  committed settings write applies to the next search without a remount. */
+  searchBackend?: Volatile<SearchBackendMode> | SearchBackendMode;
 }
 
 const entrySchema = Schema.object({
@@ -99,6 +134,14 @@ const entrySchema = Schema.object({
   storeSweepIntervalMs: Schema.number().step(1).min(1_000).max(3_600_000).default(300_000),
   defaultWorkspaceEnabled: Schema.boolean().default(true).volatile(),
   workspaceOverrides: Schema.dict(Schema.object({ enabled: Schema.boolean() })).default({}).volatile(),
+  // A10: write-approval cadence; A11: subagent extraction policy. Both are
+  // live-editable (volatile) and rendered by the settings panel in the
+  // advanced zone, staged in the same atomic Save plan as the other fields
+  // (review R2-6: they were schema-only and therefore uneditable).
+  writeApproval: Schema.union(["off", "once-per-window", "always"] as const).default("once-per-window").volatile(),
+  subagentExtraction: Schema.union(["keep", "skip"] as const).default("keep").volatile(),
+  // B5: retrieval backend; default lexical keeps the reference behavior.
+  searchBackend: Schema.union(["lexical", "fts5"] as const).default("lexical").volatile(),
 });
 
 /** The one settings schema: the Loader validates every write with it and the
@@ -157,7 +200,29 @@ export function settingsView(config: Config): MemcurioSettings {
     ...(model === undefined ? {} : { model }),
     storeRetentionDays: read(config.storeRetentionDays) ?? 0.5,
     storeTrashDays: read(config.storeTrashDays) ?? 7,
+    // R2-6: the panel edits these two, so the view must expose them (defaults
+    // mirror the schema; a malformed value falls back instead of leaking).
+    writeApproval: writeApprovalMode(config),
+    subagentExtraction: subagentExtractionMode(config),
+    searchBackend: searchBackendMode(config),
   };
+}
+
+/** Live A10 write-approval cadence (default once-per-window). */
+export function writeApprovalMode(config: Config): WriteApprovalMode {
+  const value = read(config.writeApproval);
+  return value === "off" || value === "always" || value === "once-per-window" ? value : "once-per-window";
+}
+
+/** Live A11 subagent extraction policy (default keep). */
+export function subagentExtractionMode(config: Config): SubagentExtractionMode {
+  return read(config.subagentExtraction) === "skip" ? "skip" : "keep";
+}
+
+/** Live B5 retrieval backend (default lexical). A malformed/stale value falls
+ *  back to the reference backend instead of failing every search. */
+export function searchBackendMode(config: Config): SearchBackendMode {
+  return read(config.searchBackend) === "fts5" ? "fts5" : "lexical";
 }
 
 /** Non-empty trimmed half of the worker route. */

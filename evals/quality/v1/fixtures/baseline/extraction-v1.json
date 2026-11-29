@@ -1,0 +1,269 @@
+{
+  "schemaVersion": 1,
+  "suite": "extraction-v1",
+  "runner": {
+    "name": "memcurio-eval-retrieval",
+    "version": 1,
+    "topK": 5
+  },
+  "fixtures": [
+    {
+      "path": "evals/quality/v1/gold/extraction-v1.jsonl",
+      "sha256": "736247e44f3d1976d785e23461d422738ba8137e8f1fc9f33d8ae17d75e5fe18",
+      "units": 40
+    }
+  ],
+  "metrics": {
+    "extractionPrecision": 0.65,
+    "falseMemoryRate": 0.15,
+    "unsupportedRate": 0.2
+  },
+  "units": {
+    "x01-deploy-rollback/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x01-deploy-rollback/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x01-deploy-rollback/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x01-deploy-rollback/f4": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x02-search-benchmark/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x02-search-benchmark/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x02-search-benchmark/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x03-release-cut/f1": {
+      "__split": 1,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x03-release-cut/f2": {
+      "__split": 1,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x03-release-cut/f3": {
+      "__split": 1,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x04-node-sqlite/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x04-node-sqlite/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x04-node-sqlite/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x04-node-sqlite/f4": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x05-compaction-budget/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x05-compaction-budget/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x05-compaction-budget/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x06-client-panels/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x06-client-panels/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x06-client-panels/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x07-credential-rotation/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x07-credential-rotation/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x07-credential-rotation/f3": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x07-credential-rotation/f4": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x08-billing-migration/f1": {
+      "__split": 1,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x08-billing-migration/f2": {
+      "__split": 1,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x08-billing-migration/f3": {
+      "__split": 1,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x09-docs-map/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x09-docs-map/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x09-docs-map/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x10-sqlite-busy-retry/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x10-sqlite-busy-retry/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x10-sqlite-busy-retry/f3": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x10-sqlite-busy-retry/f4": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    },
+    "x11-plugin-install-sandbox/f1": {
+      "__split": 1,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x11-plugin-install-sandbox/f2": {
+      "__split": 1,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x11-plugin-install-sandbox/f3": {
+      "__split": 1,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 1,
+      "unsupportedRate": 0
+    },
+    "x12-windows-install/f1": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x12-windows-install/f2": {
+      "__split": 0,
+      "extractionPrecision": 1,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 0
+    },
+    "x12-windows-install/f3": {
+      "__split": 0,
+      "extractionPrecision": 0,
+      "falseMemoryRate": 0,
+      "unsupportedRate": 1
+    }
+  },
+  "provenance": null,
+  "source": {
+    "gitHead": "8c06a570fb8d87669e059272173d6d1285cecd9a",
+    "dirtyPaths": 12,
+    "note": "recorded with 12 in-flight path(s) under src/scripts/client; regenerate after those merges land"
+  }
+}
