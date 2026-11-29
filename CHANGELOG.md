@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.15] - 2026-11-29
+
 ### Added
 
 - **Crash recovery and a degraded read face.** Every Phase-2 commit now parks its after-side in a generation manifest v2 authenticated by `(id, seq, owner)`, and the next entry point (adoption, sweep, consolidation) forwards the generation the database committed or rolls an uncommitted one back. A store that still needs recovery writes `state/recovery_pending.json` and every read path degrades instead of serving half-applied content (`memory_context`/injection empty, `memory_search` empty but flagged `degraded`, `memory_list` names-only with `degraded: true`, `memory_read` placeholder, `memory_cite` counts nothing). The same degradation now covers a store that cannot be **opened** at all (unreadable/mislaid layout, a directory or non-SQLite bytes at `index.sqlite`, a symlinked/fenced `state/`): search returns an empty `degraded` answer plus a sanitized `reason`, list an empty page, read a withheld placeholder, context an empty shape, cite counts nothing, and `memory_status` keeps its full shape with `store.degraded`/`reason` (the reason is an error/SQLite result class, never a store path); write faces still fail closed. Hand-edit conflicts are parked under `state/conflicts/` and converge through `memcurio-restore.ts conflicts list|resolve --resolution rollback-to-before|accept-current` (or `api.integrationResolveConflict`); the direction is decided by the database marker, and operator bytes are never overwritten. There is no clear-only convergence export left (`clearRecoveryConflict` was removed from the `api.ts` surface) because deleting a bundle does not roll anything back.
