@@ -54,6 +54,11 @@ export const SEARCH_INDEX_META_KEY = "memory_fts_meta";
  *  is only reusable when the meta was written by THIS version. 0 is a legacy
  *  index from before the field existed (rebuilt on first use). */
 export const SEARCH_INDEX_FORMAT = 1;
+
+/** Bound on the rebuild transaction's write-lock wait. The build itself has a
+ *  2s wall budget; a lock held by another writer must fail into the lexical
+ *  fallback quickly instead of spending the 20s write budget per retry. */
+const SEARCH_INDEX_BUILD_LOCK_BUSY_TIMEOUT_MS = 250;
 /** Byte/line ceilings for one build: the same order of magnitude as the
  *  per-call lexical scan budget, so one build can never scan the whole corpus. */
 export const SEARCH_INDEX_BUDGET_BYTES = 32 * 1024 * 1024;
@@ -491,6 +496,11 @@ function ensureWithIndex(index: Index, root: string, options: SearchIndexOptions
   };
   let rebuilt = false;
   let result = meta;
+  // The rebuild transaction is a bounded, derived-index side effect. It must
+  // not inherit the 20s write budget: another process holding the write lock
+  // would block this synchronous call for ~80-100s (BEGIN retry × full
+  // busy_timeout). A short bounded wait lets the existing failure path fall
+  // back to lexical and audit `search.backend_fallback` (review r15 P1-1).
   index.withTransaction(() => {
     // Another process may have completed the same revision while this build was
     // reading files. Its transaction is committed, so its rows are consistent
@@ -519,7 +529,7 @@ function ensureWithIndex(index: Index, root: string, options: SearchIndexOptions
     index.metaSet(SEARCH_INDEX_BUILD_ABORTED_KEY, "");
     rebuilt = true;
     result = meta;
-  });
+  }, { busyTimeoutMs: SEARCH_INDEX_BUILD_LOCK_BUSY_TIMEOUT_MS });
   if (rebuilt && gathered.skipped.length > 0) {
     try {
       index.audit(

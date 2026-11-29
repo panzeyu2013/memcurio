@@ -3,7 +3,7 @@ import { chmodSync, readFileSync, statSync, statfsSync, unlinkSync, writeFileSyn
 import { dirname, relative } from "node:path";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "./artifacts.js";
 import { MIGRATION_LOCK_REL, migrationLockPath, migrationSnapshotPath, pruneMigrationSnapshots } from "./paths.js";
-import { isSqliteBusyError, openDb, openDbSync, runWithSqliteBusyRetry } from "./sqlite.js";
+import { WRITE_BUSY_TIMEOUT_MS, isSqliteBusyError, openDb, openDbSync, runWithSqliteBusyRetry } from "./sqlite.js";
 import { HOSTS } from "./events.js";
 import { redactSecrets } from "./sanitize.js";
 /** Flatten line/column control characters into a space. redactSecrets leaves
@@ -303,13 +303,13 @@ export class Index {
      *  writer is retried a few times: under process-scheduling pressure a lock
      *  holder can be suspended past SQLite's busy_timeout, and the retry absorbs
      *  that transient instead of failing the whole command. */
-    withTransaction(work) {
+    withTransaction(work, options = {}) {
         if (this.inTxn) {
             throw new Error("nested withTransaction is not supported");
         }
         this.inTxn = true;
         try {
-            this.execWithBusyRetry(work);
+            this.execWithBusyRetry(work, options.busyTimeoutMs);
         }
         finally {
             this.inTxn = false;
@@ -320,51 +320,70 @@ export class Index {
      *  contention is rolled back and re-run, so the work closure must be
      *  transaction-idempotent — every caller here only issues SQLite statements).
      *  Non-busy failures are never retried. */
-    execWithBusyRetry(work) {
-        for (let attempt = 0;; attempt++) {
-            try {
-                this.driver.exec("BEGIN IMMEDIATE");
-            }
-            catch (err) {
-                const wait = busyRetryWaitMs(attempt);
-                if (!isSqliteBusyError(err) || wait === null) {
-                    throw err;
-                }
-                sleep(wait);
-                continue;
-            }
-            let busy = false;
-            let busyErr;
-            try {
-                work();
-                this.driver.exec("COMMIT");
-            }
-            catch (err) {
+    execWithBusyRetry(work, busyTimeoutMs) {
+        // A caller with a bounded budget (the derived FTS index rebuild) must not
+        // inherit the 20s write budget: a lock held by another process would block
+        // the host event loop for ~82-102s while the BEGIN retry spends the full
+        // budget on every attempt. Shrink the pragma for this one transaction and
+        // do NOT retry a busy BEGIN — the caller falls back to lexical with an
+        // audit row instead.
+        const bounded = busyTimeoutMs !== undefined;
+        if (bounded)
+            this.driver.exec(`PRAGMA busy_timeout = ${String(busyTimeoutMs)}`);
+        try {
+            for (let attempt = 0;; attempt++) {
                 try {
-                    this.driver.exec("ROLLBACK");
+                    this.driver.exec("BEGIN IMMEDIATE");
                 }
-                catch {
-                    void 0;
+                catch (err) {
+                    if (bounded)
+                        throw err;
+                    const wait = busyRetryWaitMs(attempt);
+                    if (!isSqliteBusyError(err) || wait === null) {
+                        throw err;
+                    }
+                    sleep(wait);
+                    continue;
                 }
-                if (isSqliteBusyError(err)) {
-                    busy = true;
-                    busyErr = err;
+                let busy = false;
+                let busyErr;
+                try {
+                    work();
+                    this.driver.exec("COMMIT");
                 }
-                else {
-                    throw err;
+                catch (err) {
+                    try {
+                        this.driver.exec("ROLLBACK");
+                    }
+                    catch {
+                        void 0;
+                    }
+                    if (isSqliteBusyError(err)) {
+                        busy = true;
+                        busyErr = err;
+                    }
+                    else {
+                        throw err;
+                    }
                 }
+                if (busy) {
+                    if (bounded)
+                        throw new Error("database is locked", { cause: busyErr });
+                    const wait = busyRetryWaitMs(attempt);
+                    if (wait === null) {
+                        // Keep the original busy error: it carries the sqlite context the
+                        // caller needs to distinguish contention from corruption.
+                        throw new Error("database is locked", { cause: busyErr });
+                    }
+                    sleep(wait);
+                    continue;
+                }
+                return;
             }
-            if (busy) {
-                const wait = busyRetryWaitMs(attempt);
-                if (wait === null) {
-                    // Keep the original busy error: it carries the sqlite context the
-                    // caller needs to distinguish contention from corruption.
-                    throw new Error("database is locked", { cause: busyErr });
-                }
-                sleep(wait);
-                continue;
-            }
-            return;
+        }
+        finally {
+            if (bounded)
+                this.driver.exec(`PRAGMA busy_timeout = ${String(WRITE_BUSY_TIMEOUT_MS)}`);
         }
     }
     // ---------------------------------------------------------------- stage1
@@ -1371,19 +1390,31 @@ export class Index {
         return released;
     }
     // ---------------------------------------------------------------- audit
-    audit(action, ns, detail) {
+    audit(action, ns, detail, options = {}) {
         const safeAction = stripLineControls(redactSecrets(action).text).slice(0, 200);
         const safeNs = stripLineControls(redactSecrets(ns).text).slice(0, 500);
         const safeDetail = stripLineControls(redactSecrets(detail).text).slice(0, 4000);
-        this.driver.run("INSERT INTO audit(ts, action, ns, detail) VALUES (?,?,?,?)", [
-            new Date().toISOString(),
-            safeAction,
-            safeNs,
-            safeDetail,
-        ]);
-        const rowid = this.driver.get("SELECT last_insert_rowid() AS id")?.id ?? 0;
-        if (rowid > 0 && rowid % 256 === 0) {
-            this.auditPrune();
+        // A fail-soft diagnostic write (the derived-index fallback) must not wait
+        // out the 20s write budget while another process holds the lock: the audit
+        // is best-effort, the search has already degraded.
+        const bounded = options.busyTimeoutMs !== undefined;
+        if (bounded)
+            this.driver.exec(`PRAGMA busy_timeout = ${String(options.busyTimeoutMs)}`);
+        try {
+            this.driver.run("INSERT INTO audit(ts, action, ns, detail) VALUES (?,?,?,?)", [
+                new Date().toISOString(),
+                safeAction,
+                safeNs,
+                safeDetail,
+            ]);
+            const rowid = this.driver.get("SELECT last_insert_rowid() AS id")?.id ?? 0;
+            if (rowid > 0 && rowid % 256 === 0) {
+                this.auditPrune();
+            }
+        }
+        finally {
+            if (bounded)
+                this.driver.exec(`PRAGMA busy_timeout = ${String(WRITE_BUSY_TIMEOUT_MS)}`);
         }
     }
     auditRecent(limit = 20) {

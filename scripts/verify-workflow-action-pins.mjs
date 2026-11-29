@@ -109,8 +109,8 @@ if (refuseStep === undefined) {
   if (!/gh release view/.test(refuseStep) || !/gh release delete/.test(refuseStep) || !/exit 1/.test(refuseStep)) {
     fail("release.yml: the refuse step no longer inspects the release and fails closed");
   }
-  if (!/if:.*inputs\.dry_run/.test(refuseStep)) {
-    fail("release.yml: the refuse step must be skipped on dry runs (if: ... inputs.dry_run)");
+  if (!/if:.*github\.event_name == 'push'/.test(refuseStep)) {
+    fail("release.yml: the refuse step must be tag-push-only (if: github.event_name == 'push')");
   }
   if (!/release not found/i.test(refuseStep)) {
     fail(
@@ -122,8 +122,28 @@ if (refuseStep === undefined) {
   }
 }
 const createStep = stepBlock(releaseYaml, "Create GitHub Release");
-if (createStep === undefined || !/if:.*inputs\.dry_run/.test(createStep)) {
-  fail("release.yml: the Create GitHub Release step must be skipped on dry runs");
+if (createStep === undefined) {
+  fail("release.yml: missing the Create GitHub Release step");
+} else {
+  if (!/if:.*github\.event_name == 'push'/.test(createStep)) {
+    fail("release.yml: release creation must be tag-push-only (if: github.event_name == 'push')");
+  }
+  if (!/tag_name:\s*\$\{\{ github\.ref_name \}\}/.test(createStep)) {
+    fail("release.yml: the release must name the pushed tag (tag_name: github.ref_name), not a version string");
+  }
+  if (!/prerelease:/.test(createStep)) {
+    fail("release.yml: hyphenated versions must publish as GitHub prereleases (prerelease:)");
+  }
+}
+const provenanceStep = stepBlock(releaseYaml, "Verify tag provenance");
+const greenStep = stepBlock(releaseYaml, "Require a green CI run on main");
+if (provenanceStep === undefined || greenStep === undefined) {
+  fail("release.yml: missing the tag-provenance / green-CI precondition steps");
+} else if (mutationStep !== null && (provenanceStep.index > mutationStep.index || greenStep.index > mutationStep.index)) {
+  fail("release.yml: tag provenance and green-CI checks must run before the Release mutation");
+}
+if (!/^\s*bun run test\s*$/m.test(releaseYaml)) {
+  fail("release.yml: the gate must run the parallel suite (bun run test) as well as test:coverage");
 }
 if (!/node scripts\/release-notes\.mjs/.test(releaseYaml)) {
   fail("release.yml: release notes must be composed by scripts/release-notes.mjs");

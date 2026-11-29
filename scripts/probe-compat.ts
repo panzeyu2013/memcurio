@@ -404,22 +404,38 @@ async function probeVersion(options: Options): Promise<void> {
     // handler's own contract: the forbidden body, the HEAD method guard, and a
     // VALID plugin token reaching the snapshot dispatcher (unknown session ->
     // 404 unknown-session).
+    //
+    // These requests deliberately carry NO host session cookie. The plugin
+    // registers the route with `auth: "anonymous"` precisely so the host's
+    // admission layer (DSH >= 0.2.3-alpha.2 defaults WebRoute.auth to
+    // `required`) cannot answer 401/503 before the plugin's own token/origin
+    // gate. A 401 or 503 here means the host intercepts the route and the
+    // plugin's auth contract is broken — not that this probe forgot a cookie.
     const uiToken = /__MEMCURIO_UI__[^\n]{0,200}?"token":"([0-9a-f]{16,})"/.exec(html)?.[1];
     assert(uiToken !== undefined, "index.html carries no __MEMCURIO_UI__ token");
     const forbiddenBody = join(options.work, "forbidden.json");
-    const forbidden = http(port, "/memcurio/snapshot?session=probe", ["-c", jar, "-b", jar, "-H", "x-memcurio-token: bogus"], forbiddenBody);
-    assert(forbidden === "403", `/memcurio/snapshot answered ${forbidden}, expected 403 (token rejected)`);
+    const forbidden = http(port, "/memcurio/snapshot?session=probe", ["-H", "x-memcurio-token: bogus"], forbiddenBody);
+    assert(
+      forbidden === "403",
+      `/memcurio/snapshot answered ${forbidden}, expected 403 (plugin token gate; 401/503 means the host admission layer intercepted the route)`,
+    );
     assert(readFileSync(forbiddenBody, "utf8").includes("forbidden"), "403 body is not the plugin's forbidden response");
-    const head = http(port, "/memcurio/snapshot", ["-c", jar, "-b", jar, "-I"]);
-    assert(head === "405", `HEAD /memcurio/snapshot answered ${head}, expected 405 (the plugin handler's method guard)`);
+    const head = http(port, "/memcurio/snapshot", ["-I"]);
+    assert(
+      head === "405",
+      `HEAD /memcurio/snapshot answered ${head}, expected 405 (the plugin handler's method guard; 401/503 means the host intercepted)`,
+    );
     const snapshotBody = join(options.work, "snapshot.json");
-    const snapshot = http(port, "/memcurio/snapshot?session=probe", ["-c", jar, "-b", jar, "-H", `x-memcurio-token: ${uiToken}`], snapshotBody);
-    assert(snapshot === "404", `valid-token snapshot answered ${snapshot}, expected 404 (unknown-session)`);
+    const snapshot = http(port, "/memcurio/snapshot?session=probe", ["-H", `x-memcurio-token: ${uiToken}`], snapshotBody);
+    assert(
+      snapshot === "404",
+      `valid-token snapshot answered ${snapshot}, expected 404 (unknown-session; 401/503 means the host intercepted)`,
+    );
     assert(readFileSync(snapshotBody, "utf8").includes("unknown-session"), "valid-token snapshot is not the unknown-session 404");
     // The workspace gate's metadata route is registered on every supported
     // host; an empty profile still answers with the inventory envelope.
     const workspacesBody = join(options.work, "workspaces.json");
-    const workspaces = http(port, "/memcurio/workspaces", ["-c", jar, "-b", jar, "-H", `x-memcurio-token: ${uiToken}`], workspacesBody);
+    const workspaces = http(port, "/memcurio/workspaces", ["-H", `x-memcurio-token: ${uiToken}`], workspacesBody);
     assert(workspaces === "200", `valid-token workspaces answered ${workspaces}, expected 200`);
     assert(readFileSync(workspacesBody, "utf8").includes('"workspaces"'), "workspaces body is not the inventory envelope");
 
@@ -432,8 +448,8 @@ async function probeVersion(options: Options): Promise<void> {
     assert(bundleStatus === "200", `client bundle answered ${bundleStatus}, expected 200`);
     assert(readFileSync(bundleFile, "utf8").includes("memory_cite"), "client bundle does not contain the memcurio client code");
 
-    const unknown = http(port, "/memcurio-nope", ["-c", jar, "-b", jar]);
-    assert(unknown === "404", `unknown route answered ${unknown}, expected 404`);
+    const unknown = http(port, "/memcurio-nope");
+    assert(unknown === "404", `unknown route answered ${unknown}, expected 404 (no host cookie needed)`);
     console.log(`   root=${root} forbidden=${forbidden} head=${head} snapshot=${snapshot} workspaces=${workspaces} bundle=${bundleStatus} unknown=${unknown}`);
   } finally {
     try {

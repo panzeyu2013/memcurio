@@ -299,6 +299,32 @@ describe("fts5 failure fallback", () => {
     expect(audits.length).toBeGreaterThan(0);
     expect(audits[0]?.detail ?? "").toContain("fts5 -> lexical");
   });
+
+  test("a rebuild fails fast under another writer's lock instead of blocking on the 20s budget", async () => {
+    writeWorkspaceText(dir, "MEMORY.md", "- locked-token fact\n");
+    await ensureSearchIndex(dir, { force: true });
+    // Change the file revision so the next fts5 search must attempt a rebuild.
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: lock\n\n- locked-token fact\n\n- second line\n");
+    const holder = await Index.create(indexDb(dir));
+    try {
+      holder.rawAll("BEGIN IMMEDIATE");
+      const started = Date.now();
+      const result = await searchMemory(dir, "locked-token", 10, { backend: "fts5" });
+      const elapsed = Date.now() - started;
+      // The rebuild is a derived-index side effect: it must fall back to
+      // lexical within the bounded lock wait (~250ms), never spend the 20s
+      // write budget per BEGIN retry.
+      expect(result.hits.length).toBeGreaterThan(0);
+      expect(elapsed).toBeLessThan(5_000);
+    } finally {
+      holder.rawAll("ROLLBACK");
+      holder.close();
+    }
+    // The fallback audit is best-effort and is attempted while the lock is
+    // still held (it must not stall 20s either); its absence here is the
+    // fail-soft path, not a silent success. The non-lock failure case above
+    // asserts the audit row itself.
+  });
 });
 
 /** R4F-1: the body is a derived cache, but the meta revision is not proof of

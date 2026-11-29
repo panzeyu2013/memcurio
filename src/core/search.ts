@@ -38,6 +38,11 @@ export interface MemoryHit {
 export const DEFAULT_SEARCH_TOP_K = 10;
 export const MAX_SEARCH_TOP_K = 50;
 
+/** Short busy budget for fail-soft search diagnostics (skip/fallback audit
+ *  rows). A held write lock must degrade the search, never stall it for the
+ *  20s write budget. */
+const SEARCH_AUDIT_BUSY_TIMEOUT_MS = 250;
+
 /** Clamp one top-K value into [1, MAX_SEARCH_TOP_K]; non-numbers fall back to
  *  the default. Never throws (A6 acceptance: topK out of range must clamp,
  *  not TypeError). */
@@ -365,7 +370,14 @@ async function auditSearchSkips(root: string, skipped: readonly string[]): Promi
   try {
     const idx = await Index.create(indexDb(root));
     try {
-      idx.audit("warn.search_skip", "-", `skipped ${String(skipped.length)} file(s): ${skipped.slice(0, 5).join(", ")}`);
+      // Fail-soft diagnostic: never spend the 20s write budget on a lock held
+      // by another process (the search has already degraded).
+      idx.audit(
+        "warn.search_skip",
+        "-",
+        `skipped ${String(skipped.length)} file(s): ${skipped.slice(0, 5).join(", ")}`,
+        { busyTimeoutMs: SEARCH_AUDIT_BUSY_TIMEOUT_MS },
+      );
     } finally {
       idx.close();
     }
@@ -381,7 +393,11 @@ async function auditSearchFallback(root: string, attempted: string, reason: stri
   try {
     const idx = await Index.create(indexDb(root));
     try {
-      idx.audit("search.backend_fallback", "-", `${attempted} -> lexical: ${reason}`.slice(0, 500));
+      // The fts5 rebuild failed (often on a held write lock): the fallback
+      // audit must not wait out the 20s write budget on top of it.
+      idx.audit("search.backend_fallback", "-", `${attempted} -> lexical: ${reason}`.slice(0, 500), {
+        busyTimeoutMs: SEARCH_AUDIT_BUSY_TIMEOUT_MS,
+      });
     } finally {
       idx.close();
     }

@@ -740,7 +740,7 @@ describe("security ledger head checkpoint (tail-loss detection)", () => {
     expect(evidence[0]?.detail).toContain("not a safe state path");
   });
 
-  test("head deletion is reported and the next append recreates it", () => {
+  test("head deletion is reported and the next append records the loss before recreating it", () => {
     recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
     recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
     // Cache the summary first: deleting the head must still invalidate it.
@@ -759,12 +759,41 @@ describe("security ledger head checkpoint (tail-loss detection)", () => {
     expect(securityLedgerSummary(root)).toMatchObject({ chainOk: true, checkpointOk: false });
 
     recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "three" });
-    expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
+    // The mismatch is appended FIRST (seq 3), then the caller's event (seq 4):
+    // a non-empty ledger whose head vanished is never re-baselined silently,
+    // or deleting state/security-head.json + trimming the newest lines would
+    // launder the loss into a healthy checkpoint (review P1-1).
+    const evidence = listSecurityEvents(root, { action: "security.head_mismatch" });
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0]?.detail).toContain("reason=head-missing");
+    expect(evidence[0]?.detail).toContain("actual=seq=2 count=2");
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
     expect(verifySecurityLedger(root).checkpoint.ok).toBe(true);
     expect(securityLedgerSummary(root).checkpointOk).toBe(true);
-    // An absent head cannot be told apart from an R4 store's first append under
-    // this version, so it is the one non-crash case re-baselined silently.
-    expect(listSecurityEvents(root, { action: "security.head_mismatch" })).toHaveLength(0);
+  });
+
+  test("deleting the head and trimming the newest line cannot be laundered by the next append (review P1-1)", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "three" });
+    unlinkSync(headPath());
+    // Drop the newest event line (the one that mentions "three") while the
+    // head is absent: without the mismatch evidence the surviving chain still
+    // links, so verify alone would only report head-missing until the append.
+    const ledgerText = readFileSync(ledgerFile(), "utf8");
+    const lines = ledgerText.split("\n");
+    const kept = lines.filter((line) => !line.includes('"three"'));
+    expect(kept.length).toBe(lines.length - 1);
+    writeFileSync(ledgerFile(), kept.join("\n"));
+
+    recordSecurityEvent(root, { action: "notes.compacted", ns: "remember", detail: "four" });
+    const evidence = listSecurityEvents(root, { action: "security.head_mismatch" });
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0]?.detail).toContain("reason=head-missing");
+    expect(evidence[0]?.detail).toContain("actual=seq=2 count=2");
+    // surviving 2 + mismatch + caller event
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+    expect(verifySecurityLedger(root).checkpoint.ok).toBe(true);
   });
 
   test("a head-behind checkpoint (crash window) is detected and healed by the next append", () => {

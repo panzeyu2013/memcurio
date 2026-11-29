@@ -290,6 +290,22 @@ describe("eval-retrieval harness", () => {
     expect(Object.keys(asRecord(document.metrics, "metrics")).length).toBeGreaterThan(0);
   });
 
+  test("the committed v2 baselines were blessed on a clean src/scripts/client tree", () => {
+    // A baseline recorded while src/scripts/client carried in-flight edits
+    // makes the first nightly after those edits land report every behavior
+    // change as a regression. The source stamp is informational at runtime,
+    // but the committed fixture must be clean.
+    const repoRoot = join(import.meta.dir, "..");
+    for (const name of ["retrieval-v2", "extraction-v2"]) {
+      const document = asRecord(
+        JSON.parse(readFileSync(join(repoRoot, "evals", "quality", "v2", "fixtures", "baseline", `${name}.json`), "utf8")) as unknown,
+        "baseline",
+      );
+      const source = asRecord(document.source, "source");
+      expect(source.dirtyPaths, `${name}.json was blessed on a dirty tree; regenerate with --update-baseline`).toBe(0);
+    }
+  });
+
   test("an explicit --backend lexical run is indistinguishable from the default run", () => {
     if (report === null) throw new Error("harness did not pass");
     const lexicalDir = join(temp.root("memcurio-eval-lexical-v1-"), "report");

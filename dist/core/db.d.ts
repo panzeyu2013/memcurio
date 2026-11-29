@@ -137,7 +137,9 @@ export declare class Index {
      *  writer is retried a few times: under process-scheduling pressure a lock
      *  holder can be suspended past SQLite's busy_timeout, and the retry absorbs
      *  that transient instead of failing the whole command. */
-    withTransaction(work: () => void): void;
+    withTransaction(work: () => void, options?: {
+        busyTimeoutMs?: number;
+    }): void;
     /** BEGIN IMMEDIATE + work + COMMIT, retrying the whole transaction while the
      *  database reports a busy writer (a busy COMMIT under WAL checkpoint
      *  contention is rolled back and re-run, so the work closure must be
@@ -485,7 +487,9 @@ export declare class Index {
      *  another process may be consolidating this store right now. */
     consolidationLeaseActive(leaseKey: string, now?: string): boolean;
     consolidationRelease(leaseKey: string, owner: string): boolean;
-    audit(action: string, ns: string, detail: string): void;
+    audit(action: string, ns: string, detail: string, options?: {
+        busyTimeoutMs?: number;
+    }): void;
     auditRecent(limit?: number): SqlRow[];
     auditCount(): number;
     /** Keep diagnostics useful without allowing unattended hook traffic to grow

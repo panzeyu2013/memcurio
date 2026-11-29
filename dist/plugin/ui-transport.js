@@ -1,9 +1,13 @@
 /**
  * Same-origin browser transport for the memory visibility surfaces (G5/G6).
  *
- * The DSH web server registers named routes for any plugin and, by explicit
- * contract, owns no authentication or origin policy of its own — so this
- * module carries its own:
+ * Named plugin routes carry the host's auth policy. Older hosts (<= 0.2.2)
+ * have no admission layer and pass every route straight to the handler; since
+ * DSH 0.2.3-alpha.2 `WebRoute.auth` defaults to `required`, so the host would
+ * answer 401 (no session peer) or 503 (no authorize listener) BEFORE this
+ * handler runs. The route therefore registers `auth: "anonymous"` — the host
+ * must not gate it, because this module carries its own authentication and
+ * origin policy:
  *
  * - GET only (HEAD is rejected on both routes);
  * - a non-loopback peer is refused (the shipped Web composition binds
@@ -393,7 +397,7 @@ export function installUiTransport(ctx, options) {
             if (webServer === undefined)
                 return undefined;
             const cleanups = [];
-            cleanups.push(webServer.register({ kind: "prefix", path: UI_BASE_PATH, handler: handle }));
+            cleanups.push(webServer.register({ kind: "prefix", path: UI_BASE_PATH, handler: handle, auth: "anonymous" }));
             options.bridge.attachSink({ deliver: (deltas, root) => transport.deliver(deltas, root) });
             cleanups.push(() => options.bridge.detachSink());
             const keepalive = setInterval(sweep, KEEPALIVE_MS);

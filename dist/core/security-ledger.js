@@ -847,14 +847,17 @@ export function recordSecurityEvent(root, input) {
         const comparison = compareHeadCheckpoint(priorHead, actualClaim, hashAtCheckpointSeq);
         // ONLY provable crash artifacts may be re-baselined without leaving
         // evidence: the ledger is ahead of its checkpoint (head-behind), or the
-        // store has no checkpoint at all (an R4 store's first append under this
-        // version / a deleted head). Every other disagreement — deleted month file,
-        // trimmed or rewritten tail, corrupt head, tampered count — is recorded as
-        // `security.head_mismatch` first, so one ordinary append can never launder
-        // tampering into a healthy checkpoint (review P1-1).
+        // store has an empty ledger with no checkpoint yet (an R4 store's first
+        // append under this version, or a never-written store). A MISSING HEAD ON
+        // A NON-EMPTY LEDGER is not a crash artifact — deleting the checkpoint and
+        // trimming the newest lines must not be laundered by the next ordinary
+        // append — so it is recorded as `security.head_mismatch` first (with the
+        // surviving seq/count). Every other disagreement (deleted month file,
+        // trimmed/rewritten tail, corrupt head, tampered count) already did the
+        // same (review P1-1).
         const silentRebaseline = comparison.ok
             || comparison.reason === "head-behind"
-            || comparison.reason === "head-missing";
+            || (comparison.reason === "head-missing" && actualClaim.count === 0);
         const appends = [];
         let seq = actualClaim.seq;
         let prevHash = actualClaim.hash;

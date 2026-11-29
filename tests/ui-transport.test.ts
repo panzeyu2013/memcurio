@@ -29,6 +29,7 @@ interface Harness {
   transport: UiTransport;
   bridge: { sink: BridgeSinkLike | undefined };
   bootRows: () => unknown[];
+  registeredRoute: () => { kind?: string; path?: string; auth?: string } | undefined;
   close(): Promise<void>;
 }
 
@@ -82,8 +83,15 @@ async function startHarness(): Promise<Harness> {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const port = (server.address() as AddressInfo).port;
+  let registered: { kind?: string; path?: string; auth?: string } | undefined;
   const webServer = {
-    register(route: { handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> }) {
+    register(route: {
+      kind?: string;
+      path?: string;
+      auth?: string;
+      handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+    }) {
+      registered = route;
       handler = route.handler;
       return () => {
         handler = undefined;
@@ -126,6 +134,7 @@ async function startHarness(): Promise<Harness> {
     transport,
     bridge,
     bootRows: () => bootRows,
+    registeredRoute: () => registered,
     async close() {
       transport.dispose();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -139,6 +148,17 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await harness.close();
+});
+
+test("registers the route as anonymous so the host admission layer cannot intercept it", () => {
+  // DSH >= 0.2.3-alpha.2 defaults WebRoute.auth to "required" and answers
+  // 401/503 from its admission layer BEFORE the plugin handler. The plugin's
+  // own token/origin gate is the authentication, so the route must opt out.
+  expect(harness.registeredRoute()).toMatchObject({
+    kind: "prefix",
+    path: UI_BASE_PATH,
+    auth: "anonymous",
+  });
 });
 
 const authorized = (path: string, init: RequestInit = {}): Promise<Response> =>

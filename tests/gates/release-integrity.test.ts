@@ -179,13 +179,29 @@ const DETERMINISTIC_EVAL_COMMANDS = [
 ] as const;
 
 describe("release gate self-containment", () => {
-  test("the release gate enforces the coverage floor, not only the parallel suite", () => {
+  test("the release gate runs both the parallel suite and the coverage floor", () => {
     // release.yml states the gate must be self-contained: tag-triggered
-    // workflows race CI, so a red coverage job elsewhere cannot block a
-    // release. Running the parallel suite here would drop that floor.
+    // workflows race CI, so a red CI job elsewhere cannot block a release.
+    // CI runs the parallel suite AND the serial coverage suite (the parallel
+    // mode fails in ways the isolated run cannot see), so the release gate
+    // must not be weaker than CI.
     const gate = instructions(workflow("release.yml"));
     expect(gate).toContain("bun run test:coverage");
-    expect(gate).not.toMatch(PARALLEL_SUITE);
+    expect(gate).toMatch(PARALLEL_SUITE);
+  });
+
+  test("release creation is tag-push-only and the tag is proven at this commit", () => {
+    // A dispatch (or a moved tag) must never create a lightweight tag at a
+    // branch head and publish it. The workflow requires an annotated tag at
+    // GITHUB_SHA, a green main-branch CI run for that commit, and a
+    // tag-name from github.ref_name (never a version string that could
+    // disagree with the pushed tag).
+    const release = workflow("release.yml");
+    expect(release).toContain("Verify tag provenance");
+    expect(release).toContain("Require a green CI run on main");
+    expect(release).toContain("tag_name: " + "$" + "{{ github.ref_name }}");
+    const create = release.slice(release.indexOf("Create GitHub Release"));
+    expect(create).toContain("github.event_name == 'push'");
   });
 
   test("the release gate runs the same deterministic eval chain as ci", () => {

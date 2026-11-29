@@ -233,8 +233,13 @@ export function createUiTransportClient(options: UiTransportClientOptions): UiTr
     if (stopped) return;
     options.onError?.(error);
     const status = statusOf(error);
-    if (status === 403) {
-      // Bridge disabled: report offline and back off instead of hammering.
+    if (status === 403 || status === 401) {
+      // 403 = bridge disabled; 401 = the host's admission layer refused the
+      // request (DSH >= 0.2.3-alpha.2 answers 401 when no session peer is
+      // admitted, and 503 when no authorize listener exists). Neither heals by
+      // polling: report offline and back off instead of looping. The plugin
+      // registers the route with auth:"anonymous" so a browser normally never
+      // sees this; a 401 here means the host gate intercepted the route.
       stopPolling();
       options.onMode?.("off");
       scheduleRetry(offlineRetryMs);

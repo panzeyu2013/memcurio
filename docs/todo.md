@@ -22,7 +22,7 @@
 - [ ] **暂停态数据浏览/显式删除**：当前关闭态只给设置页元数据；工作台若要查看/导出暂停 store，需要显式只读模式与独立删除确认。
 - [ ] **PTC 同一步缓存窗口**：restrict 在 view 层生效，但同一步内先缓存 schema、后切换的窗口尚未实机覆盖。
 - [ ] **DSH lifecycle 覆盖**：resume、compaction、多 workspace 并发、DSH rc 升级兼容性的 smoke（并入 R1 的 E2E 脚本）。
-- [ ] **宿主矩阵全量扫**：peer 区间接受 0.2.2-rc.3 及此后到 `<0.3.0-0` 的所有版本，兼容矩阵目前取两条线（0.2.2-rc.5 稳定线 + 0.2.3-alpha.2）；rc.3/rc.4 与更早 rc/alpha 线可装但未 boot，需要时扩矩阵或按线抽样说明。
+- [ ] **宿主矩阵剩余版本**：peer 区间接受 0.2.2-rc.3 及此后到 `<0.3.0-0`；矩阵已覆盖 rc.3（peer floor）/ rc.5 / alpha.2，rc.4 与更早 rc/alpha 线可装但未 boot，需要时扩矩阵或按线抽样说明。
 - [ ] **非 web profile**：兼容矩阵只 boot `web`；headless/sdk/minimal 组合（无 webserver/settings）未进矩阵，插件在这些组合的理论路径见 `cordis.patch.yml` 的 inject。
 - [ ] **矩阵 Node 覆盖**：兼容矩阵固定 Node 24（0.2.2 宿主下限是 24.9，0.2.3-alpha 线要求 `^24.22.3 || >=26.13.1`）；插件自身 `engines >=22.13` 只由 test job 的 import smoke 覆盖，未做 Node 22 boot。
 - [ ] **矩阵布局保真度**：兼容矩阵用 bun 物化宿主管线（插件门禁仍走 pnpm），与用户 profile 的 pnpm-hoisted 布局不同；boot/route 只依赖 node 解析，但布局差异未单独覆盖。

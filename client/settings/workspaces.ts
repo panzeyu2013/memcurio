@@ -172,7 +172,7 @@ export function createWorkspaceInventoryClient(
         headers: { accept: "application/json", "x-memcurio-token": resolvedToken },
       });
       if (
-        response.status === 403 &&
+        (response.status === 403 || response.status === 401) &&
         chamberBasePath !== undefined &&
         options.token === undefined
       ) {

@@ -634,6 +634,42 @@ describe("transport session rebind + stream lifecycle (review regressions)", () 
       globalThis.fetch = original;
     }
   });
+
+  test("treats a host 401 admission refusal as offline instead of a polling loop", async () => {
+    // DSH >= 0.2.3-alpha.2 can answer 401 from its admission layer before the
+    // plugin handler. That is not a transient session race: polling would spin
+    // forever (and the transport's docstring promises it never 401-loops).
+    const original = globalThis.fetch;
+    const calls: string[] = [];
+    const modes: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calls.push(String(input));
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    try {
+      const client = createUiTransportClient({
+        basePath: "/memcurio",
+        token: "secret",
+        sessionId: () => "s1",
+        onSnapshot: () => undefined,
+        onDeltas: () => undefined,
+        onMode: (mode) => modes.push(mode),
+        retryMs: 5,
+        offlineRetryMs: 30_000,
+      });
+      client.start();
+      await waitFor(() => modes.includes("off"));
+      const afterFirst = calls.length;
+      await sleep(60);
+      expect(calls.length).toBe(afterFirst);
+      client.stop();
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
 });
 
 describe("host transport guard", () => {

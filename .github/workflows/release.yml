@@ -1,7 +1,12 @@
 name: Release
 
-# Tag-driven GitHub Release (tgz asset only) or manual dispatch (incl. a
-# dry-run mode). Modeled on the dsh-chamber-mcp release conventions:
+# Tag-push-driven GitHub Release (tgz asset only). A manual dispatch runs the
+# gate + notes + pack for validation and NEVER mutates a Release — release
+# creation is tag-push-only, matching the dsh-chamber-mcp conventions:
+# - the tag must be an annotated tag at this exact commit, and a completed CI
+#   run on `main` for the same commit must be green (push main, wait for CI,
+#   then tag — docs/operations.md); a tag-triggered CI run races this workflow
+#   and cannot prove anything here;
 # - the FULL validation chain runs inside this workflow BEFORE any Release
 #   mutation (tag-triggered workflows run in parallel with CI, so this gate
 #   must be self-contained);
@@ -30,10 +35,11 @@ name: Release
 #
 # Release prep (recommended by the notes gate): move the CHANGELOG
 # [Unreleased] content into `## [<version>] - <date>`, bump package.json,
-# then tag v<version> (or dispatch this workflow with `version: <version>`
-# and dry_run first). The gate falls back to a non-empty [Unreleased] when the
-# dated section is not in the tree yet, and warns when [Unreleased] would be
-# left behind.
+# push main, wait for CI green, dispatch this workflow with
+# `version: <version>` as a gate check, then create the ANNOTATED tag
+# v<version> and push it. The gate falls back to a non-empty [Unreleased] when
+# the dated section is not in the tree yet, and warns when [Unreleased] would
+# be left behind.
 
 on:
   push:
@@ -45,7 +51,7 @@ on:
         required: true
         type: string
       dry_run:
-        description: "Dry run (gate + notes only; do not create/update the GitHub Release)"
+        description: "Accepted for compatibility; a dispatch never mutates a Release (tag-push-only)"
         required: false
         default: false
         type: boolean
@@ -66,6 +72,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write # create the GitHub Release + attach assets
+      actions: read # require a green CI run on main for the tag commit
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -84,6 +91,54 @@ jobs:
         with:
           node-version: 22
 
+      - name: Tag/version sanity
+        run: |
+          pkg_ver=$(node -p "require('./package.json').version")
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag_ver="${{ inputs.version }}"
+          else
+            tag_ver="${GITHUB_REF_NAME#v}"
+          fi
+          test "$pkg_ver" = "$tag_ver" || {
+            echo "::error::package.json version $pkg_ver does not match requested v$tag_ver"
+            exit 1
+          }
+          echo "Releasing memcurio@$pkg_ver"
+          echo "PKG_VERSION=$pkg_ver" >> "$GITHUB_ENV"
+
+      # The tag is part of the release identity: a lightweight tag (softprops
+      # creates one on dispatch) or a tag moved to another commit must never
+      # publish. This runs before the gate and any mutation.
+      - name: Verify tag provenance (annotated tag at this commit)
+        if: ${{ github.event_name == 'push' }}
+        run: |
+          set -euo pipefail
+          tag="v${PKG_VERSION}"
+          type="$(git cat-file -t "$tag")" || { echo "::error::tag $tag is not present in the checkout"; exit 1; }
+          test "$type" = "tag" || { echo "::error::$tag is not an annotated tag (got $type)"; exit 1; }
+          commit="$(git rev-parse "$tag^{commit}")"
+          test "$commit" = "$GITHUB_SHA" || {
+            echo "::error::$tag points at $commit, not this run's commit $GITHUB_SHA; never move a pushed tag"
+            exit 1
+          }
+
+      # A tag may only publish a commit whose main-branch CI already finished
+      # green. The tag-triggered CI run is racing this workflow, so it cannot
+      # prove that by itself; push main, wait, then tag (operations.md).
+      - name: Require a green CI run on main for this tag commit
+        if: ${{ github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${GITHUB_SHA}&per_page=100" \
+            --jq '[.workflow_runs[] | select(.name == "CI" and .event == "push" and .head_branch == "main" and .conclusion == "success")] | length')
+          if [ "${ok:-0}" -lt 1 ]; then
+            echo "::error::no successful CI run on main for ${GITHUB_SHA}; push main and wait for CI green before tagging"
+            exit 1
+          fi
+          echo "CI on main is green for ${GITHUB_SHA}"
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
@@ -92,6 +147,10 @@ jobs:
           bun run build
           bun run typecheck
           bun run lint
+          # CI runs the parallel suite AND the serial coverage suite because the
+          # parallel mode fails in ways the isolated run cannot see. The release
+          # gate must not be weaker than CI: tag-triggered CI races this run.
+          bun run test
           bun run test:coverage
           # Same deterministic eval chain as ci.yml/nightly.yml (no model, no
           # network, no secrets): the v2 fixture privacy/provenance verify and
@@ -119,26 +178,12 @@ jobs:
       # before any GitHub-Release mutation. --clean keeps the runner's disk
       # flat between sequential probes; a failed probe keeps its work
       # directory for diagnosis.
-      - name: Compatibility matrix (latest supported host)
+      - name: Compatibility matrix (supported host lines)
         run: |
           npm install --global pnpm@11.21.0
           mkdir -p "$RUNNER_TEMP/bun-cache"
           bun scripts/probe-compat.ts --all --clean --cache "$RUNNER_TEMP/bun-cache"
 
-      - name: Tag/version sanity
-        run: |
-          pkg_ver=$(node -p "require('./package.json').version")
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            tag_ver="${{ inputs.version }}"
-          else
-            tag_ver="${GITHUB_REF_NAME#v}"
-          fi
-          test "$pkg_ver" = "$tag_ver" || {
-            echo "::error::package.json version $pkg_ver does not match requested v$tag_ver"
-            exit 1
-          }
-          echo "Releasing memcurio@$pkg_ver"
-          echo "PKG_VERSION=$pkg_ver" >> "$GITHUB_ENV"
 
       - name: Compose release notes from CHANGELOG
         run: node scripts/release-notes.mjs "$PKG_VERSION" --out .smoke/release-notes.md
@@ -154,7 +199,7 @@ jobs:
       # A published release for this version is a hard stop; only stale
       # drafts from an aborted run are deleted first.
       - name: Refuse re-publishing an existing release
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        if: ${{ github.event_name == 'push' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -199,12 +244,16 @@ jobs:
       #     NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       # ------------------------------------------------------------------
 
+      # Tag-push-only: a dispatch never creates a tag or a Release (softprops
+      # would otherwise create a lightweight tag on the dispatch ref). The tag
+      # already exists and was proven above.
       - name: Create GitHub Release with tgz asset
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+        if: ${{ github.event_name == 'push' }}
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
-          tag_name: v${{ env.PKG_VERSION }}
+          tag_name: ${{ github.ref_name }}
           name: memcurio v${{ env.PKG_VERSION }}
+          prerelease: ${{ contains(env.PKG_VERSION, '-') }}
           body_path: .smoke/release-notes.md
           files: |
             .smoke/release/*.tgz

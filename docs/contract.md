@@ -946,7 +946,7 @@ export async function searchMemory(root: string, query: string, topK: number, op
   // 全 workspace 按整行去重（重复行合成一个 hit + locators/files，单 hit locator 上限 50），同文件最多 3 个 hit；
   // 范围：MEMORY.md / memory_summary.md / rollout_summaries/*.md / skills/*（跳过 .baseline）+ 未应用 ad-hoc notes（pending 标记）；
   // 单次扫描三预算：UTF-8 字节 32MiB（`utf8ByteLength` 计费，CJK 不再按 UTF-16 length 少算）+ 行数 200k + 墙钟 2s；任一超限即停止后续文件、置 truncated（部分答案必须可见）；oversize/不可读文件跳过并审计 warn.search_skip；
-  // 命中行过 sanitizeForInjection（不安全 → blocked++，audit warn.promptware），返回前 re-redactSecrets；
+  // 命中行过 sanitizeForInjection（不安全 → blocked++，不返回；warn.promptware 由动态注入面在真正注入时审计，搜索路径只审计 warn.search_skip/backend_fallback），返回前 re-redactSecrets；
   // recovery pending → 返回空结果 + degraded:true 并审计（读面降级，不提供半应用内容，不计 usage）；
   // usage 只计模型实际收到的命中：MEMORY.md 行映射到其所属 Task Group 的 citation，rollout summary 计自身（trackUsage:false 给 UI 预览）。
 export async function registerMemoryUsage(root: string, rels: readonly string[],

@@ -101,6 +101,9 @@ jobs:
       matrix:
         dsh:
           # Keep in sync with SUPPORTED_HOSTS in scripts/compat-hosts.ts.
+          # rc.3 is the peer floor (and the local chamber host): a floor that
+          # is not booted is a support claim without a gate.
+          - 0.2.2-rc.3
           - 0.2.2-rc.5
           - 0.2.3-alpha.2
     steps:
