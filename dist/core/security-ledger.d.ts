@@ -127,6 +127,21 @@ export interface RepairSecurityLedgerHeadOptions {
      *  CLI's actor default). */
     actor?: string;
 }
+/** One tail this repair changed: how it changed and how many bytes it cost.
+ *  Kept on the result even when the following evidence append/head write fails,
+ *  because the ledger bytes are already different at that point and the CLI
+ *  must never report "nothing written" for it. */
+export interface SecurityLedgerTornTail {
+    /** Ledger file name (the `ns` of its `security.repaired` evidence event). */
+    ns: string;
+    /** Bytes removed from the ledger by this call (0 when only a "\n" was added). */
+    droppedBytes: number;
+    /** `newline`: the last line was a COMPLETE, chain-consistent event whose only
+     *  damage was the missing trailing "\n"; the newline was restored and the
+     *  event kept. `truncated`: the last line was an incomplete JSON crash
+     *  artifact, truncated back to the previous newline. */
+    action: "newline" | "truncated";
+}
 /** Result of {@link repairSecurityLedgerHead}. `before`/`after` are exactly the
  *  checkpoint comparison `verifySecurityLedger` reports, so an operator sees
  *  what the repair changed while the repair event keeps the claim itself. */
@@ -134,26 +149,39 @@ export interface SecurityLedgerHeadRepairResult {
     /** True when the chain verified and the head is consistent afterwards
      *  (already consistent, or rebuilt by this call). */
     ok: boolean;
-    /** True when a `security.repaired` event was appended and the head rebuilt. */
+    /** True when at least one `security.repaired` evidence event was appended
+     *  and the head rebuilt. */
     repaired: boolean;
-    /** True when a torn (not newline-terminated) tail was truncated and anchored
-     *  as `security.repaired` by this call before the head was rebuilt. Only the
-     *  crash artifact is truncated: a complete but invalid line is never treated
-     *  as a torn tail and is never truncated. */
+    /** True when this call changed a tail: restored the missing trailing newline
+     *  of a complete event, or truncated an incomplete crash artifact. There is
+     *  no torn-tail truncation without evidence here (a complete but invalid line
+     *  is never treated as a torn tail and is never truncated). */
     tornTailRepaired: boolean;
+    /** Every tail this call changed, in file order (empty when the ledger was
+     *  left byte-identical). Populated on FAILURE too, once a truncation/newline
+     *  restoration has happened: the evidence may then be unanchored but the
+     *  ledger is already different. */
+    tornTails: SecurityLedgerTornTail[];
     /** The checkpoint reason that was repaired (null when nothing needed it). */
     reason: SecurityLedgerCheckpointReason | null;
-    /** `verifySecurityLedger().checkpoint` BEFORE the repair. */
+    /** `verifySecurityLedger().checkpoint` BEFORE the repair: the ledger as it
+     *  was on disk (a COMPLETE tail event whose only damage is the missing
+     *  newline counts as part of the chain here; an incomplete crash artifact
+     *  does not). */
     before: SecurityLedgerCheckpoint;
-    /** `verifySecurityLedger().checkpoint` AFTER the repair; null when nothing
-     *  was written (head already consistent, or the repair was refused). */
+    /** `verifySecurityLedger().checkpoint` AFTER the repair; null when the head
+     *  was not rebuilt (idempotent no-op, refusal, or a failure before the head
+     *  write). A null `after` does NOT mean the ledger is unchanged: see
+     *  {@link tornTails}. */
     after: SecurityLedgerCheckpoint | null;
-    /** The appended `security.repaired` event, when one was written. */
+    /** The last appended `security.repaired` event, when at least one evidence
+     *  line was anchored (null means no evidence line was written; a tail may
+     *  still have been repaired — see {@link tornTails}). */
     event: SecurityEvent | null;
     /** Operator identity recorded in the event detail ("operator" by default). */
     actor: string;
     /** Why the repair was refused/failed (broken chain, fenced state tree, lock
-     *  contention, head write failure). */
+     *  contention, evidence append/head write failure). */
     error?: string;
 }
 export interface RecordSecurityEventInput {
@@ -201,11 +229,15 @@ export declare function recordSecurityEvent(root: string, input: RecordSecurityE
  * WITHOUT writing anything, because rebuilding the head of a broken ledger would
  * launder that damage into a healthy checkpoint.
  *
- * A torn tail (a last line without its trailing "\n") is the one crash artifact
- * this path may truncate: like the append path, it is truncated back to the last
- * newline under the same lock and anchored as `security.repaired` (file name and
- * dropped bytes), and only then is the head read/rebuilt. A complete but invalid
- * line is never a torn tail, so it is never truncated or rewritten.
+ * An unterminated last line is CLASSIFIED, never blindly truncated (same rules
+ * as the append path): a complete, chain-consistent event whose only damage is
+ * the missing "\n" is recovered by restoring that newline (the event is never
+ * deleted) and counts as part of the pre-repair chain; an incomplete JSON
+ * prefix (a true crash artifact) is truncated back to the last newline; complete
+ * JSON that does not continue the chain is potential tampering and refuses the
+ * repair with the ledger byte-identical. Every repaired tail is anchored as
+ * `security.repaired` (file name, action and dropped bytes) under the same lock
+ * before the head is read/rebuilt.
  *
  * On success the rebuild is anchored in the chain itself: the repair events are
  * appended and the new head points at the last one, so `verifySecurityLedger` is
@@ -213,13 +245,16 @@ export declare function recordSecurityEvent(root: string, input: RecordSecurityE
  * (`head-missing`/`head-invalid`/`count|hash|seq-mismatch`/`head-behind`) is
  * recorded first as a `security.repaired` event (`ns=state/security-head.json`,
  * detail = reason + previous/expected/actual seq+count+hash + actor); a
- * consistent head is simply advanced to the torn-tail evidence. An empty ledger
- * is re-baselined from the zero head (seq 0 / genesis), exactly like the state
- * before the first append.
+ * consistent head is simply advanced to the tail-repair evidence. An empty
+ * ledger is re-baselined from the zero head (seq 0 / genesis), exactly like the
+ * state before the first append.
  *
- * Idempotent: a consistent head with no torn tail is a no-op (`ok:true`,
- * `repaired:false`), so running the CLI twice is safe. Failures are returned,
- * never thrown (the operator sees `ok:false` + `error` and the CLI exits 1).
+ * Idempotent: a consistent head with no unterminated tail is a no-op
+ * (`ok:true`, `repaired:false`), so running the CLI twice is safe. Failures are
+ * returned, never thrown (the operator sees `ok:false` + `error` and the CLI
+ * exits 1). Once a tail was changed, `tornTails` is populated even if the
+ * evidence append or the head write then fails: the ledger bytes are already
+ * different, so the caller must never report "nothing written".
  */
 export declare function repairSecurityLedgerHead(root: string, options?: RepairSecurityLedgerHeadOptions): SecurityLedgerHeadRepairResult;
 /** Ledger events, NEWEST first. Malformed lines are skipped (they are reported

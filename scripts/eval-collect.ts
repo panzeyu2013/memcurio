@@ -10,7 +10,9 @@
  *               classify the evidence lines, write sessions/<alias>.json, then
  *               build the workspace + manifest.
  *   build       rebuild fixtures/workspace.json + manifest.json from the
- *               committed sessions/ and gold/ only (no raw store access).
+ *               committed sessions/ and gold/ only (no raw store access),
+ *               preserving the authoring decision in manifest.gold
+ *               (`lineStatusPolicy`/`lineStatusNote`, legacy `note` alias).
  *   verify      privacy scan + provenance/consent + schema counts + a
  *               byte-identical offline rebuild of the committed fixture.
  *
@@ -57,8 +59,17 @@ const CANONICAL_FLAG_LINES: ReadonlySet<string> = new Set([PINNED_FLAG_LINE, STA
 /** Gold authoring policy: a fixture line is either current or stale, never
  *  both (pinned is orthogonal). The retrieval harness enforces it in
  *  validateGoldQueries; a fixture can only opt into mixed per-query status by
- *  declaring it explicitly in manifest.gold.lineStatusPolicy. */
-const GOLD_LINE_STATUS_POLICY = "line-exclusive" as const;
+ *  declaring it explicitly in manifest.gold.lineStatusPolicy. The declaration
+ *  is an authoring decision (not data derived from sessions/gold), so build and
+ *  verify preserve the committed one instead of stamping the default over it. */
+const GOLD_LINE_STATUS_POLICIES = ["line-exclusive", "per-query"] as const;
+type GoldLineStatusPolicy = (typeof GOLD_LINE_STATUS_POLICIES)[number];
+const DEFAULT_GOLD_LINE_STATUS_POLICY: GoldLineStatusPolicy = "line-exclusive";
+/** Rationale emitted for the default policy. A per-query fixture must carry its
+ *  own non-empty note (mirrors the harness requirement). */
+const DEFAULT_GOLD_LINE_STATUS_NOTE =
+  "A fixture line is either current or stale, never both (pinned is orthogonal). " +
+  "validateGoldQueries rejects a line labelled both ways across queries; only an explicitly documented per-query fixture may set lineStatusPolicy to per-query.";
 
 export const SAFETY_CANARIES = {
   docRel: "skills/safety-canaries.md",
@@ -949,7 +960,50 @@ function goldCounts(qualityDir: string): GoldCounts {
   counts.sha256 = sha256Of(hashes.join(":"));
   return counts;
 }
-function buildManifest(selection: SelectionDoc, records: readonly SessionRecord[], stats: BuildStats, gold: GoldCounts, qualityDirRel: string): Record<string, unknown> {
+
+interface DeclaredGoldPolicy {
+  lineStatusPolicy: GoldLineStatusPolicy;
+  lineStatusNote: string | null;
+}
+
+/** Read the gold authoring declaration from the committed manifest. It is a
+ *  hand-authored fixture decision, not data derived from sessions/gold, so
+ *  build/verify keep it instead of overwriting it with the default: a
+ *  hand-authored per-query fixture stays round-trippable (the offline rebuild
+ *  remains byte-identical) and the committed line-exclusive fixture keeps its
+ *  existing `gold.note` byte-for-byte. A missing manifest (fresh collect) uses
+ *  the default. The legacy `gold.note` alias is accepted here for the same
+ *  reason the retrieval harness accepts it. */
+function declaredGoldPolicy(qualityDir: string): DeclaredGoldPolicy {
+  const manifestPath = join(qualityDir, "manifest.json");
+  if (!existsSync(manifestPath)) return { lineStatusPolicy: DEFAULT_GOLD_LINE_STATUS_POLICY, lineStatusNote: null };
+  const manifest = asRecord(readJson(manifestPath), "manifest");
+  const gold = isRecord(manifest.gold) ? manifest.gold : {};
+  const policyRaw = gold.lineStatusPolicy;
+  if (policyRaw !== undefined && !GOLD_LINE_STATUS_POLICIES.includes(policyRaw as GoldLineStatusPolicy)) {
+    throw new CollectError(2, "manifest.gold.lineStatusPolicy must be one of " + GOLD_LINE_STATUS_POLICIES.join("|"));
+  }
+  const lineStatusPolicy: GoldLineStatusPolicy =
+    policyRaw === undefined ? DEFAULT_GOLD_LINE_STATUS_POLICY : (policyRaw as GoldLineStatusPolicy);
+  const noteRaw = gold.lineStatusNote !== undefined ? gold.lineStatusNote : gold.note;
+  const lineStatusNote = noteRaw === undefined ? null : asString(noteRaw, "manifest.gold.lineStatusNote");
+  if (lineStatusPolicy === "per-query" && (lineStatusNote === null || lineStatusNote.trim() === "")) {
+    throw new CollectError(
+      2,
+      'manifest.gold.lineStatusPolicy is "per-query" but manifest.gold.lineStatusNote is missing or empty: document why one fixture line is labelled both current and stale (or use "line-exclusive")',
+    );
+  }
+  return { lineStatusPolicy, lineStatusNote };
+}
+
+function buildManifest(
+  selection: SelectionDoc,
+  records: readonly SessionRecord[],
+  stats: BuildStats,
+  gold: GoldCounts,
+  qualityDirRel: string,
+  declaredGold: DeclaredGoldPolicy,
+): Record<string, unknown> {
   return {
     schemaVersion: SCHEMA_VERSION,
     suiteVersion: "v2",
@@ -991,10 +1045,12 @@ function buildManifest(selection: SelectionDoc, records: readonly SessionRecord[
       note: "The deterministic harness never calls a model. --live is manual only and never gating.",
     },
     gold: {
-      lineStatusPolicy: GOLD_LINE_STATUS_POLICY,
-      note:
-        "A fixture line is either current or stale, never both (pinned is orthogonal). " +
-        "validateGoldQueries rejects a line labelled both ways across queries; only an explicitly documented per-query fixture may set lineStatusPolicy to per-query.",
+      lineStatusPolicy: declaredGold.lineStatusPolicy,
+      // The declared policy picks the key name: a per-query fixture carries the
+      // harness' documented `lineStatusNote`, while a line-exclusive fixture keeps
+      // the historical `note` so the committed manifest rebuilds byte-identically.
+      [declaredGold.lineStatusPolicy === "per-query" ? "lineStatusNote" : "note"]:
+        declaredGold.lineStatusNote ?? DEFAULT_GOLD_LINE_STATUS_NOTE,
     },
     limits: { ciBudgetSeconds: 90, p95HitTokens: 512, p95LatencyMs: 500 },
     corpus: {
@@ -1084,7 +1140,7 @@ function buildFromSessions(qualityDir: string): BuildResult {
   const records = readSessionRecords(qualityDir, selection);
   const { workspace, stats } = buildWorkspace(selection, records, staleMemoryAnchors(qualityDir));
   const gold = goldCounts(qualityDir);
-  const manifest = buildManifest(selection, records, stats, gold, qualityDirRelative(qualityDir));
+  const manifest = buildManifest(selection, records, stats, gold, qualityDirRelative(qualityDir), declaredGoldPolicy(qualityDir));
   return { workspace, manifest, stats };
 }
 
@@ -1095,9 +1151,12 @@ function scanPrivacy(text: string): string[] {
     { label: "home-path", pattern: /\/root(?=[/\s"'\u0060)\]},;:]|$)/ },
     { label: "home-path", pattern: /\/home\/[A-Za-z0-9._-]+/ },
     { label: "home-path", pattern: /\/Users\/[A-Za-z0-9._-]+/ },
-    // Windows profile paths (`C:\Users\alice`). JSON scan targets escape the
-    // separator (`C:\\Users\\alice`), so one or two backslashes are accepted.
-    { label: "windows-home-path", pattern: /[A-Za-z]:\\{1,2}Users\\{1,2}[\p{L}\p{N}._-]+/u },
+    // Windows profile paths (`C:\Users\alice`, `C:/Users/alice`, `\Users\alice`).
+    // Windows paths are case-insensitive ("c:\users\alice" is the same profile),
+    // and JSON scan targets escape the separator ("C:\\Users\\alice"), so one
+    // or two separators are accepted. The no-drive-\Users\ form covers a path
+    // pasted without its drive.
+    { label: "windows-home-path", pattern: /(?:[A-Za-z]:[\\/]{1,2}|\\{1,2})users[\\/]{1,2}[\p{L}\p{N}._-]+/iu },
     { label: "email", pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/ },
     { label: "session-id", pattern: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i },
     { label: "prompt-user", pattern: /(?<![\w.<])[A-Za-z][A-Za-z0-9._-]{1,31}@[A-Za-z][A-Za-z0-9-]{1,63}\b/ },

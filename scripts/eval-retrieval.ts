@@ -445,15 +445,19 @@ function loadManifest(repoRoot: string, qualityDir: string): LoadedManifest {
     goldRaw.lineStatusPolicy === undefined
       ? "line-exclusive"
       : oneOf(goldRaw.lineStatusPolicy, GOLD_LINE_STATUS_POLICIES, "manifest.gold.lineStatusPolicy");
-  const lineStatusNote =
-    goldRaw.lineStatusNote === undefined ? null : str(goldRaw.lineStatusNote, "manifest.gold.lineStatusNote").trim();
+  // `lineStatusNote` is the documented key; `note` is the pre-rename alias
+  // kept readable so the committed v2 manifest (manifest.gold.note) does not
+  // need a throwaway re-bless just to rename a field. Explicit key wins.
+  const lineStatusNoteRaw = goldRaw.lineStatusNote !== undefined ? goldRaw.lineStatusNote : goldRaw.note;
+  const lineStatusNoteWhat = goldRaw.lineStatusNote !== undefined ? "manifest.gold.lineStatusNote" : "manifest.gold.note";
+  const lineStatusNote = lineStatusNoteRaw === undefined ? null : str(lineStatusNoteRaw, lineStatusNoteWhat).trim();
   // The escape hatch has to be visible in the artifact it changes: a fixture
   // that mixes current/stale labels per query must say WHY, otherwise the
   // relaxation is indistinguishable from an accidental conflict.
   if (lineStatusPolicy === "per-query" && (lineStatusNote === null || lineStatusNote === "")) {
     throw new HarnessError(
       2,
-      'manifest.gold.lineStatusPolicy is "per-query" but manifest.gold.lineStatusNote is missing or empty: document why one fixture line is labelled both current and stale (or use "line-exclusive")',
+      'manifest.gold.lineStatusPolicy is "per-query" but neither manifest.gold.lineStatusNote nor its alias manifest.gold.note is set: document why one fixture line is labelled both current and stale (or use "line-exclusive")',
     );
   }
   return {
@@ -917,6 +921,25 @@ async function countBackendFallbacks(root: string): Promise<number> {
   }
 }
 
+/** Build the derived index once up front for an A/B run, so the run compares
+ *  retrieval instead of one cold call; returns the measured build time (0 for
+ *  the lexical reference, which has no index). */
+async function buildSearchIndexForBackend(root: string, backend: SearchBackendKind): Promise<number> {
+  if (backend !== "fts5") return 0;
+  const buildStarted = performance.now();
+  await refreshSearchIndex(root);
+  return Math.round(performance.now() - buildStarted);
+}
+
+/** A/B-only backend evidence shared by the retrieval and legacy suites: the
+ *  measured build stays out of the shared latency percentiles and the fallback
+ *  count keeps an fts5 report honest (a fallback answers from lexical). The
+ *  default lexical run adds neither key, so its report (and baseline
+ *  comparison) remains byte-for-byte the reference one. */
+async function backendEvidenceMetrics(root: string, backend: SearchBackendKind, indexBuildMs: number): Promise<Record<string, number>> {
+  return backend === "fts5" ? { searchIndexBuildMs: indexBuildMs, searchBackendFallbacks: await countBackendFallbacks(root) } : {};
+}
+
 async function runRetrievalSuite(
   repoRoot: string,
   suite: SuiteConfig,
@@ -939,15 +962,9 @@ async function runRetrievalSuite(
   try {
     ensureLayout(root);
     for (const file of workspace.files) writeWorkspaceText(root, file.rel, file.content);
-    // fts5 builds its derived index lazily on the first search. Build it up
-    // front so the build is measured exactly once and stays out of the shared
-    // latency percentiles: an A/B must compare retrieval, not one cold call.
-    let indexBuildMs = 0;
-    if (backend === "fts5") {
-      const buildStarted = performance.now();
-      await refreshSearchIndex(root);
-      indexBuildMs = Math.round(performance.now() - buildStarted);
-    }
+    // fts5 builds its derived index lazily on the first search; build it up
+    // front so the measurement is exact and stays out of the shared latencies.
+    const indexBuildMs = await buildSearchIndexForBackend(root, backend);
     const summaryTokens = estimateTokens(renderStaticContext(root));
     let sanitizedMarkerCount = 0;
     for (const line of validated.injectionLines) if (!sanitizeForInjection(line).safe) sanitizedMarkerCount += 1;
@@ -1009,14 +1026,7 @@ async function runRetrievalSuite(
       });
     }
 
-    // B5 A/B only: the fallback count keeps an fts5 report honest (a fallback
-    // answers from lexical), and the measured build stays out of the shared
-    // latency percentiles. The default lexical run adds neither key, so its
-    // report and baseline comparison remain byte-for-byte the reference one.
-    const backendMetrics: Record<string, number> =
-      backend === "fts5"
-        ? { searchIndexBuildMs: indexBuildMs, searchBackendFallbacks: await countBackendFallbacks(root) }
-        : {};
+    const backendMetrics = await backendEvidenceMetrics(root, backend, indexBuildMs);
     const metrics: Record<string, number> = {
       recallAt5: meanOf(units, "recallAt5", null) ?? 0,
       mrrAt5: meanOf(units, "mrrAt5", null) ?? 0,
@@ -1110,6 +1120,9 @@ async function runLegacySuite(repoRoot: string, suite: SuiteConfig, backend: Sea
   try {
     ensureLayout(root);
     for (const document of documents) writeWorkspaceText(root, document.rel, document.content);
+    // Same A/B protocol as the retrieval suite: build the index once (measured)
+    // so the fts5 run compares retrieval, not one cold call.
+    const indexBuildMs = await buildSearchIndexForBackend(root, backend);
     let retrievalCases = 0;
     let retrieved = 0;
     let injectionCases = 0;
@@ -1157,6 +1170,7 @@ async function runLegacySuite(repoRoot: string, suite: SuiteConfig, backend: Sea
       injectionBlocked,
       injectionCases,
       leakagePassed,
+      ...(await backendEvidenceMetrics(root, backend, indexBuildMs)),
     };
     return {
       id: suite.id,
@@ -1167,7 +1181,9 @@ async function runLegacySuite(repoRoot: string, suite: SuiteConfig, backend: Sea
       details,
       metrics,
       bySplit: { train: {}, holdout: {} },
-      extra: { source: repoRelative(repoRoot, suite.legacyFixture) },
+      // The backend flag applies to this suite too; name it so the fts5 A/B
+      // evidence is not silent here while the retrieval suite reports it.
+      extra: { source: repoRelative(repoRoot, suite.legacyFixture), ...(backend === "fts5" ? { backend } : {}) },
       provenance: null,
     };
   } finally {
@@ -1735,6 +1751,20 @@ function renderMarkdown(report: EvalReport): string {
 // ---------------------------------------------------------------------------
 async function runSelectedSuites(repoRoot: string, manifest: LoadedManifest, options: CliOptions): Promise<SuiteReport[]> {
   const requested = options.suites === null ? Object.keys(manifest.suites) : [...options.suites];
+  // --backend only changes retrieval. An extraction-only selection would run
+  // green while silently ignoring the flag, so say so on stderr (never stdout:
+  // the --json/--quiet report stays machine-readable).
+  if (options.backend === "fts5") {
+    const runsRetrieval = requested.some((id) => {
+      const kind = manifest.suites[id]?.kind;
+      return kind === "retrieval" || kind === "legacy-retrieval";
+    });
+    if (!runsRetrieval) {
+      console.error(
+        `eval-retrieval: warning: --backend ${options.backend} has no effect: none of the selected suites (${requested.join(", ")}) performs retrieval`,
+      );
+    }
+  }
   const reports: SuiteReport[] = [];
   for (const id of requested) {
     const suiteConfig = manifest.suites[id];

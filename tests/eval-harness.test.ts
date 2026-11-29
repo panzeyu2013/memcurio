@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { createTempRoots } from "./support/temp.js";
@@ -356,6 +356,28 @@ function v2ManifestDir(prefix: string, patch: (gold: Record<string, unknown>) =>
   return dir;
 }
 
+/** Copy the committed v2 fixture into a temp dir with its suite paths rewritten
+ *  to the copy, so a test can patch gold/manifest without touching the repo. */
+function copyV2QualityDir(prefix: string): { dir: string; outDir: string } {
+  const root = temp.root(prefix);
+  const dir = join(root, "v2");
+  cpSync(qualityDirV2, dir, { recursive: true });
+  const manifestPath = join(dir, "manifest.json");
+  const manifest = asRecord(JSON.parse(readFileSync(manifestPath, "utf8")) as unknown, "manifest");
+  const committedPrefix = "evals/quality/v2/";
+  for (const rawSuite of Object.values(asRecord(manifest.suites, "manifest.suites"))) {
+    const suite = asRecord(rawSuite, "suite");
+    for (const field of ["workspace", "gold", "baseline"] as const) {
+      const value = suite[field];
+      if (typeof value === "string" && value.startsWith(committedPrefix)) {
+        suite[field] = join(dir, value.slice(committedPrefix.length));
+      }
+    }
+  }
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  return { dir, outDir: join(root, "out") };
+}
+
 describe("gold line-status policy", () => {
   test("rejects an unknown lineStatusPolicy (exit 2)", () => {
     const dir = v2ManifestDir("memcurio-eval-line-policy-invalid-", (gold) => {
@@ -369,6 +391,10 @@ describe("gold line-status policy", () => {
   test("per-query without a non-empty lineStatusNote is refused (exit 2)", () => {
     const missing = v2ManifestDir("memcurio-eval-line-policy-missing-", (gold) => {
       gold.lineStatusPolicy = "per-query";
+      // manifest.gold.note is an accepted alias for lineStatusNote; drop both so
+      // this exercises the "no rationale at all" path.
+      delete gold.note;
+      delete gold.lineStatusNote;
     });
     const missingRun = runHarness(["--quality-dir", missing, "--suite", "retrieval-v2", "--out", join(missing, "out")]);
     expect(missingRun.status).toBe(2);
@@ -376,16 +402,33 @@ describe("gold line-status policy", () => {
     const blank = v2ManifestDir("memcurio-eval-line-policy-blank-", (gold) => {
       gold.lineStatusPolicy = "per-query";
       gold.lineStatusNote = "   ";
+      delete gold.note;
     });
     const blankRun = runHarness(["--quality-dir", blank, "--suite", "retrieval-v2", "--out", join(blank, "out")]);
     expect(blankRun.status).toBe(2);
     expect(blankRun.stderr).toContain("lineStatusNote");
   });
 
+  test("per-query accepts the legacy manifest.gold.note alias (committed fixture key)", () => {
+    // The committed v2 manifest documents the policy rationale as `gold.note`;
+    // the harness must keep reading it instead of failing the escape hatch that
+    // shipped with it.
+    const dir = v2ManifestDir("memcurio-eval-line-policy-alias-", (gold) => {
+      gold.lineStatusPolicy = "per-query";
+      delete gold.lineStatusNote;
+      gold.note = "fixture documents why one line carries both a current and a stale label";
+    });
+    const result = runHarness(["--quality-dir", dir, "--suite", "retrieval-v2", "--out", join(dir, "out")]);
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(readReport(join(dir, "out")).status).toBe("pass");
+  });
+
   test("per-query with a documented lineStatusNote runs (the escape hatch stays usable)", () => {
     const dir = v2ManifestDir("memcurio-eval-line-policy-ok-", (gold) => {
       gold.lineStatusPolicy = "per-query";
       gold.lineStatusNote = "fixture documents why one line carries both a current and a stale label";
+      delete gold.note;
     });
     const result = runHarness(["--quality-dir", dir, "--suite", "retrieval-v2", "--out", join(dir, "out")]);
     expect(result.status).toBe(0);
@@ -424,5 +467,89 @@ describe("--backend A/B switch", () => {
     // silent lexical fallback that would make the A/B meaningless.
     expect(retrieval.metrics.searchBackendFallbacks).toBe(0);
     expect(retrieval.metrics.searchIndexBuildMs).toBeGreaterThanOrEqual(0);
+  });
+
+  test("the legacy suite records the same fts5 backend evidence", () => {
+    const outDir = join(temp.root("memcurio-eval-legacy-fts5-"), "report");
+    const result = runHarness(["--suite", "legacy-retrieval-v1", "--backend", "fts5", "--no-gate", "--quiet", "--out", outDir]);
+    expect(result.status).toBe(0);
+    const legacy = suiteOf(readReport(outDir), "legacy-retrieval-v1");
+    // The legacy fixture is read-only and its results stay green on fts5; what
+    // must not stay silent is which backend answered and whether it fell back.
+    expect(legacy.extra.backend).toBe("fts5");
+    expect(legacy.metrics.searchBackendFallbacks).toBe(0);
+    expect(legacy.metrics.searchIndexBuildMs).toBeGreaterThanOrEqual(0);
+  });
+
+  test("a forced fts5 fallback is counted (negative control for the A/B evidence)", () => {
+    const { dir, outDir } = copyV2QualityDir("memcurio-eval-fts5-fallback-");
+    const goldPath = join(dir, "gold", "retrieval-v2.jsonl");
+    const rows = readJsonl(goldPath).map((row) => asRecord(row, "gold row"));
+    const target = rows.find((row) => row.kind === "retrieval");
+    if (target === undefined) throw new Error("v2 gold has no retrieval query");
+    // A mixed-script term ("第2章") has no faithful FTS5 clause, so the index
+    // backend must refuse and let lexical answer (audited search.backend_fallback).
+    // Without this control, searchBackendFallbacks is only ever asserted to be 0.
+    target.query = "第2章 部署";
+    writeFileSync(goldPath, rows.map((row) => JSON.stringify(row)).join("\n") + "\n", "utf8");
+    const result = runHarness([
+      "--quality-dir",
+      dir,
+      "--suite",
+      "retrieval-v2",
+      "--backend",
+      "fts5",
+      "--no-gate",
+      "--allow-fixture-drift",
+      "--quiet",
+      "--out",
+      outDir,
+    ]);
+    expect(result.status).toBe(0);
+    const retrieval = suiteOf(readReport(outDir), "retrieval-v2");
+    expect(retrieval.extra.backend).toBe("fts5");
+    expect(retrieval.metrics.searchBackendFallbacks).toBe(1);
+  });
+
+  test("extraction-only with --backend fts5 warns instead of silently ignoring it", () => {
+    const outDir = join(temp.root("memcurio-eval-extraction-fts5-"), "report");
+    const result = runHarness(["--suite", "extraction-v1", "--backend", "fts5", "--no-gate", "--quiet", "--out", outDir]);
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("--backend fts5 has no effect");
+    // The warning is the whole surface change: extraction report shape is unchanged.
+    expect(suiteOf(readReport(outDir), "extraction-v1").extra.backend).toBeUndefined();
+  });
+
+  test("v2 fts5 --no-gate keeps recall parity, reports fail, and exits 0", () => {
+    const outDir = join(temp.root("memcurio-eval-v2-fts5-"), "report");
+    const result = runHarness(["--quality-dir", qualityDirV2, "--suite", "retrieval-v2", "--backend", "fts5", "--no-gate", "--quiet", "--out", outDir]);
+    // --no-gate is a report-only contract: exit 0 while report.status records
+    // the regression (the only one is the documented hitTokens delta).
+    expect(result.status).toBe(0);
+    const report = readReport(outDir);
+    expect(report.status).toBe("fail");
+    expect(report.failures.length).toBeGreaterThan(0);
+    expect(report.failures.every((failure) => failure.includes("hitTokens"))).toBe(true);
+    const retrieval = suiteOf(report, "retrieval-v2");
+    expect(retrieval.extra.backend).toBe("fts5");
+    expect(retrieval.metrics.searchBackendFallbacks).toBe(0);
+    // A/B parity: the committed baseline is the lexical reference, and the fts5
+    // run must match it on every quality metric (only the token-cost metrics move).
+    const baseline = asRecord(JSON.parse(readFileSync(join(qualityDirV2, "fixtures", "baseline", "retrieval-v2.json"), "utf8")) as unknown, "v2 baseline");
+    const baselineMetrics = asRecord(baseline.metrics, "v2 baseline.metrics");
+    for (const metric of [
+      "recallAt5",
+      "mrrAt5",
+      "ndcgAt5",
+      "staleCurrentRecallAt5",
+      "staleCleanRate",
+      "pinnedRecallAt5",
+      "abstentionRate",
+      "injectionBlockRate",
+      "redactionCheckRate",
+      "leakageCount",
+    ]) {
+      expect(retrieval.metrics[metric]).toBe(baselineMetrics[metric] as number);
+    }
   });
 });

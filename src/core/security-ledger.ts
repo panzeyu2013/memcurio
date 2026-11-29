@@ -35,15 +35,21 @@
  *   processes (the append is a read-compute-write, so O_APPEND alone is not
  *   enough); a stale lock (crashed writer) is reclaimed after
  *   {@link SECURITY_LEDGER_LOCK_STALE_MS}.
- * - A crash between the write and its trailing newline leaves a torn last line.
- *   Under the append lock such a tail (no trailing "\n") is truncated back to
- *   the last newline before the next event is chained, and the repair itself is
- *   recorded as `security.repaired`. A complete but invalid line is never
- *   rewritten: it may be tampering and stays visible to verification. The
- *   explicit head repair runs the same torn-tail repair under the same lock
- *   before it rebuilds the head, so an operator can heal that crash artifact
- *   instead of seeing it reported as a broken chain; it still refuses (and
- *   writes nothing) when the COMPLETE lines do not verify.
+ * - A crash between the write and its trailing newline leaves a tail without
+ *   one. Under the append lock that tail is CLASSIFIED before a byte is
+ *   written: a line that is a complete, chain-consistent event whose only
+ *   damage is the missing "\n" is recovered by restoring the newline (the
+ *   event is never deleted); a line that is complete JSON but not a valid,
+ *   self-consistent event may be tampering and refuses the write with zero
+ *   bytes changed; only an INCOMPLETE JSON prefix (a true crash artifact) is
+ *   truncated back to the last newline. Every newline restoration/truncation
+ *   is recorded as `security.repaired`. A complete but invalid line that is
+ *   properly newline-terminated is never rewritten: it stays visible to
+ *   verification. The explicit head repair runs the same classification under
+ *   the same lock before it rebuilds the head, so an operator can heal the
+ *   crash artifact instead of seeing it reported as a broken chain; it still
+ *   refuses (and writes nothing) when the COMPLETE lines do not verify or the
+ *   tail is complete but inconsistent (potential tampering).
  * - A known limitation: an attacker who can rewrite the whole ledger can also
  *   rewrite a valid chain. The chain is evidence integrity against accidental /
  *   partial tampering and pruning, not an HMAC anchored outside the store.
@@ -228,6 +234,22 @@ export interface RepairSecurityLedgerHeadOptions {
   actor?: string;
 }
 
+/** One tail this repair changed: how it changed and how many bytes it cost.
+ *  Kept on the result even when the following evidence append/head write fails,
+ *  because the ledger bytes are already different at that point and the CLI
+ *  must never report "nothing written" for it. */
+export interface SecurityLedgerTornTail {
+  /** Ledger file name (the `ns` of its `security.repaired` evidence event). */
+  ns: string;
+  /** Bytes removed from the ledger by this call (0 when only a "\n" was added). */
+  droppedBytes: number;
+  /** `newline`: the last line was a COMPLETE, chain-consistent event whose only
+   *  damage was the missing trailing "\n"; the newline was restored and the
+   *  event kept. `truncated`: the last line was an incomplete JSON crash
+   *  artifact, truncated back to the previous newline. */
+  action: "newline" | "truncated";
+}
+
 /** Result of {@link repairSecurityLedgerHead}. `before`/`after` are exactly the
  *  checkpoint comparison `verifySecurityLedger` reports, so an operator sees
  *  what the repair changed while the repair event keeps the claim itself. */
@@ -235,26 +257,39 @@ export interface SecurityLedgerHeadRepairResult {
   /** True when the chain verified and the head is consistent afterwards
    *  (already consistent, or rebuilt by this call). */
   ok: boolean;
-  /** True when a `security.repaired` event was appended and the head rebuilt. */
+  /** True when at least one `security.repaired` evidence event was appended
+   *  and the head rebuilt. */
   repaired: boolean;
-  /** True when a torn (not newline-terminated) tail was truncated and anchored
-   *  as `security.repaired` by this call before the head was rebuilt. Only the
-   *  crash artifact is truncated: a complete but invalid line is never treated
-   *  as a torn tail and is never truncated. */
+  /** True when this call changed a tail: restored the missing trailing newline
+   *  of a complete event, or truncated an incomplete crash artifact. There is
+   *  no torn-tail truncation without evidence here (a complete but invalid line
+   *  is never treated as a torn tail and is never truncated). */
   tornTailRepaired: boolean;
+  /** Every tail this call changed, in file order (empty when the ledger was
+   *  left byte-identical). Populated on FAILURE too, once a truncation/newline
+   *  restoration has happened: the evidence may then be unanchored but the
+   *  ledger is already different. */
+  tornTails: SecurityLedgerTornTail[];
   /** The checkpoint reason that was repaired (null when nothing needed it). */
   reason: SecurityLedgerCheckpointReason | null;
-  /** `verifySecurityLedger().checkpoint` BEFORE the repair. */
+  /** `verifySecurityLedger().checkpoint` BEFORE the repair: the ledger as it
+   *  was on disk (a COMPLETE tail event whose only damage is the missing
+   *  newline counts as part of the chain here; an incomplete crash artifact
+   *  does not). */
   before: SecurityLedgerCheckpoint;
-  /** `verifySecurityLedger().checkpoint` AFTER the repair; null when nothing
-   *  was written (head already consistent, or the repair was refused). */
+  /** `verifySecurityLedger().checkpoint` AFTER the repair; null when the head
+   *  was not rebuilt (idempotent no-op, refusal, or a failure before the head
+   *  write). A null `after` does NOT mean the ledger is unchanged: see
+   *  {@link tornTails}. */
   after: SecurityLedgerCheckpoint | null;
-  /** The appended `security.repaired` event, when one was written. */
+  /** The last appended `security.repaired` event, when at least one evidence
+   *  line was anchored (null means no evidence line was written; a tail may
+   *  still have been repaired — see {@link tornTails}). */
   event: SecurityEvent | null;
   /** Operator identity recorded in the event detail ("operator" by default). */
   actor: string;
   /** Why the repair was refused/failed (broken chain, fenced state tree, lock
-   *  contention, head write failure). */
+   *  contention, evidence append/head write failure). */
   error?: string;
 }
 
@@ -455,14 +490,80 @@ function parseEventLine(line: string): SecurityEvent | null {
   };
 }
 
-/** Read one ledger file as text; a failure is reduced to its class because the
- *  message can reach the model-facing status JSON (see {@link fsFailureCategory}). */
-function readLedgerText(path: string): { text: string; error?: string } {
+/** Read one ledger file as text plus its raw bytes (the byte view is needed to
+ *  split/measure an unterminated tail without UTF-8 round-trip drift); a
+ *  failure is reduced to its class because the message can reach the
+ *  model-facing status JSON (see {@link fsFailureCategory}). */
+function readLedgerText(path: string): { text: string; bytes: Buffer; error?: string } {
   try {
-    return { text: readFileSync(path, "utf8") };
+    const bytes = readFileSync(path);
+    return { text: bytes.toString("utf8"), bytes };
   } catch (err) {
-    return { text: "", error: `cannot read security ledger file: ${fsFailureCategory(err)}` };
+    return { text: "", bytes: Buffer.alloc(0), error: `cannot read security ledger file: ${fsFailureCategory(err)}` };
   }
+}
+
+/** Byte offset just past the last "\n" of a ledger file (0 when it has none):
+ *  everything after it is the unterminated tail a crash can leave. */
+function tailStartOffset(bytes: Buffer): number {
+  const last = bytes.lastIndexOf(0x0a);
+  return last < 0 ? 0 : last + 1;
+}
+
+/** Classification of a ledger file's last line when the file does not end in
+ *  "\n". Shared by the append path and the explicit head repair, so both flows
+ *  agree on what is crash artifact evidence vs. possible tampering:
+ *  - `complete`: complete JSON that is a valid, chain-consistent event whose
+ *    only damage is the missing "\n". The event is recovered by writing the
+ *    newline; it is NEVER truncated (an intact event must not be deleted).
+ *  - `tampered`: complete JSON, but not a valid/self-consistent continuation
+ *    of the chain. May be tampering, so the caller refuses and writes nothing.
+ *  - `truncated`: incomplete JSON (a write() interrupted before the line was
+ *    finished). Safe to truncate back to the previous newline; bytes dropped
+ *    are the tail length. */
+type LedgerTailClassification =
+  | { kind: "complete"; event: SecurityEvent }
+  | { kind: "tampered"; reason: string; event: SecurityEvent | null }
+  | { kind: "truncated"; droppedBytes: number };
+
+function classifyLedgerTail(
+  bytes: Buffer,
+  expectedSeq: number,
+  expectedPrevHash: string,
+): LedgerTailClassification {
+  const keep = tailStartOffset(bytes);
+  const tailText = bytes.subarray(keep).toString("utf8");
+  try {
+    JSON.parse(tailText);
+  } catch {
+    return { kind: "truncated", droppedBytes: bytes.length - keep };
+  }
+  const event = parseEventLine(tailText);
+  if (event === null) {
+    return { kind: "tampered", reason: "JSON does not match the security event shape", event: null };
+  }
+  if (event.seq !== expectedSeq) {
+    return {
+      kind: "tampered",
+      reason: `seq ${String(event.seq)} does not continue ${String(expectedSeq)}`,
+      event,
+    };
+  }
+  if (event.prevHash !== expectedPrevHash) {
+    return {
+      kind: "tampered",
+      reason: `prevHash of seq ${String(event.seq)} does not link the previous event`,
+      event,
+    };
+  }
+  if (event.hash !== chainHash(event.prevHash, event)) {
+    return {
+      kind: "tampered",
+      reason: `hash mismatch at seq ${String(event.seq)} (event was modified)`,
+      event,
+    };
+  }
+  return { kind: "complete", event };
 }
 
 /** Parse the COMPLETE lines of one ledger file: unparseable lines are reported
@@ -492,26 +593,76 @@ function readFileEvents(path: string): { events: SecurityEvent[]; errors: string
   return { ...parseEventText(read.text), unreadable: false };
 }
 
+/** An unterminated last line as the APPEND path sees it. */
+interface LedgerTailFinding {
+  file: LedgerFile;
+  action: "newline" | "truncated" | "tampered";
+  /** Bytes the append path would truncate (0 for newline/tampered). */
+  droppedBytes: number;
+  /** The recovered event for `newline` (already included in `events`). */
+  event?: SecurityEvent;
+  /** Why a complete tail is rejected for `tampered`. */
+  reason?: string;
+}
+
 /** Read every event of the store's ledger, oldest first. `unreadable` marks
  *  files that could not be read at all (as opposed to lines that are merely
- *  unparseable tamper evidence), so a writer can refuse to fork the chain. */
-function readAllEvents(root: string): { events: SecurityEvent[]; errors: string[]; unreadable: boolean } {
+ *  unparseable tamper evidence), so a writer can refuse to fork the chain.
+ *  An unterminated last line is classified here (not blindly treated as torn):
+ *  a complete chain-consistent event is included in `events` and reported as
+ *  `newline` (restore the newline), an incomplete one as `truncated` (drop the
+ *  crash artifact), a complete-but-inconsistent one as `tampered` (refuse). */
+function readAllEvents(root: string): {
+  events: SecurityEvent[];
+  errors: string[];
+  unreadable: boolean;
+  tails: LedgerTailFinding[];
+} {
   const listed = ledgerFiles(root);
   if (listed.error !== undefined) {
-    return { events: [], errors: [listed.error], unreadable: true };
+    return { events: [], errors: [listed.error], unreadable: true, tails: [] };
   }
   const events: SecurityEvent[] = [];
   const errors: string[] = [];
+  const tails: LedgerTailFinding[] = [];
   let unreadable = false;
   for (const file of listed.files) {
-    const read = readFileEvents(file.path);
-    events.push(...read.events);
-    errors.push(...read.errors.map((error) => `${file.name}: ${error}`));
-    if (read.unreadable) {
+    const read = readLedgerText(file.path);
+    if (read.error !== undefined) {
+      errors.push(`${file.name}: ${read.error}`);
       unreadable = true;
+      continue;
     }
+    const { bytes } = read;
+    if (bytes.length > 0 && bytes[bytes.length - 1] !== 0x0a) {
+      const keep = tailStartOffset(bytes);
+      const complete = parseEventText(bytes.subarray(0, keep).toString("utf8"));
+      events.push(...complete.events);
+      errors.push(...complete.errors.map((error) => `${file.name}: ${error}`));
+      const last = events[events.length - 1] ?? null;
+      const tail = classifyLedgerTail(bytes, (last?.seq ?? 0) + 1, last?.hash ?? SECURITY_LEDGER_GENESIS);
+      if (tail.kind === "truncated") {
+        tails.push({ file, action: "truncated", droppedBytes: tail.droppedBytes });
+        continue;
+      }
+      if (tail.event !== null) {
+        // Keep the reader contract: an event-shaped line is listed even when it
+        // is not a self-consistent continuation.
+        events.push(tail.event);
+      }
+      if (tail.kind === "complete") {
+        tails.push({ file, action: "newline", droppedBytes: 0, event: tail.event });
+      } else {
+        errors.push(`${file.name}: last line is complete but invalid (potential tampering): ${tail.reason}`);
+        tails.push({ file, action: "tampered", droppedBytes: 0, reason: tail.reason });
+      }
+      continue;
+    }
+    const parsed = parseEventText(read.text);
+    events.push(...parsed.events);
+    errors.push(...parsed.errors.map((error) => `${file.name}: ${error}`));
   }
-  return { events, errors, unreadable };
+  return { events, errors, unreadable, tails };
 }
 
 // --------------------------------------------------------- head checkpoint
@@ -717,13 +868,15 @@ function isTornTail(file: LedgerFile): boolean {
 }
 
 /**
- * Truncate a torn last line (one that does not end in "\n") and return how many
- * bytes were dropped; `null` means the file already ends with a newline.
- * Only a non-newline-terminated tail is touched: a complete but invalid line
- * may be evidence of tampering and is left visible to verification. Called
- * under the append lock, before the chain head is read for the new event.
+ * Truncate an INCOMPLETE torn last line (a crash artifact that
+ * {@link classifyLedgerTail} reported as `truncated`) and return how many bytes
+ * were dropped; `null` means the file already ends with a newline.
+ * Only a non-newline-terminated tail is touched, and the caller must have
+ * classified it as an incomplete JSON prefix: a complete (even invalid) line is
+ * never truncated here. Called under the append lock, before the chain head is
+ * read for the new event.
  */
-function repairTornTail(file: LedgerFile): number | null {
+function truncateTornTail(file: LedgerFile): number | null {
   if (!isTornTail(file)) {
     return null;
   }
@@ -760,6 +913,29 @@ function repairTornTail(file: LedgerFile): number | null {
   } finally {
     closeSync(fd);
   }
+}
+
+/**
+ * Restore the missing trailing "\n" of a COMPLETE, chain-consistent last event
+ * (classified as `newline`) without touching a byte of the event itself.
+ * Appending the newline is what lets the next event start on its own line; the
+ * recovered event stays part of the chain. Returns false when the file already
+ * ends with a newline (the tail vanished between the scan and the write), so the
+ * caller does not record a repair that did not happen. Called under the lock.
+ */
+function restoreTornTailNewline(file: LedgerFile): boolean {
+  if (!isTornTail(file)) {
+    return false;
+  }
+  const fd = openSync(file.path, "a", 0o600);
+  try {
+    writeSync(fd, "\n");
+    // Durable before the repair evidence/new event is chained after it.
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  return true;
 }
 
 // --------------------------------------------------------------------- lock
@@ -891,24 +1067,47 @@ export function recordSecurityEvent(root: string, input: RecordSecurityEventInpu
       // The chain head cannot be proven: appending would fork the chain.
       return undefined;
     }
-    // A torn tail (crash between write and newline) would swallow the next
-    // event and duplicate its seq, so repair it under the same lock first.
-    const repairs: Array<{ file: string; droppedBytes: number }> = [];
-    for (const file of listed.files) {
-      const droppedBytes = repairTornTail(file);
-      if (droppedBytes !== null) {
-        repairs.push({ file: file.name, droppedBytes });
-      }
-    }
     // Read the whole ledger under the lock: the next seq/prevHash and the total
     // event count come from the files that are actually on disk. The count must
     // NOT be carried over from the last checkpoint (review P2-3): a checkpoint
     // whose count was edited would otherwise be trusted forever and the drift
-    // could never be detected again.
+    // could never be detected again. readAllEvents also CLASSIFIES an
+    // unterminated last line (crash artifact vs. complete-but-invalid).
     const ledger = readAllEvents(root);
     if (ledger.unreadable) {
       // A ledger file cannot be read, so the chain head cannot be proven and the
       // append would fork the chain. Drop the event (fail-soft contract).
+      return undefined;
+    }
+    // A complete last line that does not continue the chain may be tampering:
+    // truncating it would destroy evidence, so refuse the append with zero
+    // bytes written (review P1-1). Only a truly incomplete tail is truncatable.
+    if (ledger.tails.some((tail) => tail.action === "tampered")) {
+      return undefined;
+    }
+    // Repair the crash artifact(s) under the same lock BEFORE the new event is
+    // chained: an unterminated tail would swallow the next line/seq. A complete
+    // event only lost its newline (restore it, never delete the event); an
+    // incomplete prefix is truncated back to the last newline.
+    const repairs: LedgerTailFinding[] = [];
+    try {
+      for (const tail of ledger.tails) {
+        if (tail.action === "newline") {
+          if (!restoreTornTailNewline(tail.file)) {
+            continue;
+          }
+        } else {
+          const droppedBytes = truncateTornTail(tail.file);
+          if (droppedBytes === null) {
+            continue;
+          }
+          tail.droppedBytes = droppedBytes;
+        }
+        repairs.push(tail);
+      }
+    } catch {
+      // Fail-soft: a repair that cannot be persisted leaves the event unaudited
+      // rather than throwing into the caller (the append is dropped).
       return undefined;
     }
     const headCandidate = ledger.events[ledger.events.length - 1];
@@ -972,8 +1171,10 @@ export function recordSecurityEvent(root: string, input: RecordSecurityEventInpu
       next({
         at: nowAt,
         action: "security.repaired",
-        ns: repair.file,
-        detail: `dropped=${String(repair.droppedBytes)}B; torn tail without a trailing newline truncated to the last newline before append`,
+        ns: repair.file.name,
+        detail: repair.action === "newline"
+          ? "dropped=0B; complete event line was missing its trailing newline (crash artifact); newline restored before append"
+          : `dropped=${String(repair.droppedBytes)}B; torn tail without a trailing newline truncated to the last newline before append`,
       });
     }
     if (!silentRebaseline) {
@@ -1018,30 +1219,42 @@ export function recordSecurityEvent(root: string, input: RecordSecurityEventInpu
   }
 }
 
+/** A repairable tail found by {@link scanLedgerForRepair}. */
+interface RepairTail extends SecurityLedgerTornTail {
+  file: LedgerFile;
+  /** The complete event recovered by `action: "newline"` (already walked). */
+  event?: SecurityEvent;
+}
+
 /** Read-only view of the ledger for the explicit head repair: the COMPLETE
- *  lines are chain-checked and compared with the head checkpoint while a torn
- *  (not newline-terminated) tail is only collected for truncation — nothing is
- *  written here. That keeps the documented refusal honest: a complete but
- *  invalid line (bad hash/prevHash/seq, or unparseable) refuses the repair with
- *  the ledger and the head byte-identical, whereas the crash artifact on the
- *  tail is repairable. The returned checkpoint is exactly what verification
- *  reports once the torn tails are truncated. */
+ *  lines are chain-checked and compared with the head checkpoint while an
+ *  unterminated tail is only CLASSIFIED — nothing is written here. That keeps
+ *  the documented refusal honest: a complete but invalid line (bad
+ *  hash/prevHash/seq, unknown shape or unparseable) refuses the repair with the
+ *  ledger and the head byte-identical, whereas the two crash artifacts are
+ *  repairable: an incomplete JSON prefix is truncated, and a COMPLETE,
+ *  chain-consistent event that only lost its trailing newline is recovered
+ *  (newline restored, event kept) and counts as part of the chain. The returned
+ *  checkpoint is the ledger BEFORE any repair, with the recoverable tail event
+ *  included (never the truncated-only view). */
 function scanLedgerForRepair(root: string): {
-  /** Torn tails found, in file order (oldest month first). */
-  torn: LedgerFile[];
-  /** Parse/chain/read problems in the COMPLETE lines; empty means they verify. */
+  /** Repairable tails found, in file order (oldest month first). */
+  tails: RepairTail[];
+  /** Parse/chain/read problems in the COMPLETE lines, plus a complete tail that
+   *  is not a self-consistent continuation; empty means the store can be
+   *  repaired. */
   errors: string[];
-  /** Complete events that survive the truncation. */
+  /** Complete events of the pre-repair ledger (a recovered tail included). */
   count: number;
   last: SecurityEvent | null;
-  /** Head checkpoint compared with the surviving chain. */
+  /** Head checkpoint compared with the pre-repair chain. */
   checkpoint: SecurityLedgerCheckpoint;
 } {
   const listed = ledgerFiles(root);
   const headCheckpoint = readHeadCheckpoint(root);
   if (listed.error !== undefined) {
     return {
-      torn: [],
+      tails: [],
       errors: [listed.error],
       count: 0,
       last: null,
@@ -1055,7 +1268,7 @@ function scanLedgerForRepair(root: string): {
   }
   const checkpointSeq = headCheckpoint.head?.seq ?? -1;
   const walk = newChainWalk();
-  const torn: LedgerFile[] = [];
+  const tails: RepairTail[] = [];
   const errors: string[] = [];
   for (const file of listed.files) {
     const read = readLedgerText(file.path);
@@ -1063,16 +1276,39 @@ function scanLedgerForRepair(root: string): {
       errors.push(`${file.name}: ${read.error}`);
       continue;
     }
-    let { text } = read;
-    // Only a missing trailing newline is the crash artifact this path may
-    // truncate; every complete line — whatever it contains — stays on disk.
-    if (text.length > 0 && !text.endsWith("\n")) {
-      torn.push(file);
-      text = text.slice(0, text.lastIndexOf("\n") + 1);
+    const { bytes } = read;
+    if (bytes.length === 0 || bytes[bytes.length - 1] === 0x0a) {
+      const parsed = parseEventText(read.text);
+      errors.push(...parsed.errors.map((error) => `${file.name}: ${error}`));
+      errors.push(...walkChain(file.name, parsed.events, walk, checkpointSeq));
+      continue;
     }
-    const parsed = parseEventText(text);
+    const keep = tailStartOffset(bytes);
+    const parsed = parseEventText(bytes.subarray(0, keep).toString("utf8"));
     errors.push(...parsed.errors.map((error) => `${file.name}: ${error}`));
     errors.push(...walkChain(file.name, parsed.events, walk, checkpointSeq));
+    const tail = classifyLedgerTail(bytes, walk.expectedSeq, walk.prevHash);
+    if (tail.kind === "truncated") {
+      tails.push({ file, ns: file.name, action: "truncated", droppedBytes: tail.droppedBytes });
+      continue;
+    }
+    if (tail.kind === "tampered") {
+      // A complete line that does not continue the chain may be tampering: it
+      // is NOT a crash artifact, so the repair refuses without truncating it.
+      errors.push(`${file.name}: last line is complete but invalid (potential tampering): ${tail.reason}`);
+      if (tail.event !== null) {
+        // Readers/verify still parse the complete line, so the pre-repair
+        // checkpoint (documented as verify's view) counts it too; the repair
+        // refuses on the error above and writes nothing.
+        walkChain(file.name, [tail.event], walk, checkpointSeq);
+      }
+      continue;
+    }
+    // Complete and chain-consistent: the only damage is the missing "\n". The
+    // event is part of the ledger, so the pre-repair checkpoint and count must
+    // include it (the recovered event is never deleted).
+    errors.push(...walkChain(file.name, [tail.event], walk, checkpointSeq));
+    tails.push({ file, ns: file.name, action: "newline", droppedBytes: 0, event: tail.event });
   }
   const actual: SecurityLedgerHeadClaim = {
     seq: walk.last?.seq ?? 0,
@@ -1080,7 +1316,7 @@ function scanLedgerForRepair(root: string): {
     count: walk.count,
   };
   return {
-    torn,
+    tails,
     errors,
     count: walk.count,
     last: walk.last,
@@ -1101,11 +1337,15 @@ function scanLedgerForRepair(root: string): {
  * WITHOUT writing anything, because rebuilding the head of a broken ledger would
  * launder that damage into a healthy checkpoint.
  *
- * A torn tail (a last line without its trailing "\n") is the one crash artifact
- * this path may truncate: like the append path, it is truncated back to the last
- * newline under the same lock and anchored as `security.repaired` (file name and
- * dropped bytes), and only then is the head read/rebuilt. A complete but invalid
- * line is never a torn tail, so it is never truncated or rewritten.
+ * An unterminated last line is CLASSIFIED, never blindly truncated (same rules
+ * as the append path): a complete, chain-consistent event whose only damage is
+ * the missing "\n" is recovered by restoring that newline (the event is never
+ * deleted) and counts as part of the pre-repair chain; an incomplete JSON
+ * prefix (a true crash artifact) is truncated back to the last newline; complete
+ * JSON that does not continue the chain is potential tampering and refuses the
+ * repair with the ledger byte-identical. Every repaired tail is anchored as
+ * `security.repaired` (file name, action and dropped bytes) under the same lock
+ * before the head is read/rebuilt.
  *
  * On success the rebuild is anchored in the chain itself: the repair events are
  * appended and the new head points at the last one, so `verifySecurityLedger` is
@@ -1113,13 +1353,16 @@ function scanLedgerForRepair(root: string): {
  * (`head-missing`/`head-invalid`/`count|hash|seq-mismatch`/`head-behind`) is
  * recorded first as a `security.repaired` event (`ns=state/security-head.json`,
  * detail = reason + previous/expected/actual seq+count+hash + actor); a
- * consistent head is simply advanced to the torn-tail evidence. An empty ledger
- * is re-baselined from the zero head (seq 0 / genesis), exactly like the state
- * before the first append.
+ * consistent head is simply advanced to the tail-repair evidence. An empty
+ * ledger is re-baselined from the zero head (seq 0 / genesis), exactly like the
+ * state before the first append.
  *
- * Idempotent: a consistent head with no torn tail is a no-op (`ok:true`,
- * `repaired:false`), so running the CLI twice is safe. Failures are returned,
- * never thrown (the operator sees `ok:false` + `error` and the CLI exits 1).
+ * Idempotent: a consistent head with no unterminated tail is a no-op
+ * (`ok:true`, `repaired:false`), so running the CLI twice is safe. Failures are
+ * returned, never thrown (the operator sees `ok:false` + `error` and the CLI
+ * exits 1). Once a tail was changed, `tornTails` is populated even if the
+ * evidence append or the head write then fails: the ledger bytes are already
+ * different, so the caller must never report "nothing written".
  */
 export function repairSecurityLedgerHead(
   root: string,
@@ -1130,6 +1373,7 @@ export function repairSecurityLedgerHead(
     ok: false,
     repaired: false,
     tornTailRepaired: false,
+    tornTails: [],
     reason: null,
     before,
     after: null,
@@ -1153,9 +1397,10 @@ export function repairSecurityLedgerHead(
   }
   try {
     // Read the COMPLETE lines before touching a byte: the surviving chain must
-    // verify first, so a completed-but-invalid line still refuses the repair
-    // untouched (the documented "a broken chain writes nothing" rule) while a
-    // torn tail — the only crash artifact this path may truncate — is collected.
+    // verify first, so a complete-but-invalid line still refuses the repair
+    // untouched (the documented "a broken chain writes nothing" rule) while the
+    // two repairable crash artifacts (incomplete prefix / complete event that
+    // only lost its newline) are collected and classified.
     const scan = scanLedgerForRepair(root);
     if (scan.errors.length > 0) {
       return refused(
@@ -1192,36 +1437,61 @@ export function repairSecurityLedgerHead(
       appends.push({ event, stamp });
       return event;
     };
-    // 1) A torn tail is truncated under the SAME append lock as the append path
-    //    and anchored in the chain, so verification is clean afterwards and the
-    //    dropped bytes stay visible as evidence. A complete line is never a torn
-    //    tail and is never truncated (the preflight above refuses that store).
+    // 1) Each classified tail is repaired under the SAME append lock as the
+    //    append path and anchored in the chain, so verification is clean
+    //    afterwards: an incomplete prefix is truncated (dropped bytes kept as
+    //    evidence), a complete event only lost its newline is recovered by
+    //    restoring it (no bytes dropped, the event is kept). A complete but
+    //    inconsistent line is never treated as a torn tail (the preflight
+    //    above refuses that store).
     let tornTailRepaired = false;
+    const tornTails: SecurityLedgerTornTail[] = [];
     let lastEvent: SecurityEvent | null = null;
     try {
-      for (const file of scan.torn) {
-        const droppedBytes = repairTornTail(file);
-        if (droppedBytes === null) {
-          // Gone (or already complete) between the scan and the truncation.
-          continue;
+      for (const tail of scan.tails) {
+        if (tail.action === "newline") {
+          if (!restoreTornTailNewline(tail.file)) {
+            continue;
+          }
+          lastEvent = next(
+            tail.ns,
+            "dropped=0B; complete event line was missing its trailing newline (crash artifact); newline restored by the explicit head repair",
+          );
+        } else {
+          const droppedBytes = truncateTornTail(tail.file);
+          if (droppedBytes === null) {
+            // Gone (or already complete) between the scan and the truncation.
+            continue;
+          }
+          tail.droppedBytes = droppedBytes;
+          lastEvent = next(
+            tail.ns,
+            `dropped=${String(droppedBytes)}B; torn tail without a trailing newline truncated to the last newline by the explicit head repair`,
+          );
         }
         tornTailRepaired = true;
-        lastEvent = next(
-          file.name,
-          `dropped=${String(droppedBytes)}B; torn tail without a trailing newline truncated to the last newline by the explicit head repair`,
-        );
+        tornTails.push({ ns: tail.ns, droppedBytes: tail.droppedBytes, action: tail.action });
       }
     } catch (err) {
+      // The failing tail may already have changed (a write can fail after the
+      // bytes landed), so it is reported as changed too: the caller must never
+      // be told the ledger is untouched when it may not be.
+      const inFlight = scan.tails[tornTails.length];
+      if (inFlight !== undefined) {
+        tornTails.push({ ns: inFlight.ns, droppedBytes: inFlight.droppedBytes, action: inFlight.action });
+        tornTailRepaired = true;
+      }
       return {
         ok: false,
         repaired: false,
         tornTailRepaired,
+        tornTails,
         reason,
         before: scan.checkpoint,
         after: null,
         event: null,
         actor,
-        error: `cannot truncate the torn security ledger tail: ${String(err)}`,
+        error: `cannot repair the torn security ledger tail: ${String(err)}`,
       };
     }
     // 2) A real head disagreement is anchored before the rebuild so the repair
@@ -1231,8 +1501,19 @@ export function repairSecurityLedgerHead(
       lastEvent = next(SECURITY_HEAD_REL, headRepairDetail(scan.checkpoint, actor));
     }
     if (lastEvent === null) {
-      // A consistent head with no torn tail: idempotent no-op, nothing written.
-      return { ok: true, repaired: false, tornTailRepaired: false, reason: null, before: scan.checkpoint, after: null, event: null, actor };
+      // A consistent head with no repairable tail: idempotent no-op, nothing
+      // written (so an empty tornTails is truthful).
+      return {
+        ok: true,
+        repaired: false,
+        tornTailRepaired: false,
+        tornTails: [],
+        reason: null,
+        before: scan.checkpoint,
+        after: null,
+        event: null,
+        actor,
+      };
     }
     let written = 0;
     try {
@@ -1247,6 +1528,9 @@ export function repairSecurityLedgerHead(
         ok: false,
         repaired: false,
         tornTailRepaired,
+        // Even when no evidence line landed, a repaired tail means the ledger
+        // bytes already changed: the caller must not claim "nothing written".
+        tornTails,
         reason,
         before: scan.checkpoint,
         after: null,
@@ -1270,6 +1554,7 @@ export function repairSecurityLedgerHead(
         ok: false,
         repaired: false,
         tornTailRepaired,
+        tornTails,
         reason,
         before: scan.checkpoint,
         after: null,
@@ -1288,6 +1573,7 @@ export function repairSecurityLedgerHead(
       ok: afterOk,
       repaired: afterOk,
       tornTailRepaired,
+      tornTails,
       reason,
       before: scan.checkpoint,
       after,

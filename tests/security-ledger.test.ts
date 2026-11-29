@@ -288,6 +288,78 @@ describe("security ledger chain", () => {
     expect(verification.errors.some((error) => error.includes("unparseable"))).toBe(true);
   });
 
+  test("a complete valid tail line without a trailing newline is recovered by the append, never truncated", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const file = ledgerFile();
+    // Realistic crash: the second event line is COMPLETE JSON, but the write of
+    // its trailing newline never landed. The crash artifact is the newline only,
+    // so the event must be recovered, never deleted as a "torn tail".
+    writeFileSync(file, readFileSync(file, "utf8").replace(/\n$/, ""));
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+
+    const appended = recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "after crash" });
+    expect(appended).toBeDefined();
+    expect(appended?.seq).toBe(4);
+    const events = readEvents();
+    expect(events.map((event) => event.action)).toEqual(["restore.applied", "purge.hard", "security.repaired", "notes.revoked"]);
+    // The complete event is recovered, not dropped: its content is still there.
+    expect(events[1]?.detail).toBe("two");
+    const repair = events[2];
+    expect(repair?.ns).toBe(ledgerFiles()[0] ?? "");
+    expect(repair?.detail).toContain("dropped=0B");
+    expect(repair?.detail).toContain("newline restored");
+    const stored = readFileSync(file, "utf8");
+    expect(stored.endsWith("\n")).toBe(true);
+    expect(stored).toContain('"detail":"two"');
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 4, checkpoint: { ok: true } });
+  });
+
+  test("a complete but chain-inconsistent tail line without a newline refuses the append with zero bytes written", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const file = ledgerFile();
+    // Complete JSON, valid event shape, but the edited detail no longer matches
+    // the hash: that is tamper evidence, not a torn crash artifact, so the append
+    // must not "repair" (truncate) it away.
+    const tampered = readFileSync(file, "utf8").replace('"detail":"two"', '"detail":"rewritten"').replace(/\n$/, "");
+    writeFileSync(file, tampered);
+    const before = readFileSync(file, "utf8");
+    const headBefore = readFileSync(join(root, SECURITY_HEAD_REL), "utf8");
+
+    const appended = recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "after tamper" });
+    expect(appended).toBeUndefined();
+    // Zero bytes written: no newline added, no truncation, no evidence event.
+    expect(readFileSync(file, "utf8")).toBe(before);
+    expect(readFileSync(join(root, SECURITY_HEAD_REL), "utf8")).toBe(headBefore);
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+    const verification = verifySecurityLedger(root);
+    expect(verification.ok).toBe(false);
+    expect(verification.count).toBe(2);
+    expect(verification.errors.some((error) => error.includes("hash mismatch"))).toBe(true);
+
+    // Complete JSON that is not even an event shape is tampering evidence too,
+    // not a partial write: the append refuses without rewriting the tail.
+    const completeLine = before.slice(0, before.lastIndexOf("\n") + 1);
+    writeFileSync(file, `${completeLine}null`);
+    const shapeBytes = readFileSync(file, "utf8");
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after shape tamper" })).toBeUndefined();
+    expect(readFileSync(file, "utf8")).toBe(shapeBytes);
+    expect(shapeBytes.endsWith("null")).toBe(true);
+
+    // The same refusal covers a complete event that is merely out of sequence or
+    // detached from the chain (valid shape, valid hash FORMAT, wrong chain link).
+    const first = JSON.parse(completeLine.trim()) as SecurityEvent;
+    const outOfSeq = JSON.stringify({ ...first, seq: 5 });
+    writeFileSync(file, `${completeLine}${outOfSeq}`);
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after seq tamper" })).toBeUndefined();
+    expect(readFileSync(file, "utf8").endsWith(outOfSeq)).toBe(true);
+    const detached = JSON.stringify({ ...first, seq: 2, prevHash: SECURITY_LEDGER_GENESIS });
+    writeFileSync(file, `${completeLine}${detached}`);
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after link tamper" })).toBeUndefined();
+    expect(readFileSync(file, "utf8").endsWith(detached)).toBe(true);
+  });
+
   test("the chain continues across monthly files and verifies", () => {
     recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "current" });
     const future = new Date(Date.now() + 62 * 24 * 60 * 60 * 1000).toISOString();
@@ -1016,6 +1088,8 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
     expect(result.event).toMatchObject({ seq: 3, action: "security.repaired", ns: ledgerFiles()[0] ?? "" });
     expect(result.event?.detail).toContain("dropped=");
     expect(result.event?.detail).toContain("torn tail");
+    // The changed tail is reported on the result (the CLI prints it on failure too).
+    expect(result.tornTails).toEqual([{ ns: ledgerFiles()[0] ?? "", droppedBytes: torn.length, action: "truncated" }]);
     // Exactly ONE repair event: the torn tail is anchored and the consistent
     // head is advanced to it (no invented head-behind evidence).
     expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(1);
@@ -1032,6 +1106,169 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
     const again = repairSecurityLedgerHead(root);
     expect(again).toMatchObject({ ok: true, repaired: false, tornTailRepaired: false, event: null, after: null });
     expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(1);
+  });
+
+  test("a complete event that only lost its trailing newline is restored by the explicit repair (never deleted)", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const file = ledgerFile();
+    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
+    const events = lines.map((line) => JSON.parse(line) as SecurityEvent);
+    // Realistic crash: the second event line is complete, only its trailing
+    // newline is missing AND the head checkpoint did not advance past the first
+    // event. Before P1-1 this was "truncated", silently deleting the event.
+    writeFileSync(file, lines.join("\n"));
+    writeFileSync(
+      headPath(),
+      `${JSON.stringify({ version: SECURITY_HEAD_VERSION, seq: events[0]?.seq, hash: events[0]?.hash, count: 1, updatedAt: events[0]?.at })}\n`,
+    );
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({
+      reason: "head-behind",
+      actual: { seq: 2, count: 2 },
+    });
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: "head-behind", actor: "ops" });
+    // The pre-repair checkpoint is the UN-truncated one: the recovered event
+    // counts, so the crash window is head-behind (not count-mismatch).
+    expect(result.before).toMatchObject({
+      reason: "head-behind",
+      expected: { seq: 1, count: 1 },
+      actual: { seq: 2, count: 2 },
+    });
+    expect(result.tornTails).toEqual([{ ns: ledgerFiles()[0] ?? "", droppedBytes: 0, action: "newline" }]);
+    // Tail evidence first, then the head-repair evidence (the head was behind).
+    expect(result.event).toMatchObject({ seq: 4, action: "security.repaired", ns: SECURITY_HEAD_REL });
+    const stored = readFileSync(file, "utf8");
+    expect(stored).toContain('"detail":"two"');
+    expect(stored.endsWith("\n")).toBe(true);
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 4, checkpoint: { ok: true } });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+  });
+
+  test("a complete event with a missing newline and a CONSISTENT head is recovered without inventing a head repair", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const file = ledgerFile();
+    // Only the trailing newline is missing: verification/checkpoint are already
+    // green (the complete line parses), but the append path used to truncate it.
+    writeFileSync(file, readFileSync(file, "utf8").replace(/\n$/, ""));
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 2, checkpoint: { ok: true } });
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: null });
+    expect(result.tornTails).toEqual([{ ns: ledgerFiles()[0] ?? "", droppedBytes: 0, action: "newline" }]);
+    expect(result.event).toMatchObject({ seq: 3, action: "security.repaired", ns: ledgerFiles()[0] ?? "" });
+    expect(result.event?.detail).toContain("newline restored");
+    const stored = readFileSync(file, "utf8");
+    expect(stored).toContain('"detail":"one"');
+    expect(stored).toContain('"detail":"two"');
+    expect(stored.endsWith("\n")).toBe(true);
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 3, checkpoint: { ok: true } });
+  });
+
+  test("a complete but chain-inconsistent tail without a newline is refused with zero bytes written", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const file = ledgerFile();
+    // Complete JSON with a valid event shape, but the edited detail no longer
+    // matches the hash: potential tampering, NOT a crash artifact. The newline
+    // is not even added and no event is appended.
+    writeFileSync(
+      file,
+      readFileSync(file, "utf8").replace('"detail":"two"', '"detail":"rewritten"').replace(/\n$/, ""),
+    );
+    const ledgerBefore = readFileSync(file, "utf8");
+    const headBefore = readFileSync(headPath(), "utf8");
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({
+      ok: false,
+      repaired: false,
+      tornTailRepaired: false,
+      tornTails: [],
+      event: null,
+      after: null,
+    });
+    expect(result.error).toContain("complete but invalid");
+    expect(result.error).toContain("potential tampering");
+    expect(result.error).toContain("hash mismatch");
+    // `before` is verify's view of the UN-repaired ledger (the complete tail
+    // line is countable), not a truncated scan.
+    expect(result.before).toEqual(verifySecurityLedger(root).checkpoint);
+    expect(result.before.actual).toMatchObject({ seq: 2, count: 2 });
+    // Zero bytes written: no newline restore, no truncation, no evidence event.
+    expect(readFileSync(file, "utf8")).toBe(ledgerBefore);
+    expect(readFileSync(file, "utf8").endsWith("\n")).toBe(false);
+    expect(readFileSync(headPath(), "utf8")).toBe(headBefore);
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+    expect(verifySecurityLedger(root).ok).toBe(false);
+
+    // A tail that parses as JSON but is not an event (no shape) is tamper
+    // evidence as well: it is refused without being completed or truncated.
+    const completeLine = ledgerBefore.slice(0, ledgerBefore.lastIndexOf("\n") + 1);
+    writeFileSync(file, `${completeLine}null`);
+    const shapeBefore = readFileSync(file, "utf8");
+    const shapeResult = repairSecurityLedgerHead(root);
+    expect(shapeResult).toMatchObject({ ok: false, repaired: false, tornTails: [], event: null, after: null });
+    expect(shapeResult.error).toContain("does not match the security event shape");
+    expect(readFileSync(file, "utf8")).toBe(shapeBefore);
+    expect(readFileSync(file, "utf8").endsWith("null")).toBe(true);
+  });
+
+  test("a truncation whose evidence append fails reports the changed tail: the ledger is already different", () => {
+    // Put the events in a PAST month and block the CURRENT month's ledger path
+    // with a directory: the evidence append then fails with EISDIR (the same
+    // shape as ENOSPC/EACCES after the truncation already happened). The past
+    // month is date-relative so the block target stays the CURRENT month.
+    const nowDate = new Date();
+    const past = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() - 2, 5)).toISOString();
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one", at: past });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two", at: past });
+    const file = ledgerFile();
+    const torn = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+    writeFileSync(file, readFileSync(file, "utf8") + torn);
+    const bytesBefore = readFileSync(file).length;
+    mkdirSync(join(ledgerDir(), `ledger-${new Date().toISOString().slice(0, 7)}.jsonl`), { recursive: true });
+
+    const result = repairSecurityLedgerHead(root);
+    expect(result).toMatchObject({ ok: false, repaired: false, tornTailRepaired: true, event: null, after: null });
+    expect(result.error).toContain("cannot append the security ledger repair evidence");
+    // The result says WHAT changed even though the evidence is not anchored, so
+    // the CLI can never report "nothing written" for this run.
+    expect(result.tornTails).toHaveLength(1);
+    expect(result.tornTails[0]).toMatchObject({ ns: ledgerFiles()[0] ?? "", action: "truncated" });
+    expect(result.tornTails[0]?.droppedBytes).toBe(torn.length);
+    const bytesAfter = readFileSync(file).length;
+    expect(bytesAfter).toBe(bytesBefore - torn.length);
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+    // The surviving chain still verifies (the checkpoint already described it),
+    // which is exactly why the dropped bytes must be reported: nothing else on
+    // disk records them any more.
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, checkpoint: { ok: true } });
+  });
+
+  test("a head write failure after a tail repair keeps both the changed tail and the anchored evidence on the result", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    const outside = join(root, "outside-head.json");
+    writeFileSync(outside, "do-not-touch");
+    unlinkSync(headPath());
+    symlinkSync(outside, headPath());
+    const file = ledgerFile();
+    const torn = '{"v":1,"seq":2,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+    writeFileSync(file, readFileSync(file, "utf8") + torn);
+
+    const result = repairSecurityLedgerHead(root);
+    expect(result).toMatchObject({ ok: false, repaired: false, tornTailRepaired: true, after: null });
+    expect(result.error).toContain("cannot write the rebuilt security head");
+    expect(result.tornTails).toEqual([{ ns: ledgerFiles()[0] ?? "", droppedBytes: torn.length, action: "truncated" }]);
+    // The evidence lines (tail + head-invalid) are already anchored; the tail
+    // bytes are already gone: a "nothing written" report would be wrong twice.
+    expect(result.event?.seq).toBe(3);
+    expect(result.event?.ns).toBe(SECURITY_HEAD_REL);
+    expect(readFileSync(file, "utf8")).not.toContain(torn);
+    expect(readFileSync(outside, "utf8")).toBe("do-not-touch");
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(2);
   });
 
   test("a torn tail with a missing head repairs both: tail evidence, then head rebuild evidence", () => {

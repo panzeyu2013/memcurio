@@ -243,11 +243,11 @@ prune（引擎内自动执行，无 CLI；两阶段、可恢复）：
 安全账本（G4，state/security/ledger-<yyyy-mm>.jsonl + state/security-head.json）
   13 个必须长期留存的动作（security.repaired / security.head_mismatch / restore.* / recovery.conflict_resolved /
   purge.hard / write.approval / history.failed / notes.revoked / notes.revoke_rejected）以 sha256 链 + 连续 seq 追加；
-  O_APPEND+fsync、跨进程 .append.lock、残尾截断记 security.repaired（append 或显式 repair）；事件 fsync 之后原子写 head（seq/hash/count，0600），
+  O_APPEND+fsync、跨进程 .append.lock、残尾三态（完整合法缺换行→补换行恢复；半行→截断；完整非法→拒绝且零字节写）记 security.repaired（append 或显式 repair）；事件 fsync 之后原子写 head（seq/hash/count，0600），
   「链仍自洽但尾被裁/最新月被删」由 head 检查点发现（verify.checkpoint 7 种 reason；summary.checkpointOk/bytes）；
   operator 入口 scripts/memcurio-restore.ts security verify|list（exit 0 clean / 1 finding / 2 usage）；
-  head 显式修复 security verify --repair-head --confirm：同一 append 锁内先验链（链坏拒绝、不写），
-  否则先追加 security.repaired（reason + prev/expected/actual + actor）再按账本文件重建 head（空账本=零 head；幂等）
+  head 显式修复 security verify --repair-head --confirm：同一 append 锁内先验链（链坏/完整非法行拒绝、零字节写），
+  否则先处理残尾并逐条记 security.repaired，再按 head 状态追加证据（reason + prev/expected/actual + actor）并按账本文件重建 head（空账本=零 head；head 一致且无残尾时幂等）
   非崩溃类 head 不一致先记 security.head_mismatch 再重建头（head-behind 崩溃窗口除外）；
   fail-soft（写不进不影响业务动作）；head 与账本同受 store 写权限约束，能重写整份文件的本地写者可重算链与 head，
   两者一起删除会退化成健康空账本，故非 HMAC/外部锚定；无大小上限（月度文件只增）

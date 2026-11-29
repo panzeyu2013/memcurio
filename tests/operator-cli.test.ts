@@ -8,7 +8,7 @@
  * applyGeneration (a hand edit mid-apply), not a hand-written directory.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -518,10 +518,17 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     };
   }
 
+  interface TornTailJson {
+    ns: string;
+    droppedBytes: number;
+    action: "newline" | "truncated";
+  }
+
   interface RepairJson {
     ok: boolean;
     repaired: boolean;
     tornTailRepaired: boolean;
+    tornTails: TornTailJson[];
     reason: string | null;
     actor: string;
     error?: string;
@@ -755,6 +762,135 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     expect(result.event?.detail).toContain("dropped=");
     expect(result.after).toMatchObject({ ok: true });
     expect((await runCli(["security", "verify", "--root", root])).code).toBe(0);
+  });
+
+  /** Incomplete crash artifact (not newline-terminated). */
+  const TORN_TAIL = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+
+  /** Two PAST-month events plus an incomplete crash tail, with a directory
+   *  blocking the CURRENT month's ledger path: the repair truncates the tail and
+   *  then the evidence append fails with EISDIR (ENOSPC/EACCES after the
+   *  truncation behave the same way). */
+  function seedTruncationWithFailingEvidenceAppend(): { file: string; name: string } {
+    // Date-relative past month so the evidence append always targets the
+    // CURRENT month, whose ledger path this helper blocks with a directory.
+    const nowDate = new Date();
+    const past = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth() - 2, 5)).toISOString();
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "event-0", at: past });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "event-1", at: past });
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    const name = file.slice(file.lastIndexOf("/") + 1);
+    writeFileSync(file, readFileSync(file, "utf8") + TORN_TAIL);
+    mkdirSync(join(securityDir(), `ledger-${new Date().toISOString().slice(0, 7)}.jsonl`), { recursive: true });
+    return { file, name };
+  }
+
+  test("a repair recovers a complete event that only lost its newline (human + JSON)", async () => {
+    appendEvents(2);
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    writeFileSync(file, readFileSync(file, "utf8").replace(/\n$/, ""));
+
+    // Human face: applied (a crash artifact was repaired), never "nothing to do".
+    const human = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm"]);
+    expect(human.code).toBe(0);
+    expect(human.stderr).toBe("");
+    expect(human.stdout).toContain("security ledger head repair applied");
+    expect(human.stdout).toContain("torn tail");
+    expect(human.stdout).toContain("newline restored");
+    const afterHuman = await runCli(["security", "verify", "--root", root]);
+    expect(afterHuman.code).toBe(0);
+    expect(afterHuman.stdout).toContain("checkpoint  ok");
+    // The complete event was kept, only the newline was added.
+    expect(readFileSync(file, "utf8")).toContain('"detail":"event-1"');
+    expect(readFileSync(file, "utf8").endsWith("\n")).toBe(true);
+    expect(listSecurityEvents(root).map((event) => event.detail)).toContain("event-1");
+
+    // JSON face: the changed tail is machine-readable.
+    writeFileSync(file, readFileSync(file, "utf8").replace(/\n$/, ""));
+    const jsonRun = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm", "--json"]);
+    expect(jsonRun.code).toBe(0);
+    const result = JSON.parse(jsonRun.stdout) as RepairJson;
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: null });
+    expect(result.tornTails).toEqual([{ ns: ledgerFiles()[0] as string, droppedBytes: 0, action: "newline" }]);
+    expect(result.event?.action).toBe("security.repaired");
+    expect((await runCli(["security", "verify", "--root", root])).code).toBe(0);
+  });
+
+  test("security verify --repair-head --confirm refuses a complete but inconsistent tail without adding a newline (nothing written)", async () => {
+    appendEvents(2);
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    // Complete JSON with a valid event shape, but the edited detail no longer
+    // matches the hash: potential tampering, not a crash artifact. Unlike a torn
+    // tail, this one is NOT completed with a newline or truncated.
+    writeFileSync(
+      file,
+      readFileSync(file, "utf8").replace('"detail":"event-1"', '"detail":"rewritten"').replace(/\n$/, ""),
+    );
+    const ledgerBefore = readFileSync(file, "utf8");
+    const headBefore = readFileSync(join(root, "state", "security-head.json"), "utf8");
+
+    const run = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm"]);
+    expect(run.code).toBe(1);
+    expect(run.stderr).toContain("refused");
+    // "nothing written" is TRUE here: no newline, no truncation, no evidence.
+    expect(run.stderr).toContain("nothing written");
+    expect(run.stderr).toContain("potential tampering");
+    expect(readFileSync(file, "utf8")).toBe(ledgerBefore);
+    expect(readFileSync(file, "utf8").endsWith("\n")).toBe(false);
+    expect(readFileSync(join(root, "state", "security-head.json"), "utf8")).toBe(headBefore);
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+  });
+
+  test("a truncation whose evidence append fails is reported as changed, never as nothing written (--json)", async () => {
+    const { file, name } = seedTruncationWithFailingEvidenceAppend();
+    const bytesBefore = readFileSync(file).length;
+    const run = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm", "--json"]);
+    expect(run.code).toBe(1);
+    const result = JSON.parse(run.stdout) as RepairJson;
+    expect(result).toMatchObject({ ok: false, repaired: false, tornTailRepaired: true, event: null, after: null });
+    expect(result.error).toContain("cannot append the security ledger repair evidence");
+    expect(result.tornTails).toEqual([{ ns: name, droppedBytes: TORN_TAIL.length, action: "truncated" }]);
+    // The ledger bytes really changed before the failure; no evidence event landed.
+    expect(readFileSync(file).length).toBe(bytesBefore - TORN_TAIL.length);
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+  });
+
+  test("a truncation whose evidence append fails is reported as changed, never as nothing written (human)", async () => {
+    const { file, name } = seedTruncationWithFailingEvidenceAppend();
+    const bytesBefore = readFileSync(file).length;
+    const run = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm"]);
+    expect(run.code).toBe(1);
+    expect(run.stdout).toBe("");
+    // The old bug: "refused (nothing written)" even though 87 B were truncated.
+    expect(run.stderr).not.toContain("nothing written");
+    expect(run.stderr).toContain("ledger already changed");
+    expect(run.stderr).toContain("evidence NOT anchored");
+    expect(run.stderr).toContain(`${name} truncated, ${String(TORN_TAIL.length)} B dropped`);
+    expect(run.stderr).toContain("do not retry");
+    expect(readFileSync(file).length).toBe(bytesBefore - TORN_TAIL.length);
+  });
+
+  test("a head write failure after a tail repair still exposes the changed tail and anchored evidence (--json)", async () => {
+    appendEvents(1);
+    const file = join(securityDir(), ledgerFiles()[0] as string);
+    const name = file.slice(file.lastIndexOf("/") + 1);
+    writeFileSync(file, readFileSync(file, "utf8") + TORN_TAIL.replace('"seq":3', '"seq":2'));
+    const outside = join(root, "outside-head.json");
+    writeFileSync(outside, "do-not-touch");
+    const headPath = join(root, "state", "security-head.json");
+    unlinkSync(headPath);
+    symlinkSync(outside, headPath);
+
+    const run = await runCli(["security", "verify", "--root", root, "--repair-head", "--confirm", "--json"]);
+    expect(run.code).toBe(1);
+    const result = JSON.parse(run.stdout) as RepairJson;
+    expect(result).toMatchObject({ ok: false, repaired: false, tornTailRepaired: true, after: null });
+    expect(result.error).toContain("cannot write the rebuilt security head");
+    expect(result.tornTails).toEqual([{ ns: name, droppedBytes: TORN_TAIL.length, action: "truncated" }]);
+    expect(result.event).toMatchObject({ seq: 3, ns: "state/security-head.json", action: "security.repaired" });
+    expect(readFileSync(file, "utf8")).not.toContain(TORN_TAIL);
+    expect(readFileSync(outside, "utf8")).toBe("do-not-touch");
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(2);
   });
 
   test("security verify --repair-head --confirm refuses a torn tail next to complete tamper evidence (exit 1, nothing written)", async () => {

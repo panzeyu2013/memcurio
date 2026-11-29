@@ -8,7 +8,7 @@
 
 - 两个 backend 走同一条 `searchMemory()` 路径、同一 fixture、同一 baseline；差异只在候选集（lexical 全 workspace 扫描 / fts5 索引 MATCH），打分、去重、注入过滤与 redaction 共用。
 - fts5 的索引在 query 循环前显式构建一次（`refreshSearchIndex`），构建耗时单独记录，不混入两个 backend 共用的 latency 百分位；查询全部在 warm index 上执行。
-- 报告里的 `searchBackendFallbacks` = `search.backend_fallback` 审计行数：任何 fts5 尝试抛错都会被 lexical 接住，没有这个计数就无法证明 A/B 真的走了 fts5。
+- 报告里的 `searchBackendFallbacks` = `search.backend_fallback` 审计行数：任何 fts5 尝试抛错都会被 lexical 接住，没有这个计数就无法证明 A/B 真的走了 fts5。`--backend` 也作用于 legacy-retrieval suite：retrieval 与 legacy 两条 suite 都记录 `extra.backend`、`metrics.searchIndexBuildMs` 与 `metrics.searchBackendFallbacks`，选择集不含检索 suite 时 `--backend fts5` 会在 stderr 警告；默认 lexical 报告不写这两个 metrics 键。
 - 两次 fts5 运行（忽略 timing 与构建耗时）报告逐字节相同：指标确定，可复跑。
 
 ## 结果：检索质量与安全指标（125 queries）
@@ -29,7 +29,7 @@
 | leakageCount | 0 | 0 | 0 |
 | secretPatternHits | 0 | 0 | 0 |
 
-配对比较（candidate=fts5 vs committed lexical baseline，bootstrap 2000 resamples / seed 20261128）：其余指标 delta 全 0；恒等/样本不足项的 95% CI 为 null，McNemar p 为 null 或 1；唯一非零是 `hitTokens`。
+配对比较（candidate=fts5 vs committed lexical baseline，bootstrap 2000 resamples / seed 20261128）：20 项比较里 18 项 delta=0，其中 17 项 95% CI=[0,0]、仅 `pinnedRecallAt5`(holdout)（0 units）为 null；McNemar p 只在配对取值全为 0/1 时计算，20 项里 15 项为 1、其余 5 项（连续指标与 0-unit 项）为 null；唯一非零是 `hitTokens`（all Δ+0.1892、holdout Δ+1.0870，两个 CI 都含 0）。
 
 ## 结果：成本与输出形状
 
@@ -37,12 +37,14 @@
 |---|---|---|---|
 | hitTokens 均值 (all) | 182.4865 | 182.6757 | Δ +0.1892，95% CI [-1.7847, 2.0991]（含 0） |
 | hitTokens 均值 (holdout) | 188.2609 | 189.3478 | Δ +1.0870，95% CI [-2.8261, 5.6554]（含 0） |
-| hitTokensP95 | 229.5 | 233 | 单条 query 的命中块大 1 token（见下） |
-| latency p50 / p95 | 4.19ms / 10.96ms | 3.88ms / 8.52ms | 同机交替各 3 次的中位数；运行间波动与差值同量级（见下） |
+| hitTokensP95 | 229.5 | 233 | 111 个 hitTokens 单元中 22 个不同（-48…+42），P95 位移来自分布重排（见下） |
+| latency p50 / p95 | 3.53ms / 6.89ms | 3.13ms / 6.26ms | 同机交替各 5 次的中位数；中位差 p50 0.40ms / p95 0.63ms 大于组内极差（见下） |
 | 索引构建 | — | 14–27ms 空闲口径（258 行语料；v1 fixture 12ms；并发覆盖率下实测约 34ms） | 一次构建，revision 未变不复建 |
 | backend fallback | — | 0 / 125 | fts5 全部真正走索引 |
 
-延迟只在同机交替运行的 3 组里取中位数：lexical p50 4.19ms / p95 10.96ms（p95 单次 7.55–11.41ms），fts5 p50 3.88ms / p95 8.52ms（p95 单次 6.77–10.21ms）。差值（约 8%/22%）小于 run-to-run 波动，且在 258 行的小语料上本就不该期待索引收益；**延迟与构建耗时在本文不作为转正依据**。
+hitTokens 的位移不是「单条 query 的命中块恒定大 1 token」：111 个 hitTokens 单元里有 22 个不同（-48…+42），P95 229.5→233 来自命中块分布的重排。
+
+延迟只在同机交替运行的 5 组里取中位数：lexical p50 3.53ms / p95 6.89ms，fts5 p50 3.13ms / p95 6.26ms；中位差（约 11%/9%）实际大于两侧组内极差（p50 0.24/0.34ms、p95 0.53/0.45ms），即本轮差值大于 run-to-run 波动，不能简单归为噪声；但 258 行小语料上仍不足以证明索引收益，**延迟与构建耗时在本文不作为转正依据**。
 
 命中集合的差异面（不是指标回归）：125 条 query 中 37 条的 top-5 命中列表与 lexical 不同、5 条 `blocked` 计数不同；但**所有被标注（grade>0）的行集合与相对顺序完全一致**，差异只发生在 grade-0 行或它们之间的相对顺序。原因在两个 backend 的 df/IDF 口径：lexical 的 document frequency 统计全 workspace 命中行，fts5 只在 MATCH 候选集上按字面出现计数；这是 shared scorer 之上的候选集差异，不影响标注命中。
 
@@ -50,13 +52,13 @@ dev 语料的反向证据：在 v1（synthetic placeholder）上 fts5 的 20 项
 
 ## 判定
 
-**质量门槛：PASS（可转正）。** Recall@5 = 0.9753 ≥ 0.80，且与 lexical 完全持平（all/holdout 均 Δ0）；pinned/abstention/injection/redaction/leakage 等安全与契约指标全等；0 fallback；索引构建轻量（十几毫秒），查询延迟与 lexical 同量级（小语料上不足以证明收益）。
+**本 fixture 的质量闸门：PASS，不构成转正依据。** Recall@5 = 0.9753 ≥ 0.80，且与 lexical 完全持平（all/holdout 均 Δ0）；pinned/abstention/injection/redaction/leakage 等安全与契约指标全等；0 fallback；索引构建轻量（十几毫秒），查询延迟与 lexical 同数量级（小语料上不足以证明收益）。持平是结构性结果（grade>0 命中集合 0 差异），只能说明本 fixture 上 fts5 没有质量回归，不能外推为转正收益。
 
 **默认后端：本轮不切换，保持 lexical。** 切默认不是「改一个常量」，而是一次需要单独评审的变更，理由按最坏后果排序：
 
 1. **证据面不足以支撑默认切换**：v2 是单操作者、258 行的 de-identified 切片，manifest 自己声明不是一般化质量结论。fts5 的两个真实设计目标（大语料下索引的延迟收益、混合 CJK+ASCII 的覆盖/回退）在小语料上无法区分；lexical 的「任意子串 ASCII 召回」正是 fts5 有意不复现的能力（`search-backend.ts` 文件头），该风险在 v2 上没有出现，也没有被证伪。
 2. **确定性门禁会立刻红**：committed baseline 是 lexical 的。把默认切成 fts5 后 `eval:retrieval:v2` 因 `hitTokens` 均值 +0.19（tolerance=0）exit 1，必须先按 fts5 重 bless baseline 并说明 delta；这是 release 级动作，不能夹带在预览评估里（`--update-baseline --backend fts5` 已被 harness 拒绝，防止误 bless）。
-3. **预览面不一致**：工作台 `services/memory.search`、注入模拟器、`Adapter.buildDynamicContext` 仍不传 backend（见 `docs/todo.md` 的 FTS 预览路径条目），切默认后这些面会展示 lexical 结果，用户看到的两套检索行为不一致。
+3. **预览面不一致**：工作台 `services/memory.search`、注入模拟器、`Adapter.buildDynamicContext` 仍不传 backend（见 [docs/todo.md](todo.md) 的 FTS 预览路径条目），切默认后这些面会展示 lexical 结果，用户看到的两套检索行为不一致。
 4. **没有可复现的大语料 A/B**：能复现 fts5 优势的语料（≥2 万行、混合 CJK+ASCII）尚未进入 fixture；在小语料上「打平」既不能证明转正收益，也不能证明没有回退。
 
 ### 转正（切默认）的最小变更集

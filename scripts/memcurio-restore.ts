@@ -662,16 +662,42 @@ function printSecurityVerification(verification: SecurityLedgerVerification): vo
 }
 
 /** Human-readable `security verify --repair-head`: the before/after checkpoint
- *  claims, the appended evidence event, and — on failure — whether the store is
- *  genuinely untouched (a broken chain is never rebuilt from) or the evidence
- *  line was already anchored before the head write failed (never "nothing
- *  written" in that case: the event stays on disk). */
+ *  claims, the appended evidence event, every tail the run changed, and — on
+ *  failure — whether the store is genuinely untouched (a broken chain is never
+ *  rebuilt from) or bytes/evidence already landed. "nothing written" is only
+ *  printed when the ledger is byte-identical: a repaired tail (truncated or
+ *  newline restored) or an anchored evidence line means the ledger is already
+ *  different, so the operator is told not to retry instead. */
 function printSecurityRepair(result: SecurityLedgerHeadRepairResult): void {
   const claim = (value: { seq: number; count: number; hash: string } | null): string =>
     value === null ? "absent" : `seq ${String(value.seq)} count ${String(value.count)} hash ${shortHash(value.hash)}`;
+  /** One line per tail this run changed, so a failure can prove WHAT it already
+   *  did to the ledger ("truncated" dropped bytes / "newline" restored). */
+  const describeTail = (tail: SecurityLedgerHeadRepairResult["tornTails"][number]): string =>
+    tail.action === "newline"
+      ? `newline restored, 0 B dropped`
+      : `truncated, ${String(tail.droppedBytes)} B dropped`;
+  const tailsWereChanged = result.tornTailRepaired || result.tornTails.length > 0;
   if (!result.ok) {
     const anchored = result.event;
     if (anchored === null) {
+      if (tailsWereChanged) {
+        // The tails were already truncated/restored before the evidence append
+        // failed: the ledger is NOT untouched, so "nothing written" would be a
+        // lie. A retry cannot re-record the bytes this run already dropped.
+        console.error(
+          `security ledger head repair FAILED (ledger already changed, evidence NOT anchored): ${result.error ?? "unknown error"}`,
+        );
+        for (const tail of result.tornTails) {
+          console.error(`  changed     ${tail.ns} ${describeTail(tail)}`);
+        }
+        const dropped = result.tornTails.some((tail) => tail.action === "truncated");
+        console.error(
+          `  evidence    the security.repaired evidence line was NOT written — do not retry (${dropped ? "a retry cannot record the bytes this run already dropped" : "a retry cannot record the newline this run restored"})`,
+        );
+        console.error("  next        fix why state/security/ cannot be appended to, then security verify");
+        return;
+      }
       console.error(`security ledger head repair refused (nothing written): ${result.error ?? "unknown error"}`);
       const before = result.before;
       if (before.ok) {
@@ -688,6 +714,9 @@ function printSecurityRepair(result: SecurityLedgerHeadRepairResult): void {
     // would append a SECOND security.repaired event (C7 P2).
     if (result.after === null) {
       console.error(`security ledger head repair FAILED (head not rebuilt): ${result.error ?? "unknown error"}`);
+      for (const tail of result.tornTails) {
+        console.error(`  changed     ${tail.ns} ${describeTail(tail)}`);
+      }
       console.error(
         `  evidence    event seq ${String(anchored.seq)} ${anchored.action} ns=${anchored.ns} is already anchored on disk — do not retry (a retry appends another event)`,
       );
@@ -695,6 +724,9 @@ function printSecurityRepair(result: SecurityLedgerHeadRepairResult): void {
       return;
     }
     console.error(`security ledger head repair FAILED (head rebuilt, but the ledger no longer verifies): ${result.error ?? "unknown error"}`);
+    for (const tail of result.tornTails) {
+      console.error(`  changed     ${tail.ns} ${describeTail(tail)}`);
+    }
     console.error(
       `  evidence    event seq ${String(anchored.seq)} ${anchored.action} ns=${anchored.ns} is already anchored on disk — do not retry (a retry appends another event)`,
     );
@@ -708,7 +740,12 @@ function printSecurityRepair(result: SecurityLedgerHeadRepairResult): void {
   console.log(
     `security ledger head repair applied (reason=${result.reason ?? (result.tornTailRepaired ? "torn-tail repair only" : "unknown")})`,
   );
-  if (result.tornTailRepaired) {
+  if (result.tornTails.length > 0) {
+    console.log("  torn tail   repaired before the rebuild (see the security.repaired evidence)");
+    for (const tail of result.tornTails) {
+      console.log(`    ${tail.ns}  ${describeTail(tail)}`);
+    }
+  } else if (result.tornTailRepaired) {
     console.log("  torn tail   repaired before the rebuild (see the security.repaired evidence)");
   }
   console.log(`  before      ${claim(result.before.expected)} (recorded); actual was ${claim(result.before.actual)}`);

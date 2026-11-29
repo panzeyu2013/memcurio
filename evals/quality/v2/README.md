@@ -25,6 +25,11 @@ and `bun run eval:retrieval:v2`; CI and nightly run both next to the v1
 synthetic smoke (deterministic, no model, no network, <1s), and the v1 default
 (`evals/quality/v1`) is untouched.
 
+The `lexical` vs `fts5` A/B run on this fixture and the promotion gate that
+keeps `lexical` the default live in
+[docs/fts-preview-eval.md](../../../docs/fts-preview-eval.md); `--backend fts5`
+runs are report-only (`--no-gate`) and never bless a baseline.
+
 ## What runs (deterministic: no model, no network)
 
 | suite | kind | units | what it exercises |
@@ -100,9 +105,14 @@ of the pair and may never also be served as a `current` answer. The harness
 enforces this in `validateGoldQueries` and exits 2 on a line labelled both
 ways; the committed manifest records the policy as
 `gold.lineStatusPolicy = "line-exclusive"`. A fixture may only opt into mixed
-per-query labels by setting `lineStatusPolicy` to `per-query` **and**
-documenting why — this fixture does not: read-time stale filtering (B4) has to
-make one decision per block line, so a line cannot be both.
+per-query labels by setting `lineStatusPolicy` to `per-query` **and** a
+non-empty `manifest.gold.lineStatusNote` documenting why (the pre-rename
+`manifest.gold.note` is still read as a compatibility alias) — this fixture
+does not: read-time stale filtering (B4) has to make one decision per block
+line, so a line cannot be both. `bun run eval-collect.ts build` preserves the
+declaration and writes the documented key: `lineStatusNote` for a per-query
+fixture, the historical `note` for a line-exclusive one (so the committed
+manifest rebuilds byte-identically).
 
 Concretely, the `P0-2` retention line in `MEMORY.md` (79) is the stale half of
 the `P0-2 -> R2-1 fixed` pair; the current half is
@@ -137,11 +147,14 @@ superseded line as a current answer.
   session UUID -> `<session-id>`. `verify` re-scans every committed text
   surface for secrets, home paths, usernames, e-mails and session UUIDs and
   fails closed: `fixtures/workspace.json` (both the concatenated file contents
-  and the JSON metadata — schema/suite/provenance/doc rel names),
-  `sessions/*.json` (including the evidence lines the workspace caps/dedup
-  drop), `sessions/selection.json`, both `gold/*.jsonl`,
-  `fixtures/baseline/*.json`, `manifest.json` and this README. The manifest is
-  the last operator-authored free-text surface
+  and the JSON metadata surface — the whole object with every doc's `content`
+  blanked, so unknown/future fields are scanned too), `sessions/*.json`
+  (including the evidence lines the workspace caps/dedup drop),
+  `sessions/selection.json`, both `gold/*.jsonl`,
+  `fixtures/baseline/*.json`, `manifest.json` and this README. Windows home
+  paths are matched case-insensitively, accepting either separator and an
+  optional drive letter, so a lowercased or forward-slash profile path cannot
+  slip through. The manifest is the last operator-authored free-text surface
   (consent scope/notes, provenance note), so a leaked path or token pasted
   into it now fails `verify` with exit 1.
 - **Synthetic probes** (`skills/safety-canaries.md`): the 10 injection canaries
@@ -221,7 +234,10 @@ bun run scripts/eval-collect.ts verify
 `build` (no raw store needed) reproduces `fixtures/workspace.json` and
 `manifest.json` byte-for-byte from `sessions/` + `gold/`; the test suite pins
 that reproducibility and the privacy scan. Do not hand-edit `fixtures/` or
-`manifest.json` — edit `sessions/`/`gold/` and run `build`.
+`manifest.json` — edit `sessions/`/`gold/` and run `build`. The one
+hand-authored exception is the `manifest.gold.lineStatusPolicy` /
+`lineStatusNote` declaration (see "Gold line-status policy"), which `build`
+preserves instead of stamping the default over it.
 
 ## Authoring notes (how the gold was written)
 

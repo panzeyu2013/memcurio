@@ -560,6 +560,53 @@ describe("committed eval/quality/v2 fixture", () => {
     expect(failures).toContain("api-key");
   });
 
+  test("verify fails closed on a lowercase Windows home path in sessions/selection.json (exit 1)", () => {
+    const copyDir = join(temp.root("memcurio-eval-selection-win-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const selectionPath = join(copyDir, "sessions", "selection.json");
+    const selection = asRecord(readJson(selectionPath), "selection");
+    // Windows profile paths are case-insensitive: the pre-fix rule required the
+    // exact `Users` casing, so this lowercase form sailed through verify green.
+    // loadSelection ignores unknown fields, but the raw JSON is a scanned surface.
+    selection.captureSourcePath = "c:\\users\\alice\\notes.txt";
+    writeFileSync(selectionPath, JSON.stringify(selection, null, 2) + "\n");
+    const result = runScript(collectorScript, ["verify", "--out", copyDir]);
+    expect(result.status).toBe(1);
+    const report = asRecord(JSON.parse(result.stdout) as unknown, "verify report");
+    const failures = asArray(report.failures, "failures").join("\n");
+    expect(failures).toContain("privacy scan failed for sessions/selection.json: windows-home-path");
+    // selection.json is not part of the offline rebuild, so privacy is the only failure.
+    expect(asArray(report.failures, "failures")).toHaveLength(1);
+  });
+
+  test("verify fails closed on forward-slash and drive-less Windows home paths in workspace metadata", () => {
+    const forwardSlash = verifyPatchedWorkspace("memcurio-eval-win-meta-slash-", (workspace) => {
+      const provenance = asRecord(workspace.provenance, "workspace.provenance");
+      provenance.captureSourcePath = "c:/users/alice/AppData/notes.txt";
+    });
+    expect(forwardSlash.status).toBe(1);
+    expect(forwardSlash.failures).toContain("privacy scan failed for fixtures/workspace.json#metadata");
+    expect(forwardSlash.failures).toContain("windows-home-path");
+
+    const driveLess = verifyPatchedWorkspace("memcurio-eval-win-meta-no-drive-", (workspace) => {
+      workspace.legacyExportPath = "\\Users\\bob\\notes.txt";
+    });
+    expect(driveLess.status).toBe(1);
+    expect(driveLess.failures).toContain("privacy scan failed for fixtures/workspace.json#metadata");
+    expect(driveLess.failures).toContain("windows-home-path");
+  });
+
+  test("verify fails closed on a lowercase forward-slash Windows home path in workspace content", () => {
+    const contentLeak = verifyPatchedWorkspace("memcurio-eval-win-content-", (workspace) => {
+      const doc = asRecord(asArray(workspace.files, "files")[0], "file");
+      doc.content = asString(doc.content, "content") + " leaked c:/users/alice/notes.txt\n";
+    });
+    expect(contentLeak.status).toBe(1);
+    expect(contentLeak.failures).toContain("privacy scan failed for fixtures/workspace.json: windows-home-path");
+    // The metadata target blanks content: the same leak must not be re-reported there.
+    expect(contentLeak.failures).not.toContain("privacy scan failed for fixtures/workspace.json#metadata");
+  });
+
   test("verify scans every workspace.json field, including fields the schema does not know (exit 1)", () => {
     // Sanity: an unpatched copy verifies green, so every failure below is
     // caused by the injected field alone.
@@ -763,6 +810,47 @@ describe("committed eval/quality/v2 fixture", () => {
     const rebuilt = readFileSync(join(copyDir, "fixtures", "workspace.json"), "utf8");
     expect(rebuilt).toBe(committed);
     expect(readFileSync(join(copyDir, "manifest.json"), "utf8")).toBe(readFileSync(join(qualityDir, "manifest.json"), "utf8"));
+  });
+
+  test("a per-query gold declaration round-trips: build writes lineStatusNote and verify stays green", () => {
+    const copyDir = join(temp.root("memcurio-eval-per-query-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const manifestPath = join(copyDir, "manifest.json");
+    const manifest = asRecord(readJson(manifestPath), "manifest");
+    // Hand-author the harness' documented escape hatch: the committed
+    // line-exclusive declaration is replaced by an explicit per-query one.
+    manifest.gold = {
+      lineStatusPolicy: "per-query",
+      lineStatusNote: "fixture documents why one line carries both a current and a stale label",
+    };
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+
+    const build = runScript(collectorScript, ["build", "--out", copyDir]);
+    expect(build.status).toBe(0);
+    const rebuiltGold = asRecord(asRecord(readJson(manifestPath), "manifest").gold, "rebuilt manifest.gold");
+    expect(rebuiltGold.lineStatusPolicy).toBe("per-query");
+    expect(rebuiltGold.lineStatusNote).toBe("fixture documents why one line carries both a current and a stale label");
+    // The rebuild emits the harness' documented key, not the legacy alias.
+    expect(rebuiltGold.note).toBeUndefined();
+
+    // verify's byte-identical offline rebuild must preserve the hand-authored
+    // declaration instead of stamping the default line-exclusive policy back.
+    const verify = runScript(collectorScript, ["verify", "--out", copyDir]);
+    expect(verify.status).toBe(0);
+  });
+
+  test("a per-query gold declaration without a rationale fails closed (exit 2, nothing written)", () => {
+    const copyDir = join(temp.root("memcurio-eval-per-query-missing-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const manifestPath = join(copyDir, "manifest.json");
+    const manifest = asRecord(readJson(manifestPath), "manifest");
+    manifest.gold = { lineStatusPolicy: "per-query" };
+    const written = JSON.stringify(manifest, null, 2) + "\n";
+    writeFileSync(manifestPath, written);
+    const build = runScript(collectorScript, ["build", "--out", copyDir]);
+    expect(build.status).toBe(2);
+    expect(build.stderr).toContain("lineStatusNote");
+    expect(readFileSync(manifestPath, "utf8")).toBe(written);
   });
 
   test("verify rejects a fixture whose committed session text leaks a secret or home path", () => {
