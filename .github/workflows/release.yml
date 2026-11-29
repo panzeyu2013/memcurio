@@ -111,14 +111,21 @@ jobs:
       # publish. This runs before the gate and any mutation.
       - name: Verify tag provenance (annotated tag at this commit)
         if: ${{ github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tag="v${PKG_VERSION}"
-          type="$(git cat-file -t "$tag")" || { echo "::error::tag $tag is not present in the checkout"; exit 1; }
-          test "$type" = "tag" || { echo "::error::$tag is not an annotated tag (got $type)"; exit 1; }
-          commit="$(git rev-parse "$tag^{commit}")"
+          # actions/checkout checks out the peeled commit and may materialize a
+          # lightweight local ref, so inspect the REMOTE object: an annotated
+          # tag is a 'tag' object that peels to this run's commit.
+          ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}")
+          type=$(jq -r '.object.type' <<<"$ref")
+          sha=$(jq -r '.object.sha' <<<"$ref")
+          test "$type" = "tag" || { echo "::error::${tag} is not an annotated tag (remote object type ${type})"; exit 1; }
+          commit=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.object.sha')
           test "$commit" = "$GITHUB_SHA" || {
-            echo "::error::$tag points at $commit, not this run's commit $GITHUB_SHA; never move a pushed tag"
+            echo "::error::${tag} peels to ${commit}, not this run's commit ${GITHUB_SHA}; never move a pushed tag"
             exit 1
           }
 
