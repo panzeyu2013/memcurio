@@ -41,7 +41,7 @@ runtime* constraints and the module map.
 | `settings/nav-mark.ts` | The `settings.action` probe and mount hook that tag the memcurio nav row for the stylesheet's book mark; the observer is scoped to the settings dialog (so it survives a replaced nav), with a short-lived waiter when the seat commits before the dialog nav. |
 | `ui/model.ts` | Observable memory UI store (injection preview, write receipts, unread, realtime mode) plus the pure derivations the surfaces read. |
 | `ui/transport.ts` | Same-origin snapshot + SSE client: one stream per page, snapshot-before-subscribe, `?after=` replay, polling fallback, session rebind. |
-| `ui/wire.ts` | Wire vocabulary mirrored from `src/services/projector.ts` / `src/services/snapshot.ts`, with boundary validators (`isUiDelta`, `isUiEventFrame`, `isUiSnapshotResponse`). |
+| `ui/wire.ts` | Wire vocabulary mirrored from `src/services/projector.ts` / `src/services/snapshot.ts`, with boundary validators (`isUiDelta`, `isUiEventFrame`, `isUiSnapshotResponse`) and the boot-payload resolution: the page global on a native dsh page, the `chamberBasePath`-prefixed index fetch for a chamber entry (one document, N instances). |
 | `ui/chat-node-registration.ts` | The shared optional-`uiConversation` lane: node definition + keyed `conversation.chat.node` cell, used by the guide row. |
 | `ui/guide-row.ts` | The "记忆指南 / Memory guide" row derived from the harness's own `system/message` events (the read-path guide lives in the system prompt). |
 | `ui/tool-rows.ts` | One keyed `tool.call.toolview` row per native memory tool. |

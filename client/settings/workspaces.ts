@@ -15,7 +15,13 @@ import {
   type SettingsErrorCode,
   type WorkspaceOverrideValue,
 } from "./controller.js";
-import { readBootConfig, UI_BASE_PATH } from "../ui/wire.js";
+import {
+  fetchUiBootPayload,
+  invalidateUiBootPayload,
+  readBootConfig,
+  resolveUiBasePath,
+  type UiBootConfig,
+} from "../ui/wire.js";
 
 export interface WorkspaceInventoryEntry {
   key: string;
@@ -82,19 +88,79 @@ export interface WorkspaceInventoryClient {
   load(): Promise<WorkspaceInventory>;
 }
 
-/** Create the inventory client from the host boot payload. Undefined when the
- *  page has no token (the panel then shows the default row only). */
-export function createWorkspaceInventoryClient(options: {
+/** Raised when the entry is reachable but no usable boot payload exists for
+ *  it (a native page without the page global, or a chamber index that did not
+ *  yield one). The panel renders the explicit "unavailable" state instead of a
+ *  retryable load error: retrying cannot conjure a token. */
+export class WorkspaceInventoryUnavailableError extends Error {
+  constructor() {
+    super("memcurio workspaces: unavailable");
+    this.name = "WorkspaceInventoryUnavailableError";
+  }
+}
+
+export interface WorkspaceInventoryClientOptions {
   sessionId: () => string | undefined;
+  /** Explicit overrides (tests, exotic compositions). */
   basePath?: string;
   token?: string;
-}): WorkspaceInventoryClient | undefined {
-  const boot = readBootConfig();
-  const basePath = options.basePath ?? boot?.basePath ?? UI_BASE_PATH;
-  const token = options.token ?? boot?.token;
-  if (token === undefined || token === "") return undefined;
+  /** Chamber per-entry base (`ctx.get('chamberBasePath')`); undefined on a
+   *  native dsh page. When present the instance is addressed through it, so a
+   *  page-global payload belonging to another entry is never trusted blindly. */
+  chamberBasePath?: string;
+  /** Boot-payload resolver seam (tests); defaults to the chamber index fetch. */
+  fetchBoot?: (chamberBasePath: string) => Promise<UiBootConfig | undefined>;
+}
+
+/** Create the inventory client for this entry.
+ *
+ *  Resolution order for `{ basePath, token }`:
+ *  1. explicit options (tests, exotic compositions);
+ *  2. chamber per-entry base: the instance's OWN boot payload, read from its
+ *     served index through the control-plane proxy. A chamber page is one
+ *     document for N instances and never carries their globals, so the page
+ *     payload is deliberately NOT consulted here (no cross-entry token);
+ *  3. the page-global boot payload (native dsh page).
+ *
+ *  Undefined only when no source can ever yield a token (native page without
+ *  the payload): the panel keeps its previous default-row-only rendering.
+ *  A chamber entry gets a client before the payload is read, so the panel
+ *  starts in "loading" and settles in "unavailable" when the index carries no
+ *  payload (a deployment fact) or in a retryable "error" when the read itself
+ *  fails (a transient outage). */
+export function createWorkspaceInventoryClient(
+  options: WorkspaceInventoryClientOptions,
+): WorkspaceInventoryClient | undefined {
+  const pageBoot = readBootConfig();
+  const chamberBasePath = options.chamberBasePath === "" ? undefined : options.chamberBasePath;
+  const explicitToken = options.token;
+  const pageToken = pageBoot?.token;
+  // Native page without the injected payload: no route to call, stay off
+  // (unchanged behavior — the panel shows the default row only).
+  if (explicitToken === undefined && chamberBasePath === undefined && pageToken === undefined) {
+    return undefined;
+  }
+  const explicitBoot: UiBootConfig | undefined =
+    explicitToken === undefined || explicitToken === ""
+      ? undefined
+      : {
+          ...(pageBoot ?? {}),
+          ...(options.basePath === undefined ? {} : { basePath: options.basePath }),
+          token: explicitToken,
+        };
   return {
     async load(): Promise<WorkspaceInventory> {
+      const boot =
+        explicitBoot !== undefined
+          ? explicitBoot
+          : chamberBasePath !== undefined
+            ? await (options.fetchBoot ?? fetchUiBootPayload)(chamberBasePath)
+            : pageBoot;
+      const resolvedToken = boot?.token;
+      if (resolvedToken === undefined || resolvedToken === "") {
+        throw new WorkspaceInventoryUnavailableError();
+      }
+      const basePath = resolveUiBasePath(options.basePath ?? boot?.basePath, chamberBasePath);
       const session = options.sessionId();
       const url =
         session === undefined || session === ""
@@ -103,8 +169,17 @@ export function createWorkspaceInventoryClient(options: {
       const response = await fetch(url, {
         cache: "no-store",
         credentials: "same-origin",
-        headers: { accept: "application/json", "x-memcurio-token": token },
+        headers: { accept: "application/json", "x-memcurio-token": resolvedToken },
       });
+      if (
+        response.status === 403 &&
+        chamberBasePath !== undefined &&
+        options.token === undefined
+      ) {
+        // A restarted instance mints a new token; drop the memoized payload so
+        // the panel's retry re-reads the index instead of replaying a stale one.
+        invalidateUiBootPayload(chamberBasePath);
+      }
       if (!response.ok) throw new Error(`memcurio workspaces: ${String(response.status)}`);
       const inventory = decodeWorkspaceInventory(await response.json());
       if (inventory === undefined) throw new Error("memcurio workspaces: malformed response");
@@ -257,9 +332,11 @@ export class WorkspacePolicyModel {
       if (this.disposed || request !== this.loadRequest) return;
       this.inventory = inventory;
       this.status = "ready";
-    } catch {
+    } catch (error) {
       if (this.disposed || request !== this.loadRequest) return;
-      this.status = "error";
+      // A missing boot payload is a deployment fact, not a transient failure:
+      // retrying cannot conjure a token, so the panel must not offer one.
+      this.status = error instanceof WorkspaceInventoryUnavailableError ? "unavailable" : "error";
     }
     this.notify();
   }

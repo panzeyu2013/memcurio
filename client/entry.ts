@@ -51,7 +51,7 @@ import { mountUiStyles } from "./ui/styles.js";
 import { createToastHost, type ToastHost } from "./ui/toast.js";
 import { MEMORY_TOOL_NAMES, memoryToolView } from "./ui/tool-rows.js";
 import { createUiTransportClient } from "./ui/transport.js";
-import { readBootConfig, UI_BASE_PATH } from "./ui/wire.js";
+import { chamberBasePathOf, readBootConfig, resolveUiBasePath } from "./ui/wire.js";
 
 declare module "@deepseek-ai/dsh-client-ui-slots" {
   interface LocaleNamespaceMap {
@@ -134,7 +134,13 @@ export function apply(ctx: Context): void {
   const controller = new MemcurioSettingsController(scope);
   const formModel = new SettingsFormModel(controller);
   const switchModel = new InjectionSwitchModel(controller, (before) => formModel.rebase(before));
-  const workspaceClient = createWorkspaceInventoryClient({ sessionId: () => currentSessionId(ctx) });
+  // A chamber entry reaches its instance only through the per-entry base; on a
+  // native dsh page this is undefined and the page-global payload stands.
+  const chamberBasePath = chamberBasePathOf(ctx);
+  const workspaceClient = createWorkspaceInventoryClient({
+    sessionId: () => currentSessionId(ctx),
+    ...(chamberBasePath === undefined ? {} : { chamberBasePath }),
+  });
   const workspaceModel = new WorkspacePolicyModel(controller, workspaceClient, (before) => {
     formModel.rebase(before);
   });
@@ -228,7 +234,7 @@ export function apply(ctx: Context): void {
   const boot = readBootConfig();
   let lastTransportLogAt = 0;
   const transport = boot?.token === undefined ? undefined : createUiTransportClient({
-    basePath: boot.basePath ?? UI_BASE_PATH,
+    basePath: resolveUiBasePath(boot.basePath, chamberBasePath),
     token: boot.token,
     sessionId: () => currentSessionId(ctx),
     onSnapshot: (snapshot) => {
