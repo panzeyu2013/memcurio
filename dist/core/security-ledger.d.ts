@@ -20,7 +20,7 @@ export declare const SECURITY_LEDGER_LOCK_STALE_MS = 15000;
  *  reserved for the ledger's own state (torn-tail repair, head-checkpoint
  *  mismatch/tamper incidents); unknown dotted actions are accepted so a future
  *  operator action needs no module change, but the shape is validated. */
-export declare const SECURITY_EVENT_ACTIONS: readonly ["security.repaired", "security.head_mismatch", "restore.applied", "restore.applied_unsafe", "restore.refused", "restore.rollback", "restore.rollback_failed", "recovery.conflict_resolved", "purge.hard", "write.approval", "history.failed", "notes.revoked", "notes.revoke_rejected"];
+export declare const SECURITY_EVENT_ACTIONS: readonly ["security.repaired", "security.head_mismatch", "restore.applied", "restore.applied_unsafe", "restore.refused", "restore.rollback", "restore.rollback_failed", "recovery.conflict_resolved", "purge.hard", "write.approval", "history.failed", "notes.revoked", "notes.revoke_rejected", "notes.compacted"];
 export interface SecurityEvent {
     v: 1;
     /** 1-based, contiguous across files (a gap means a deleted event). */

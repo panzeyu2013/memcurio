@@ -97,7 +97,7 @@
 ## 5. 运维要点
 
 - `writeApproval`/`subagentExtraction` 也是 volatile：面板 advanced 区或手写 patch 都热生效（下一次 `memory_remember`/子会话采纳即按新值），无需重启。
-- `searchBackend` 同样 volatile：下一次 `memory_search` 即按新后端执行（插件把它作为 live 值传给 `integrationSearch`）；切换到 fts5 后的首次搜索会构建/重建派生索引，失败自动回退 lexical 并审计 `search.backend_fallback` 到 bounded audit 表。
+- `searchBackend` 同样 volatile：下一次 `memory_search` 即按新后端执行（插件把它作为 live 值传给 `integrationSearch`；工作台预览面 `memory.search`/`inject.simulate` 可显式传 `backend`，会话 Adapter 的 `buildDynamicContext` 跟随 live 值）；切换到 fts5 后的首次搜索会构建/重建派生索引，失败自动回退 lexical 并审计 `search.backend_fallback` 到 bounded audit 表。
 - UI 写入**热生效**（volatile 原地提交）。手改 YAML 默认也热生效：默认组合在存在 `profileContext` 时插入并启用 `dsh-hmr`（`dsh-base/cordis.patch.yml` "Profile configuration reloads by default"），它监视 `profiles/<profile>/cordis.patch.yml` 与 home patch 两份用户 patch，改动即时 `reconcileProfilePatches`（volatile 字段原地提交、普通字段重挂条目）；只有组合禁用或不含 HMR 时，手改才需要下次启动。
 - 被 home patch 或命令行 overlay 覆盖的字段，表单写入会被拒（上游行为）——先移除更高优先级的覆盖再改。
 - 从 0.1.5 世代升级：旧的 `<DSH home>/settings.yaml` 由 DSH 一次性导入并改名为 `settings.yaml.imported`；memcurio 不再有独立的设置文件，写入落到活动 profile patch。

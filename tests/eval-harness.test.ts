@@ -84,11 +84,43 @@ function asArray(value: unknown, what: string): unknown[] {
   return value;
 }
 
+function asString(value: unknown, what: string): string {
+  if (typeof value !== "string") throw new Error(`${what} is not a string`);
+  return value;
+}
+
 function readJsonl(path: string): unknown[] {
   return readFileSync(path, "utf8")
     .split("\n")
     .filter((line) => line.trim() !== "")
     .map((line) => JSON.parse(line) as unknown);
+}
+
+/** Drop only the fields that legitimately vary between two harness processes:
+ *  the recorded command line, wall-clock timings, and the observed latency
+ *  values/thresholds. Every other key must match, so an explicit
+ *  `--backend lexical` run has to be indistinguishable from the default run. */
+function normalizeWallClock(report: Report): unknown {
+  const copy = JSON.parse(JSON.stringify(report)) as Record<string, unknown>;
+  delete copy.command;
+  delete copy.timings;
+  for (const rawSuite of asArray(copy.suites, "report.suites")) {
+    const suite = asRecord(rawSuite, "report suite");
+    const metrics = asRecord(suite.metrics, "suite.metrics");
+    delete metrics.latencyMsP50;
+    delete metrics.latencyMsP95;
+    for (const rawThreshold of asArray(suite.thresholds, "suite.thresholds")) {
+      const threshold = asRecord(rawThreshold, "suite threshold");
+      if (typeof threshold.metric === "string" && threshold.metric.startsWith("latency")) delete threshold.value;
+    }
+  }
+  return copy;
+}
+
+/** The recorded invocation, used to prove two normalized reports really came
+ *  from different command lines (a vacuous equality would hide a broken flag). */
+function commandOf(report: Report): string {
+  return asString(asRecord(report as unknown as Record<string, unknown>, "report").command, "report.command");
 }
 
 describe("eval-retrieval harness", () => {
@@ -256,6 +288,26 @@ describe("eval-retrieval harness", () => {
     expect(document.runner).toEqual({ name: "memcurio-eval-retrieval", version: 1, topK: 5 });
     expect(Object.keys(asRecord(document.units, "units"))).toHaveLength(5);
     expect(Object.keys(asRecord(document.metrics, "metrics")).length).toBeGreaterThan(0);
+  });
+
+  test("an explicit --backend lexical run is indistinguishable from the default run", () => {
+    if (report === null) throw new Error("harness did not pass");
+    const lexicalDir = join(temp.root("memcurio-eval-lexical-v1-"), "report");
+    const lexicalRun = runHarness(["--backend", "lexical", "--quiet", "--out", lexicalDir]);
+    expect(lexicalRun.status).toBe(0);
+    const lexical = readReport(lexicalDir);
+    expect(lexical.status).toBe("pass");
+    // Nothing but the recorded command line, timings and observed latency may
+    // differ: "lexical" is the documented default backend.
+    expect(normalizeWallClock(lexical)).toEqual(normalizeWallClock(report));
+    // ...and the equality is not vacuous: the raw command lines really differ.
+    expect(commandOf(lexical)).not.toBe(commandOf(report));
+    // An explicit lexical run must not write the fts5-only evidence keys.
+    for (const suite of lexical.suites) {
+      expect(suite.extra.backend).toBeUndefined();
+      expect(suite.metrics.searchBackendFallbacks).toBeUndefined();
+      expect(suite.metrics.searchIndexBuildMs).toBeUndefined();
+    }
   });
 
   test("fixtures and manifest meet the R1 v1 schema targets", () => {
@@ -518,6 +570,27 @@ describe("--backend A/B switch", () => {
     expect(result.stderr).toContain("--backend fts5 has no effect");
     // The warning is the whole surface change: extraction report shape is unchanged.
     expect(suiteOf(readReport(outDir), "extraction-v1").extra.backend).toBeUndefined();
+  });
+
+  test("v2 default and explicit --backend lexical runs normalize to the same report", () => {
+    const defaultOut = join(temp.root("memcurio-eval-v2-lex-default-"), "report");
+    const defaultRun = runHarness(["--quality-dir", qualityDirV2, "--quiet", "--out", defaultOut]);
+    const lexicalOut = join(temp.root("memcurio-eval-v2-lex-"), "report");
+    const lexicalRun = runHarness(["--quality-dir", qualityDirV2, "--backend", "lexical", "--quiet", "--out", lexicalOut]);
+    expect(defaultRun.status).toBe(0);
+    expect(lexicalRun.status).toBe(0);
+    const defaultReport = readReport(defaultOut);
+    const lexicalReport = readReport(lexicalOut);
+    expect(defaultReport.status).toBe("pass");
+    expect(lexicalReport.status).toBe("pass");
+    expect(normalizeWallClock(lexicalReport)).toEqual(normalizeWallClock(defaultReport));
+    expect(commandOf(lexicalReport)).not.toBe(commandOf(defaultReport));
+    // "lexical" is the default: neither run carries fts5-only evidence keys.
+    for (const suite of [...defaultReport.suites, ...lexicalReport.suites]) {
+      expect(suite.extra.backend).toBeUndefined();
+      expect(suite.metrics.searchBackendFallbacks).toBeUndefined();
+      expect(suite.metrics.searchIndexBuildMs).toBeUndefined();
+    }
   });
 
   test("v2 fts5 --no-gate keeps recall parity, reports fail, and exits 0", () => {

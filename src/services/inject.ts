@@ -8,6 +8,7 @@ import {
 } from "../core/inject.js";
 import { redactSecrets } from "../core/sanitize.js";
 import { searchMemory } from "../core/search.js";
+import type { SearchBackendKind } from "../core/search-backend.js";
 
 export interface SimulateHit {
   rel: string;
@@ -55,9 +56,21 @@ export function staticContext(root: string, budgetTokens?: number): { text: stri
  *  (re-redacted, per-hit 500-char truncation) and report what the model would
  *  see, what was blocked by the injection scan, and the token cost. The
  *  search runs with trackUsage:false — a preview must never inflate real
- *  reuse telemetry (usage_count/last_usage drive consolidation ranking). */
-export async function simulate(root: string, query: string, topK = 8): Promise<SimulateResult> {
-  const result = await searchMemory(root, query, topK, { trackUsage: false });
+ *  reuse telemetry (usage_count/last_usage drive consolidation ranking).
+ *
+ *  B5 preview parity: `backend` is forwarded to the core search so the
+ *  simulated injection matches what the live retrieval setting would inject
+ *  (omitted = the core default, lexical; existing callers unchanged). */
+export async function simulate(
+  root: string,
+  query: string,
+  topK = 8,
+  options: { backend?: SearchBackendKind } = {},
+): Promise<SimulateResult> {
+  const result = await searchMemory(root, query, topK, {
+    trackUsage: false,
+    ...(options.backend === undefined ? {} : { backend: options.backend }),
+  });
   const hits = result.hits.map((hit) => {
     const redacted = redactSecrets(hit.content).text;
     return {

@@ -2659,6 +2659,10 @@ export function apply(ctx: Context, config: Config = {} as Config): void {
       host: "dsh",
       durableQueue: true,
       injectBudgetTokens: () => live().injectBudgetTokens,
+      // B5 preview parity: the reserved buildDynamicContext host API must
+      // retrieve through the live retrieval backend, not the config-file base
+      // (settings are volatile). Same live accessor the memory_search tool uses.
+      searchBackend: () => searchBackendMode(live()),
       toolPreset: DSH_TOOL_PRESET,
       // A per-workspace disable aborts an in-flight Phase 2 before commit; a
       // global store is shared and must keep serving other workspaces.

@@ -1,4 +1,5 @@
 import type { ExtractProvider, EvidenceInput } from "./core/extract.js";
+import type { SearchBackendKind } from "./core/search-backend.js";
 import type { LlmChannel } from "./core/channel.js";
 /** Structured log sink shared by the engine and its embedding plugin. */
 export type AdapterLog = (level: "debug" | "info" | "warn" | "error", message: string, extra?: Record<string, unknown>) => void;
@@ -92,6 +93,12 @@ export interface AdapterOptions {
      *  global-scope adapters omit it so one workspace cannot cancel the shared
      *  store's consolidation. */
     consolidatePaused?: () => boolean;
+    /** B5 preview parity: the retrieval backend for the reserved
+     *  {@link MemcurioAdapter.buildDynamicContext} host API. A LIVE accessor (the
+     *  plugin passes the volatile Settings value) so flipping the setting is
+     *  honored without rebuilding the adapter; omitted defaults to the core
+     *  default (lexical). */
+    searchBackend?: () => SearchBackendKind;
 }
 /** Outcome of one MEMORY.md block-table backfill (B3/B4). */
 export interface MemoryBlocksBackfillResult {
@@ -147,6 +154,10 @@ export declare class MemcurioAdapter {
     private paused;
     private readonly pauseWhen;
     private readonly consolidatePaused;
+    /** B5: live retrieval backend accessor for buildDynamicContext (undefined =
+     *  core default). Read on every build, never cached: a volatile Settings
+     *  change must apply to the next retrieval. */
+    private readonly searchBackend;
     constructor(opts?: AdapterOptions);
     state(sessionId: string): SessionState | undefined;
     /** Stop this adapter's autonomous work. Harness adapters call this when the

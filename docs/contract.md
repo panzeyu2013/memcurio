@@ -12,7 +12,7 @@
 │   ├── raw_memories.md              # Phase 1 输出的机械合并（Phase 2 输入，稳定升序；codex 式 "# Raw Memories" 头 + "## Rollout" 段）
 │   ├── rollout_summaries/rollout-<artifact-id>.md  # 稳定 ID（sha256(rollout_key) 前 24 hex）；slug 仅作展示字段
 │   ├── skills/                      # 可选：模型创建的可复用流程包
-│   ├── extensions/ad_hoc/notes/<ts>-<slug>.md  # memory_remember 的 note（仅用户显式 remember/forget/update；revoke 只置 DB 墓碑 revoked_at，文件与行保留；forget/update 由 LLM agent 应用）
+│   ├── extensions/ad_hoc/notes/<ts>-<slug>.md  # memory_remember 的 note（仅用户显式 remember/forget/update；revoke 只置 DB 墓碑 revoked_at，文件与行保留；过期墓碑可经 `notes compact`（core `compactRevokedNotes`）回收行+文件以释放 notes 配额；forget/update 由 LLM agent 应用）
 │   └── .baseline/                   # 上次成功整合后的快照（MEMORY.md / memory_summary.md / raw_memories.md / rollout_summaries/ / skills/），用于 diff
 ├── index.sqlite                     # stage1_outputs / ad_hoc_notes（v12 provenance+revoke）/ sessions / audit / provider-scoped extraction_jobs / consolidation_leases / prune_outbox / prune_ledger / meta / memory_blocks / memory_block_sources / memory_fts（schema v12）
 ├── config.json
@@ -23,7 +23,7 @@
     ├── recovery_pending.json        # 读面降级标记：存在时 search/list/read/inject/cite 降级；store 安全后由 recovery 清除
     ├── pruned/<stamp>/<rel>         # A2 修剪归档：物理删除前的原文件副本（每批一个 UTC 目录），至少保留一个保留期窗口（≥1 天）
     ├── snap/pre-v12-<stamp>.sqlite  # v11→v12 迁移前整库快照（VACUUM INTO + 副本 integrity_check；保留最新 3 份，迁移成功后裁掉更旧的；迁移失败即中止打开，store 保持 v11）
-    ├── migration.lock               # 跨进程迁移锁：快照 + v12 DDL 是一个临界区（O_EXCL + pid 存活判定；活锁最多等 60s；持有者 pid 已死即回收、pid 不可读宽限 5s、锁龄 >10min 兜底回收）
+    ├── migration.lock               # 跨进程迁移锁：v11→v12 快照 + v12 DDL 与「已 v12 store 缺对象自愈」共用一个临界区（O_EXCL + pid 存活判定；活锁最多等 60s；持有者 pid 已死即回收、pid 不可读宽限 5s、锁龄 >10min 兜底回收；健康 v12 打开不取锁）
     ├── security/                    # G4 安全动作哈希链账本 ledger-<yyyy-mm>.jsonl（+ .append.lock）；只增不改，见「security-ledger.ts」段
     ├── origin.json                  # 生命周期：workdir / realpath / firstSeenAt / lastActivityAt / source(live|backfill)（采纳时写 live、会话结束推进 lastActivityAt；ensureStoreOrigin 回填 source=backfill）
     ├── activity                     # 脏 token（每次检查点事务提交后写；裸写不 fsync，容忍撕裂）
@@ -63,9 +63,9 @@
 
 迁移：schema_version = 12；v4 及以下删除 `entries/fts/contradictions`，v6 增加可重试的 `extraction_jobs`，v7 增加 workspace 级 `consolidation_leases` 单写者租约，v8 增加由 rollout key 派生的稳定 artifact ID/filename 及唯一索引，v9 增加 provider 隔离、claim token fencing 和 checkpoint 单调性字段，v10 修复旧 Codex 任务被错误回填为 HTTP provider 的升级数据，v11 增加保留清理覆盖索引 `idx_stage1_retention(status, selected_for_phase2, last_usage, source_updated_at)` 与 backfill 查询索引 `idx_extraction_jobs_host_session(host, session_id)`，v12（Track B）增加 `ad_hoc_notes` 的 `session_id` / `origin` / `revoked_at` 三列、`memory_blocks` / `memory_block_sources` 块镜像表、`memory_fts` FTS5 行索引及 `idx_memory_blocks_live` / `idx_ad_hoc_notes_revoked` / `idx_memory_block_sources_artifact`。
 
-v11→v12 的打开路径是一个受保护临界区（R4V-3）：先取 `state/migration.lock`（`O_EXCL` + pid 存活判定；活锁最多等 60s；持有者 pid 已死即回收、pid 不可读宽限 5s、锁龄 >10min 兜底回收；抢锁前比对 inode/mtime/size 防误删新锁），**再**在创建/ALTER 任何 v12 对象之前把整库 `VACUUM INTO state/snap/pre-v12-<stamp>.sqlite`：先做磁盘空间与 `PRAGMA integrity_check` 预检、复制后校验副本可打开且完整，成功后只保留最新 `MIGRATION_SNAPSHOT_KEEP = 3` 份；任一步失败都中止本次打开（store 保持 v11，旧版本仍可打开，失败快照删除并审计）。随后 v12 DDL 在 `BEGIN IMMEDIATE` 内执行并写 `schema_version=12`；成功/失败分别审计 `migration.v12` / `migration.failed`。
+v11→v12 的打开路径是一个受保护临界区（R4V-3）：先取 `state/migration.lock`（`O_EXCL` + pid 存活判定；活锁最多等 60s；持有者 pid 已死即回收、pid 不可读宽限 5s、锁龄 >10min 兜底回收；抢锁前比对 inode/mtime/size 防误删新锁），**再**在创建/ALTER 任何 v12 对象之前把整库 `VACUUM INTO state/snap/pre-v12-<stamp>.sqlite`：先做磁盘空间与 `PRAGMA integrity_check` 预检、复制后校验副本可打开且完整，成功后只保留最新 `MIGRATION_SNAPSHOT_KEEP = 3` 份；任一步失败都中止本次打开（store 保持 v11，旧版本仍可打开，失败快照删除并审计）。随后 v12 DDL 在 `BEGIN IMMEDIATE` 内执行并写 `schema_version=12`；成功/失败分别审计 `migration.v12` / `migration.failed`。同一把锁也是「已 v12 store 缺对象」自愈的临界区（见下）。
 
-v12 对象刻意**不放进** `BASE`：健康 v12 store 的打开是纯读，只有缺对象（降级写回、手工 DROP）才走加法自愈——`CREATE TABLE IF NOT EXISTS` 重建对象，并在同一事务里清掉由它派生的 meta（`memory_blocks_content_hash` / `memory_blocks_synced_at` / `memory_fts_meta`），避免「空表 + 新鲜 token」把 keep-set/FTS 误判为最新（R4V-1）；`ad_hoc_notes` 三列用幂等 `ALTER TABLE` 补齐。`prune_outbox` / `prune_ledger` 与 `idx_prune_ledger_deleted` 是更早的纯新增表，由 `BASE` 在每次打开时 `CREATE TABLE IF NOT EXISTS` 创建（旧库重开即获得两表，旧代码忽略未知表，降级安全；它们不单独对应一次版本 bump）。
+v12 对象刻意**不放进** `BASE`：健康 v12 store 的打开是纯读——不取锁、不创建 `state/`；只有缺对象（降级写回、手工 DROP）才走加法自愈，且与 v11→v12 迁移**共用** `state/migration.lock`（R4V-P2）：缺对象探测只是锁外预筛，取得锁后重新读 `schema_version` 并在 `BEGIN IMMEDIATE` 内**重算**缺失集合，只有集合非空才清派生 meta 并 `CREATE TABLE IF NOT EXISTS` 重建（同一事务）；等赢家修复完成的等待者读到 0 缺失，只 COMMIT、不清 meta、不再审计。提交成功后记**一条有界 audit** `migration.v12_repair`（detail=`recreated=<对象列表>, lock=state/migration.lock`；best-effort——诊断写失败不影响已完成的打开），自愈不写 `state/snap` 快照、不改版本。清派生 meta（`memory_blocks_content_hash` / `memory_blocks_synced_at` / `memory_fts_meta`）与重建同事务，避免「空表 + 新鲜 token」把 keep-set/FTS 误判为最新（R4V-1）；`ad_hoc_notes` 三列用幂等 `ALTER TABLE` 补齐（在版本分支之前、每次打开幂等）。`prune_outbox` / `prune_ledger` 与 `idx_prune_ledger_deleted` 是更早的纯新增表，由 `BASE` 在每次打开时 `CREATE TABLE IF NOT EXISTS` 创建（旧库重开即获得两表，旧代码忽略未知表，降级安全；它们不单独对应一次版本 bump）。
 
 ```sql
 CREATE TABLE stage1_outputs(
@@ -278,6 +278,7 @@ export interface AdapterOptions {
   toolPreset?: HarnessToolPreset;       // 宿主遥测工具名（DSH 内建 read/grep/glob + bash/pwsh，见 plugin 内 DSH_TOOL_PRESET）
   injectBudgetTokens?: number;
   durableQueue?: boolean;               // 插件开启；事件请求不执行模型
+  searchBackend?: () => "lexical" | "fts5";   // B5 预览面：buildDynamicContext 的 live 取后端（缺省 lexical；只认 "fts5"，accessor 抛错→lexical）
 }
 export class MemcurioAdapter { /* 会话记账/证据/队列/注入/自动整合（方法清单见「宿主集成契约」） */ }
 // 插件（src/plugin/index.ts + scope.ts）：Cordis apply(ctx, config)，inject [tools, llm, sessions]；
@@ -456,7 +457,7 @@ export const SECURITY_LEDGER_FILE_RE = /^ledger-\d{4}-\d{2}\.jsonl$/;   // UTC �
 export const SECURITY_LEDGER_LOCK_STALE_MS = 15_000;         // .append.lock 的陈旧判定
 export const SECURITY_EVENT_ACTIONS = [security.repaired, security.head_mismatch, restore.applied, restore.applied_unsafe,
   restore.refused, restore.rollback, restore.rollback_failed, recovery.conflict_resolved, purge.hard, write.approval,
-  history.failed, notes.revoked, notes.revoke_rejected] as const;   // 13 项；`security.*` 保留给账本自身状态
+  history.failed, notes.revoked, notes.revoke_rejected, notes.compacted] as const;   // 14 项；`security.*` 保留给账本自身状态
 export interface SecurityEvent { v: 1; seq: number; at: string; action: string; ns: string; detail: string; prevHash: string; hash: string }
 export interface SecurityHeadCheckpoint { version: 1; seq: number; hash: string; count: number; updatedAt: string }
 export interface SecurityLedgerHeadClaim { seq: number; hash: string; count: number }
@@ -536,6 +537,8 @@ export async function revokeNote(root, id, options?: RevokeNoteOptions & { actor
   // notes.revoked / notes.revoke_rejected（core 侧另有同名 audit 行）；actor 只进 detail，不参与授权判定；
   // applied 的 note 返回 revoked:false 且结果携带 forget/purge 指引，绝不改写已提交记忆
 export const integrationRevokeNote = revokeNote      // integration 前缀别名
+// compactRevokedNotes 刻意不在 api 的 host 面导出：它是 operator 写动作（清过期 revoked 墓碑 + 镜像 security ledger），
+// 唯一入口是源码检出内的 `notes compact`（core 导出，见 adhoc 段）
 
 // security ledger 面（G4）：哈希链证据的读写/校验入口
 export { listSecurityEvents, recordSecurityEvent, securityLedgerHead, securityLedgerSummary, verifySecurityLedger } from "./core/security-ledger.js"
@@ -578,7 +581,7 @@ export function integrationStoreGcRestore(baseRoot, key, now = Date.now())
   root,
   stage1: { pending, selected, deleted },
   notes: { total, pending, deferred },                       // deferred = 容量 ceiling 下被 defer 的 remember note 数
-  notesQuota: { files, bytes, maxFiles, maxBytes, overQuota },  // notes 目录硬配额用量（R3-S2：512 个 .md / 8MiB；超限时 addAdHocNote 拒绝并审计 adhoc.quota）；api.integrationStatus、services/memory.status 与 workbench snapshot 三处同源投影
+  notesQuota: { files, bytes, maxFiles, maxBytes, overQuota },  // notes 目录硬配额用量（R3-S2：512 个 .md / 8MiB；超限时 addAdHocNote 拒绝并审计 adhoc.quota）；api.integrationStatus、services/memory.status 与 workbench snapshot 三处同源投影；配额满后的产品内回收入口是 `compactRevokedNotes`（CLI `notes compact`：只回收 revoked_at 早于阈值且 applied=0 的墓碑行+文件，applied/pending 不动）
   extraction: { pending, processing, blocked, dead },
   consolidation: { last, failed, attempts, retryAt, lastErrorKind, paused, blocked, deferredNotes,
                    repairHint? },  // blocked = kind==="capacity"|"recovery"；repairHint = 最近一次 blocked(capacity) 持久化的 hint，来源是任意「已超硬且仍在增长」的对象（MEMORY.md 总量 / 单个 Task Group / 组数 / ad hoc 组，文本标明对象），MEMORY.md 回到硬限下或整合成功后清除
@@ -610,7 +613,7 @@ export function integrationStoreGcRestore(baseRoot, key, now = Date.now())
 | `integrationStatus` | 完整 shape + `store.degraded: true`/`store.reason`；SQLite 半侧归零，`notesQuota`/`capacity`/`securityLedger` 仍为真实值 |
 
 - **打开期**触发条件：`ensureLayout` 或 `Index.create` 失败（root 不存在/是普通文件、`index.sqlite` 是目录或非 SQLite 字节、`state/` 含越界/符号链接组件等）→ reason = `store layout is unavailable: <category>` / `store database is unavailable: <category>`。
-- **查询期结构错误**（R5 P2-4，只覆盖 `integrationRead` / `integrationContext`）：store 已打开，但 memory 文件本身结构性不可读——`EISDIR` / `ENOTDIR` / `EACCES` / `EPERM` / `ELOOP` / `ENAMETOOLONG` / `EIO` / `EMFILE` / `ENFILE`，以及 core 读层对目录抛的 `memory path is not a file`（归一为 `EISDIR`）→ 同一健康形状 + 占位内容 + reason `store memory file is unavailable: <category>`。search/list/cite 只包打开期，查询期错误仍抛出（cite 工具前置的 citation 解析见 todo.md）。
+- **查询期结构错误**（R5 P2-4，只覆盖 `integrationRead` / `integrationContext`）：store 已打开，但 memory 文件本身结构性不可读——`EISDIR` / `ENOTDIR` / `EACCES` / `EPERM` / `ELOOP` / `ENAMETOOLONG` / `EIO` / `EMFILE` / `ENFILE`，以及 core 读层对目录抛的 `memory path is not a file`（归一为 `EISDIR`）→ 同一健康形状 + 占位内容 + reason `store memory file is unavailable: <category>`。search/list 只包打开期；cite 的 API 入口也只包打开期，但插件 `memory_cite` handler 把自己先跑的 citation 解析（`resolveCitationUsage`/`collectUsageRefs`）纳入同一结构故障过滤：命中上述 errno 或 core 的 `memory path is not a file` → 工具输出 `{ counted: 0, degraded: true }`；参数/调用者错误、暂停门与 abort 仍照常抛出（见「原生工具契约」）。
 - `reason` 形状：`<阶段> is unavailable: <category>`；`<category>` 只取 SQLite 主结果码（`SQLITE_*`：bun:sqlite 的 `code` 与 node:sqlite 的数字 `errcode` 归一为同名）、文件系统错误码（`E*`）、错误类名（如 `StateLayoutError`）或 `unclassified store error`；绝不携带 store 绝对路径、rel 路径或原始驱动消息。`integrationStatus` 在 store 探针判定不可读时用同一 `openIndex` 重新推导 reason。
 - **调用者错误仍抛**：非法 path、越界 `lineOffset`、坏 cursor、缺失文件、符号链接、`isPaused` 门——结构守卫不扩大这些语义。
 - 写面：`integrationRemember`/`integrationRequeueDeadExtractions` 不降级——打开失败照常 reject（`withIndex`），确认写动作不会因读面降级而静默成功。
@@ -666,9 +669,21 @@ export interface RevokeNoteOptions { reason?: string; isPaused?: () => boolean }
 export async function revokeNote(root: string, id: string, options?: RevokeNoteOptions): Promise<NoteRevokeResult>
   // B7 tombstone：只撤销从未 applied 的 note（写 revoked_at；二次 revoke 幂等、不动时间戳）；
   // applied → revoked:false reason:"applied"（必须走 forget/purge，不能借 revoke 改写已提交记忆）；
-  // 审计 notes.revoked / notes.revoke_rejected；api 层包装再镜像到 security ledger 并发 actor
+  // 审计 notes.revoked / notes.revoke_rejected；api 层包装再镜像到 security ledger 并发 actor；过期墓碑由 compactRevokedNotes 回收（见下）
 export interface AdHocNoteExtended extends AdHocNote { fileExists: boolean; fileBytes: number | null }   // 列表面：含 revoked/applied 全量行 + 文件在盘状态
 export async function listNotesExtended(root: string): Promise<AdHocNoteExtended[]>   // 全量行（含 revoked/applied），created_at ASC
+export interface CompactRevokedNotesOptions { olderThanDays: number; now?: Date }
+  // 墓碑年龄按 revoked_at 严格早于 now - olderThanDays 天；olderThanDays 必须是非负安全整数，非法值抛错（CLI 映射为 usage exit 2）
+export interface NoteCompactionResult { deleted: number; bytes: number; cutoff: string; retained: number }
+  // deleted/bytes 只统计本次真正回收的行与文件字节；cutoff 为 ISO 时刻；retained = 因文件不是安全常规文件而保留的行数
+export async function compactRevokedNotes(root, options: CompactRevokedNotesOptions): Promise<NoteCompactionResult>
+  // B7 配额回收（core 导出；不进 api 的 host 面，operator 入口是源码检出内的 `notes compact`）：
+  // 候选 = revoked_at 非 NULL、严格早于 cutoff、且 applied=0 的行；applied（已合并记忆）与 pending（仍待整合）绝不触碰；
+  // 先删文件后删行：文件已缺失的行照删并计 0 字节；文件是目录/符号链接逃逸/无法安全 unlink 时保留行与文件（retained++，
+  //   绝不留下「无墓碑行」的孤儿文件被 adoption 重新采纳）；行删除在事务内再按 applied=0 AND revoked_at < cutoff 守卫
+  //   （并发 compact 的输家删除 0 行），删除数与 `notes.compacted` audit（ns=extensions/ad_hoc/notes，
+  //   detail 带 deleted/bytes/cutoff/olderThanDays）同事务；deleted=0 时不写 audit。
+  // security ledger 的 `notes.compacted` 镜像由 CLI 在 deleted>0 时写（actor 入 detail、fail-soft），与 notes.revoked 同一种 core audit → operator 镜像拆分。
 export { isPendingNote }  // services/memory.ts：未 applied 且未 revoked 的唯一「待整合」谓词，status/search/engine 共用
 ```
 
@@ -923,7 +938,7 @@ export async function searchMemory(root: string, query: string, topK: number, op
   maxScanBytes?: number; maxScanLines?: number; maxScanMs?: number;   // 测试用覆盖（生产不传）
 }): Promise<{ hits: MemoryHit[]; blocked: number; truncated?: boolean; degraded?: boolean }>
   // 后端只负责「收集候选行 + document frequency」；排序/去重/每文件上限/注入过滤/usage 记账在所有后端共享（切后端只改 recall，不改结果契约）。
-  // 预览路径（services/memory.search、inject.simulate、Adapter.buildDynamicContext）调 searchMemory 时不传 backend，固定 lexical（见 todo.md）。
+  // 预览面与模型检索同源：services/memory.search / services/inject.simulate 接受可选 `options.backend?: SearchBackendKind` 并原样透传（调用方不传 = core 默认 lexical）；Adapter.buildDynamicContext 按 AdapterOptions.searchBackend 的 live accessor 解析——只认 "fts5"，缺省或 accessor 抛错一律 lexical（host glue 不可信，不能因设置读取失败让检索失败）。
   // 两遍词法检索：收集候选行与每个 query 词的 document frequency → IDF 打分（稀有词权重高）+ 多词 phrase bonus；
   // 全 workspace 按整行去重（重复行合成一个 hit + locators/files，单 hit locator 上限 50），同文件最多 3 个 hit；
   // 范围：MEMORY.md / memory_summary.md / rollout_summaries/*.md / skills/*（跳过 .baseline）+ 未应用 ad-hoc notes（pending 标记）；
@@ -1092,7 +1107,7 @@ memory_read { path, lineOffset?, maxLines?, maxTokens? } → readMemory（codex 
 memory_remember { content, kind? }    → ad-hoc note（返回 filename；kind 默认 remember，forget/update 由 LLM 整合 agent 应用）；description 与 codex ad_hoc_note 一致：仅在用户明确要求 remember/forget/update 时使用（软门槛，handler 只校验 kind 枚举）；写入前过 A10 审批表
 memory_status {}                      → pipeline 状态（integrationStatus：stage1/notes{total,pending,deferred}/notesQuota{files,bytes,maxFiles,maxBytes,overQuota}/extraction/consolidation{...,blocked,deferredNotes,repairHint?}/capacity/recovery{pending,degraded,generation,conflicts}/auditCount/store{readable,writable,readOnly,degraded,reason?}/securityLedger{count,last,chainOk,checkpointOk,bytes,files,error?}；store 打不开时仍是同一 shape，SQLite 半侧归零、store.degraded/reason 标出）
 memory_context {}                     → renderMemoryContext + read path 指引（模型自行检索入口；recovery pending 时 `{summary:"",instructions:"",degraded:true,reason:"recovery is pending"}`；store 打不开或 memory_summary.md 查询期结构性不可读时空形状 + degraded:true + reason）
-memory_cite { entries[], rolloutIds? } → registerMemoryUsage（文件定位符 + 裸 rollout key）；工具输出 `{ counted: <条数> }`，审计 integration.cite；recovery pending 或 store 打不开时输出 `{ counted: 0, degraded: true }` 且不计 usage（api.integrationCite 对应 `{ counted: [] }`；工具输出不带 reason——recovery 分支保持精确形状，store 打不开分支的 api reason 不回传；handler 前置的 resolveCitationUsage 不包在降级路径，查询期结构错误仍抛，见 todo.md）
+memory_cite { entries[], rolloutIds? } → registerMemoryUsage（文件定位符 + 裸 rollout key）；工具输出 `{ counted: <条数> }`，审计 integration.cite；recovery pending 或 store 打不开时输出 `{ counted: 0, degraded: true }` 且不计 usage（api.integrationCite 对应 `{ counted: [] }`；工具输出不带 reason——recovery 分支保持精确形状，store 打不开分支的 api reason 不回传；handler 先跑的 `resolveCitationUsage`/`collectUsageRefs` 也在同一 structural-fault 过滤内：store 打开后 memory 文件查询期结构错误（`EISDIR`/`ENOTDIR`/`EACCES`/`EPERM`/`ELOOP`/`ENAMETOOLONG`/`EIO`/`EMFILE`/`ENFILE`、core 的 "memory path is not a file"）→ `{ counted: 0, degraded: true }`；参数/调用者错误、暂停门与 abort 仍抛，不降级）
 ```
 
 ## 宿主集成契约（src/engine.ts + DSH 插件）
@@ -1108,6 +1123,7 @@ export interface AdapterOptions {
   toolPreset?: HarnessToolPreset;       // 宿主遥测工具名集合（DSH_TOOL_PRESET = read/grep/glob + bash/pwsh）
   injectBudgetTokens?: number;
   durableQueue?: boolean;               // 插件开启；事件请求不执行模型
+  searchBackend?: () => "lexical" | "fts5";   // B5 预览面：buildDynamicContext 的 live 取后端（缺省 lexical；只认 "fts5"，accessor 抛错→lexical）
 }
 export class MemcurioAdapter {
   sessionCreated(id, workdir, host): Promise<void>          // 记 sessions 表（DSH 下 host="dsh"）
@@ -1155,7 +1171,7 @@ export class MemcurioAdapter {
                                                              // 进程内为 store 级 single-flight（按 root 共享同一 promise，1h TTL 安全阀）；
                                                              // store 级通道（consolidateChannel）不随会话退役 abort
   buildStaticContext(workdir, budgetTokens?): Promise<string>  // 仅摘要区块（renderMemoryContext；read_path 指南是 system prompt section；空库返回空串）
-  buildDynamicContext(workdir, query, budgetTokens?): Promise<string>  // searchMemory 预算派生 4–8 命中拼接（MIN/MAX_DYNAMIC_HITS，sanitized）——引擎 API；插件不再每轮调用
+  buildDynamicContext(workdir, query, budgetTokens?): Promise<string>  // searchMemory 预算派生 4–8 命中拼接（MIN/MAX_DYNAMIC_HITS，sanitized）——引擎 API；插件不再每轮调用；后端按 AdapterOptions.searchBackend 的 live accessor 解析（缺省/抛错→lexical，仅 "fts5" 生效）
 }
 ```
 
@@ -1163,6 +1179,7 @@ export class MemcurioAdapter {
 
 - Cordis 模块：`name = "memcurio"`、`inject: [tools, llm, sessions]`；导出的 `Config` schema 含 scope/injectContext/registerTools/injectBudgetTokens/provider/model/writeApproval/subagentExtraction/searchBackend/storeRetentionDays/storeTrashDays/storeGcScope/storeEmptyStoreHours/storeSweepIntervalMs/root/defaultWorkspaceEnabled/workspaceOverrides（hostBridge 不是配置项，桥恒开；writeApproval/subagentExtraction/searchBackend 既进 settingsView 也在面板 advanced 区可编辑，见 [settings.md](settings.md)）。`workspaceOverrides` 的 value 是 `{ enabled: boolean }`，key 是 canonical 绝对路径或 `no-cwd`；`defaultWorkspaceEnabled` 只作用于真实工作区，`no-cwd` 默认关闭。DSH 0.1.7 起该 schema 即 `memcurio` 设置命名空间（键为 profile 条目 id）；命名空间、volatile 字段、持久化目标与可选 `settings` 服务的完整契约见 [settings.md](settings.md)。`scope: workspace`（默认）按 canonical realpath 的 sha256 前 16 hex 派生 `<DSH home>/memcurio/dsh/<key>/` 存储根（旧 resolve 键的 store 仅在 origin 提供 live provenance 且证明同一 canonical 路径时复用；backfill 只对非软链拼写有效），无 cwd 会话固定落入 `no-cwd` store；`global` 关闭隔离；`MEMCURIO_ROOT` 为旧/覆盖 env（读取在 plugin apply()，scope.ts 只提供 dshHome 解析与 workspaceStoreRoot）；
 - Workspace gate：`src/plugin/workspace-policy.ts`（canonical/original lookup、no-cwd 默认关闭、object override 归一化、raw-identity live gate）、`workspace-gate-meta.ts`（`<base>/state/workspace-gates.json` ever-disabled 标记；不可读时只抑制 replay、不把工作区判为关闭，且拒绝覆盖损坏文件；只有显式 `enabled:false` 才写 `disabled`，全局默认关闭窗口写 `defaultOff`）、`workspace-inventory.ts`（registry/session/store/override 合并，仅元数据；`enabled` 为含 fence 的有效值，另带 `followsDefault/fenced/truncated`）。统一的 `workspaceEnabled(keys)` = live policy ∧ ¬(everDisabled ∧ 无显式 override)，被 ensureSession/sweep/工具可见性/inventory 共用。`ensureSession` 先算 policy 再决定 lightweight runtime 或 adoption；disabled 不 restore、不建 adapter session、不 bootstrap、不注册 bridge。`startRuntime` 首次采纳时按 `everDisabled` 决定是否 full replay，重新开启从当前 seq 起；`disableRuntime` abort gate signal、`adapter.pause()`、清 pendingCompactions、清 bootstrap；`retireSession` 对 disabled/never-adopted 只 dispose 不 sessionEnded。`agent(ctx.inject(["agents"]))` 对 disabled 工作区安装 `agent.ctx.tools.restrict({deny: MEMORY_TOOL_NAMES})`，每个 handler 还有 `requireMemoryEnabled` 兜底；`ctx.on("loader/volatile-update")` 与 settings onChange 都触发 reconcile。`sweepDormantStores` 按 store origin 过滤，`runStoreGc` 把显式 off store 加入 protected roots（orphan/empty 两档），无 origin 的旧 store 由 planStoreGc 按 `no-origin` skip（不回收）；`/memcurio/workspaces` 只返回元数据；disabled runtime/retired disabled session 的 `/memcurio/snapshot` 返回 404 `memory-disabled`，unknown session 返回 `unknown-session`。
+- 检索后端接线（B5）：`memory_search` 每次按 `searchBackendMode(live())` 传 backend；会话 Adapter 构造时传 `searchBackend: () => searchBackendMode(live())`（volatile 设置，每次 build 重读、不缓存），因此保留的 `buildDynamicContext` 预览面与工作台 services 的 `backend` 参数都跟随 live 设置（未传 = core 默认 lexical）；accessor 抛错时引擎回退 lexical，不让检索失败。原生工具 handler 另见「原生工具契约」：`memory_cite` 的 store 结构故障过滤（先跑的 citation 解析一并包住）与 `memory_search` 的 backend 透传都在 handler 层完成。
 - 事件接线：session/created、session/event、session/flush、session/disposed → durable 会话生命周期（sessionCreated / messageSeen / toolExecuted / sessionIdle / sessionEnded）；disabled runtime 的 event/tools/compaction 分支先 gate；`tools/result` 计入使用遥测；成功的 compaction 与 `compaction/prune` 按 `shadowedSeqs` 剪除证据 part（messageRemoved / messageRemovedByMessage），且只有实际命中证据的 seq 才进入 prune tag（工具结果/注释类 prune 不上报为记忆证据 prune）；`turn/end` 触发 worker drain（citation 遥测只来自 memory_cite 工具，不存在文本收割）；
 - 系统提示接入：读路径指南注册为系统提示 section `memcurio-read-path`（导出常量 `MEMCURIO_READ_PATH_SECTION`，浏览器侧 `client/ui/guide-row.ts` 的 `GUIDE_SECTION_NAME` 必须同串，由测试钉住）。section 文本按精确条件给出：本进程注册了原生工具、且该会话 store 有可注入的 `memory_summary.md`（注入扫描通过）；否则为空串（0.2.3 起空文本等价于撤回）。
 - 组装上下文解析：`sessionIdOfAssembly` 依次读 `context.session`（0.2.3 起宿主单列字段）、`context.agent`、`context.scope`，取第一个可用的会话 id；旧宿主形态保持可用。
@@ -1192,12 +1209,12 @@ export class MemcurioAdapter {
 - 全局状态约定：替换 `globalThis`（DOM/fetch）或 `process.env` 的测试必须恢复；浏览器侧统一用 `tests/support/dom.ts` 的 `installDom()` + `afterAll(restore)`，时区用 `tests/support/clock.ts` 的 `withTimeZone()`（bun 会缓存已解析的时区，把 `TZ` 设回 undefined 不会复原）。需要固定 store root 的 core 测试用 `MEMCURIO_ROOT` 指向临时目录并在 afterEach 恢复。
 
 分层与文件：
-- core（单元/集成）：workspace / adhoc / extract / extract-pause / consolidate / consolidate-llm / search / search-fts / query / read / inject / generation / purge / db / migration-v12 / config / paths / sanitize / budget / transaction / events / ids / store-gc / store-meta / utf8 / capacity / restore / recovery / recovery-crash / security-ledger / summary-contract。db 覆盖 v8/v9→v12 迁移、claim fencing、blocked 配置态、terminal retention、lease、prune outbox/ledger 的幂等与裁剪（prune 两表由 BASE 每次打开创建，无独立迁移测试，属实现事实）；migration-v12 覆盖 pre-v12 快照（内容/保留 3 份/失败中止与清理）、迁移锁（跨进程互斥/陈旧回收）、v12 自愈（缺对象重建 + 派生 meta 清理）与 note 列 ALTER；search-fts 覆盖 CJK bigram/ASCII 前缀、格式版本不匹配重建、空表+同 revision 强制重建、候选上限/覆盖不足回退 lexical、blocked 行只存 grams；security-ledger 覆盖链哈希/seq/prevHash 验证、残尾三态（完整合法缺换行 → 补换行恢复；半行 → 截断；完整非法 → 零字节拒绝）与 `tornTails`（含失败路径）、锁与 fail-soft、动作表与 summary 缓存、显式 head 修复（head-missing/裁尾/尾改写/篡改 count/坏链拒绝/空账本零 head/head-behind/幂等/围栏拒写）；sqlite 覆盖驱动 bootstrap（pragma 顺序、busy 分类与有界重试、schema 初始化重试、权限 checkpoint 恢复、初始化失败关闭句柄）；consolidate 覆盖 Rule 全路径与容量 defer，consolidate-llm 覆盖 LlmLoop（nudge、工具循环、run budget）；generation 覆盖 manifest 认证/recovery/冲突泊位/收敛方向；recovery 与 recovery-crash 覆盖崩溃点、degraded 读面与恢复入口；restore 覆盖 CAS、history 环形、provenance/pending 阻塞、符号链接围栏；capacity 覆盖软/硬闸、ad hoc defer 与 visible degraded 状态；store-gc 覆盖规划、隔离区、双重围栏与恢复；utf8.test.ts 覆盖 `clipUtf8`/`utf8ByteLength` 对编码器的保真（含孤立代理）。
-- 集成：plugin.test.ts（manifest/peer/配置 schema、会话采纳、生命周期）、plugin-scope.test.ts（根布局/脏 token/选择与轮转）、plugin-telemetry.test.ts（证据/usage/路由）、plugin-channel.test.ts（worker 通道：重试/abort/硬上限/replay）、plugin-injection.test.ts（guide、摘要注入、context window、memory_cite、recovery 降级）、plugin-tools.test.ts（7 个原生工具成功路径 + 无 session 守卫 + memory_status 的 capacity/deferred/blocked 形状）、plugin-approval.test.ts（A10 审批策略表）、plugin-agent-gate / plugin-tool-gate / plugin-workspace-gate（工作区 gate 三层）、engine.test.ts（自动整合失败/退避/单飞/路由/blocked(capacity|recovery)）、engine-pause.test.ts、bridge.test.ts 与 plugin-bridge.test.ts（HostBridge 单元 + 真实 ctx 接线）、settings.test.ts / settings-advanced.test.ts / settings-host-contract.test.ts / loader-config.test.ts（实时设置、新键、Host 写入语义与真实 Loader）、ui-transport.test.ts（真实 HTTP/SSE）、store-lifecycle.test.ts、workspace-inventory.test.ts、workspace-gate-meta.test.ts、extract-pause.test.ts；operator CLI 有 tests/operator-cli.test.ts（restore/conflicts list|resolve、security verify|list 与 `--repair-head --confirm` 的参数/退出码/不写入语义）。
+- core（单元/集成）：workspace / adhoc / extract / extract-pause / consolidate / consolidate-llm / search / search-fts / query / read / inject / generation / purge / db / migration-v12 / config / paths / sanitize / budget / transaction / events / ids / store-gc / store-meta / utf8 / capacity / restore / recovery / recovery-crash / security-ledger / summary-contract。db 覆盖 v8/v9→v12 迁移、claim fencing、blocked 配置态、terminal retention、lease、prune outbox/ledger 的幂等与裁剪（prune 两表由 BASE 每次打开创建，无独立迁移测试，属实现事实）；migration-v12 覆盖 pre-v12 快照（内容/保留 3 份/失败中止与清理）、迁移锁（跨进程互斥/陈旧回收）、v12 自愈（缺对象重建 + 派生 meta 清理，自愈与迁移共用锁：锁内重算、两进程并发只修一次、等待者零写、健康 v12 打开不取锁）与 note 列 ALTER；adhoc 覆盖 note provenance/revoke 与 revoked-note compact（只回收过期墓碑、applied/pending 不动、文件非普通文件保留行、配额释放、并发恰一次）；search-fts 覆盖 CJK bigram/ASCII 前缀、格式版本不匹配重建、空表+同 revision 强制重建、候选上限/覆盖不足回退 lexical、blocked 行只存 grams；security-ledger 覆盖链哈希/seq/prevHash 验证、残尾三态（完整合法缺换行 → 补换行恢复；半行 → 截断；完整非法 → 零字节拒绝）与 `tornTails`（含失败路径）、锁与 fail-soft、动作表与 summary 缓存、显式 head 修复（head-missing/裁尾/尾改写/篡改 count/坏链拒绝/空账本零 head/head-behind/幂等/围栏拒写）、残尾+count-mismatch head 组合、>64KiB 半行残尾的反向分块截断、多文件各带残尾的一次修复（每文件一条 security.repaired 证据）；sqlite 覆盖驱动 bootstrap（pragma 顺序、busy 分类与有界重试、schema 初始化重试、权限 checkpoint 恢复、初始化失败关闭句柄）；consolidate 覆盖 Rule 全路径与容量 defer，consolidate-llm 覆盖 LlmLoop（nudge、工具循环、run budget）；generation 覆盖 manifest 认证/recovery/冲突泊位/收敛方向；recovery 与 recovery-crash 覆盖崩溃点、degraded 读面与恢复入口；restore 覆盖 CAS、history 环形、provenance/pending 阻塞、符号链接围栏；capacity 覆盖软/硬闸、ad hoc defer 与 visible degraded 状态；store-gc 覆盖规划、隔离区、双重围栏与恢复；utf8.test.ts 覆盖 `clipUtf8`/`utf8ByteLength` 对编码器的保真（含孤立代理）。
+- 集成：plugin.test.ts（manifest/peer/配置 schema、会话采纳、生命周期）、plugin-scope.test.ts（根布局/脏 token/选择与轮转）、plugin-telemetry.test.ts（证据/usage/路由、memory_cite 查询期结构故障降级与参数/调用者/abort 边界、live searchBackend → buildDynamicContext 接线）、plugin-channel.test.ts（worker 通道：重试/abort/硬上限/replay）、plugin-injection.test.ts（guide、摘要注入、context window、memory_cite、recovery 降级）、plugin-tools.test.ts（7 个原生工具成功路径 + 无 session 守卫 + memory_status 的 capacity/deferred/blocked 形状）、plugin-approval.test.ts（A10 审批策略表）、plugin-agent-gate / plugin-tool-gate / plugin-workspace-gate（工作区 gate 三层）、engine.test.ts（自动整合失败/退避/单飞/路由/blocked(capacity|recovery)、buildDynamicContext 的 live backend 与缺省/抛错回退 lexical）、engine-pause.test.ts、bridge.test.ts 与 plugin-bridge.test.ts（HostBridge 单元 + 真实 ctx 接线）、settings.test.ts / settings-advanced.test.ts / settings-host-contract.test.ts / loader-config.test.ts（实时设置、新键、Host 写入语义与真实 Loader）、ui-transport.test.ts（真实 HTTP/SSE）、store-lifecycle.test.ts、workspace-inventory.test.ts、workspace-gate-meta.test.ts、extract-pause.test.ts；operator CLI 有 tests/operator-cli.test.ts（restore/conflicts list|resolve、security verify|list 与 `--repair-head --confirm`、notes compact 的 `--revoked-before`/`--confirm` 参数与 ledger 镜像；参数/退出码/不写入语义）。
 - 跨进程：sqlite-open-busy.test.ts（双进程同 store 的打开/写入回归，ready/go 握手保证并发）；transaction.test.ts（文件锁/原子写的跨进程语义）。
-- services：services.test.ts、snapshot.test.ts、projector.test.ts、write-path.test.ts（host/client 过滤器一致性 + 精确写动作集合）。
+- services：services.test.ts（含 services/memory.search 与 inject.simulate 的 backend 透传：默认 lexical、显式 fts5 真正建索引、fallback 审计）、snapshot.test.ts、projector.test.ts、write-path.test.ts（host/client 过滤器一致性 + 精确写动作集合）。
 - client：client-settings.test.ts（controller）、client-settings-form.test.ts（staged form；含 searchBackend lexical/fts5 往返）、client-settings-panel.test.ts（真实 react-dom 面板 + 已构建 bundle）、client-settings-renderer.test.ts（真实 renderer slot）、client-nav-mark.test.ts、client-toast.test.ts、client-ui-core.test.ts（model/wire/transport）、client-ui-components.test.ts（组件渲染）、client-workspaces.test.ts、client-workspace-panel.test.ts、guide-row.test.ts。
-- 门禁/仓库（tests/gates）：bundle-drift.test.ts（已构建 bundle 漂移）、compat-matrix.test.ts（ci.yml 矩阵）、lock-closure.test.ts（bun.lock 闭包：dsh 单版本与 Cordis 生态）、release-integrity.test.ts（pack allowlist 与 release 拒绝规则）；eval-harness.test.ts（确定性 eval harness 的指标/门禁，见 evals/quality/v1/README.md）、eval-collect.test.ts（v2 collector：隐私扫描覆盖 sessions/gold/manifest/README/baselines 与 workspace.json 的整个对象（每条 doc 的 content 置空，未知字段 fail-closed）、Windows 家目录路径大小写不敏感/正斜杠/无盘符、consent/provenance、离线 rebuild 逐字节一致、v2 fixture 的 manifest 不变量与 baseline、pinned/stale 块标志与 gold line 重钉、重复行豁免只认两条规范 flag 行、per-query 声明的 lineStatusNote 往返）；eval-retrieval 的 fixture 校验还钉 gold line 状态策略（line-exclusive 下同一 line 不能既 current 又 stale，per-query 需 manifest 显式提供 `gold.lineStatusNote`（`gold.note` 为兼容别名）），以及 `--backend fts5` 的 v2/legacy suite 证据与 fallback 负控。
+- 门禁/仓库（tests/gates）：bundle-drift.test.ts（已构建 bundle 漂移）、compat-matrix.test.ts（ci.yml 矩阵）、lock-closure.test.ts（bun.lock 闭包：dsh 单版本与 Cordis 生态）、release-integrity.test.ts（pack allowlist 与 release 拒绝规则）；eval-harness.test.ts（确定性 eval harness 的指标/门禁，见 evals/quality/v1/README.md；另钉默认与显式 `--backend lexical` 报告归一后逐键相等——忽略 command/timings/latency）、eval-collect.test.ts（v2 collector：隐私扫描覆盖 sessions/gold/manifest/README/baselines 与 workspace.json 的整个对象（每条 doc 的 content 置空，未知字段 fail-closed），README/baseline 注入失败必须 exit 1 且点名对应 target；Windows 家目录路径大小写不敏感/正斜杠/无盘符，9/9 组合（小写反斜杠、大写正斜杠、无盘符 `\Users\`、JSON 双转义）分布在 sessions/selection.json、workspace content 与 workspace metadata 三面；consent/provenance、离线 rebuild 逐字节一致、v2 fixture 的 manifest 不变量与 baseline、pinned/stale 块标志与 gold line 重钉、重复行豁免只认两条规范 flag 行、per-query 声明的 lineStatusNote 往返（gold.note 为兼容别名））；eval-retrieval 的 fixture 校验还钉 gold line 状态策略（line-exclusive 下同一 line 不能既 current 又 stale，per-query 需 manifest 显式提供 `gold.lineStatusNote`（`gold.note` 为兼容别名）），以及 `--backend fts5` 的 v2/legacy suite 证据与 fallback 负控。
 - Node 运行时：bun 测试永远走 bun:sqlite；`bun run smoke:node` 在 CI 的 node 22 与 node 24 上都执行真实的打开/建表/写入/读取，并跑两个 node 进程对同一 store 的打开/写入竞态（ready/go 握手），覆盖 node:sqlite 驱动的跨进程 bootstrap/retry。
 - support（测试专用，不被发布代码引用）：host.ts（生产同构 host + executeOne）、settings-fake.ts（Host 写入语义，由 settings-host-contract.test.ts 钉住）、settings-port.ts（统一 fake port）、consolidate-fixtures.ts（scripted native channel + 回合渲染）、temp.ts（临时根注册表）、dom.ts（jsdom + 全局恢复）、async.ts（waitFor/sleep）、clock.ts（daysAgo/withTimeZone）、adhoc-writer-process.ts（跨进程 ad-hoc writer 子进程，ready/go 握手）。
 

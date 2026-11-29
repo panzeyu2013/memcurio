@@ -926,6 +926,61 @@ describe("dynamic context wire format", () => {
     });
     expect(await adapter.buildDynamicContext("/w", "zzz-nothing-matches", 1500)).toBe("");
   });
+
+  /** The fts5 backend builds its derived index on first use; lexical never
+   *  writes it, so the count tells which backend the build actually used. */
+  async function dynamicFtsCount(): Promise<number> {
+    const index = await Index.create(indexDb(dir));
+    try {
+      return index.memoryFtsCount();
+    } finally {
+      index.close();
+    }
+  }
+
+  test("retrieves through the adapter's live search backend (B5 preview parity)", async () => {
+    ensureLayout(dir);
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: x\n\n- dynamic backend fact\n");
+    let mode: "lexical" | "fts5" = "lexical";
+    const adapter = new MemcurioAdapter({
+      root: dir,
+      durableQueue: true,
+      extract: new LlmExtractProvider(undefined, "test-provider"),
+      searchBackend: () => mode,
+    });
+    // Lexical (the default): the derived index is untouched.
+    expect(await adapter.buildDynamicContext("/w", "dynamic backend", 1500)).toContain("dynamic backend fact");
+    expect(await dynamicFtsCount()).toBe(0);
+    // Flip the LIVE accessor: the next build goes through fts5 and builds the
+    // derived index, without rebuilding the adapter (settings are volatile).
+    mode = "fts5";
+    expect(await adapter.buildDynamicContext("/w", "dynamic backend", 1500)).toContain("dynamic backend fact");
+    expect(await dynamicFtsCount()).toBeGreaterThan(0);
+  });
+
+  test("an omitted or throwing search backend keeps the reference lexical path", async () => {
+    ensureLayout(dir);
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: x\n\n- fallback backend fact\n");
+    const plain = new MemcurioAdapter({
+      root: dir,
+      durableQueue: true,
+      extract: new LlmExtractProvider(undefined, "test-provider"),
+    });
+    expect(await plain.buildDynamicContext("/w", "fallback backend", 1500)).toContain("fallback backend fact");
+    expect(await dynamicFtsCount()).toBe(0);
+    // A settings accessor that throws must not fail retrieval: host glue is
+    // untrusted, so it degrades to lexical instead of breaking the build.
+    const broken = new MemcurioAdapter({
+      root: dir,
+      durableQueue: true,
+      extract: new LlmExtractProvider(undefined, "test-provider"),
+      searchBackend: () => {
+        throw new Error("settings unavailable");
+      },
+    });
+    expect(await broken.buildDynamicContext("/w", "fallback backend", 1500)).toContain("fallback backend fact");
+    expect(await dynamicFtsCount()).toBe(0);
+  });
 });
 
 describe("retire drain deadline", () => {

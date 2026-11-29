@@ -244,6 +244,10 @@ export class MemcurioAdapter {
     paused = false;
     pauseWhen;
     consolidatePaused;
+    /** B5: live retrieval backend accessor for buildDynamicContext (undefined =
+     *  core default). Read on every build, never cached: a volatile Settings
+     *  change must apply to the next retrieval. */
+    searchBackend;
     constructor(opts = {}) {
         this.root = resolve(opts.root ?? coreRoot());
         this.log = opts.log ?? (() => { });
@@ -259,6 +263,7 @@ export class MemcurioAdapter {
         this.durableQueue = opts.durableQueue === true;
         this.pauseWhen = opts.pauseWhen;
         this.consolidatePaused = opts.consolidatePaused;
+        this.searchBackend = opts.searchBackend;
     }
     state(sessionId) {
         return this.sessions.get(sessionId);
@@ -1983,7 +1988,10 @@ export class MemcurioAdapter {
         const root = this.root;
         const budget = budgetTokens ?? this.#injectionBudget();
         const hitLimit = Math.max(MIN_DYNAMIC_HITS, Math.min(MAX_DYNAMIC_HITS, Math.floor(budget / DYNAMIC_HIT_TOKENS)));
-        const { hits, blocked } = await searchMemory(root, query, hitLimit);
+        // B5 preview parity: a host integration must retrieve through the same
+        // backend the live setting selects, or its dynamic context would disagree
+        // with the model-facing memory_search after switching to fts5.
+        const { hits, blocked } = await searchMemory(root, query, hitLimit, { backend: this.#searchBackendKind() });
         // Audits are for events, not for every quiet step: a miss stays silent so
         // the audit tail (and the workbench feed) is not flooded by "0 hit(s)".
         if (hits.length > 0 || blocked > 0) {
@@ -2017,6 +2025,17 @@ export class MemcurioAdapter {
         }
         finally {
             idx.close();
+        }
+    }
+    /** B5: resolve the retrieval backend for one dynamic-context build. The
+     *  accessor is host glue and untrusted: a throw (or a stale/garbage value)
+     *  must degrade to the reference backend instead of failing the retrieval. */
+    #searchBackendKind() {
+        try {
+            return this.searchBackend?.() === "fts5" ? "fts5" : "lexical";
+        }
+        catch {
+            return "lexical";
         }
     }
     #injectionBudget() {

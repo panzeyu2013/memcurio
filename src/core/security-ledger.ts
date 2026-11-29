@@ -123,6 +123,7 @@ export const SECURITY_EVENT_ACTIONS = [
   "history.failed",
   "notes.revoked",
   "notes.revoke_rejected",
+  "notes.compacted",
 ] as const;
 
 export interface SecurityEvent {

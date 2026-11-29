@@ -1239,6 +1239,131 @@ describe("A4 MEMORY.md usage through the native tools", () => {
     await pluginFiber.dispose();
     await disposeFibers(fibers);
   });
+
+  test("memory_cite degrades when the memory workspace is not a directory (ENOTDIR)", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("cite-workspace-file"), {
+      meta: { cwd: join(root, "workspace") },
+    });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(session);
+    const store = await seedCitedBlock(root, "dsh|cite-workspace-file");
+    // The WHOLE memory workspace replaced by a regular file: the citation
+    // resolver's workspace path resolution fails with ENOTDIR before
+    // integrationCite's own fail-soft layer. Same bounded fault class as the
+    // MEMORY.md-directory case above, different errno.
+    rmSync(join(root, "memory"), { recursive: true, force: true });
+    writeFileSync(join(root, "memory"), "not a directory\n");
+
+    const cite = await executeOne(ctx, {
+      callId: ToolCallId("cite-workspace-file"),
+      name: "memory_cite",
+      arguments: { entries: ["MEMORY.md:1-1"] },
+      agent: { session },
+    });
+    expect(cite.isError).toBe(false);
+    const body = JSON.parse(String(cite.value)) as { counted: number; degraded?: boolean };
+    expect(body).toEqual({ counted: 0, degraded: true });
+    expect(await usageOf(root, store.rolloutKey)).toBe(0);
+
+    detach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
+
+  test("a directory at memory_summary.md does not break memory_cite", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("cite-summary-dir"), {
+      meta: { cwd: join(root, "workspace") },
+    });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(session);
+    const store = await seedCitedBlock(root, "dsh|cite-summary-dir");
+    // The summary is derived routing data and never a citation target (A4):
+    // a structurally broken summary must not affect the citation read face at
+    // all (only the injection/context faces degrade on it).
+    rmSync(join(root, "memory", "memory_summary.md"), { force: true });
+    mkdirSync(join(root, "memory", "memory_summary.md"), { recursive: true });
+
+    const cite = await executeOne(ctx, {
+      callId: ToolCallId("cite-summary-dir"),
+      name: "memory_cite",
+      arguments: { entries: ["MEMORY.md:1-1", "memory_summary.md:2-3"] },
+      agent: { session },
+    });
+    expect(cite.isError).toBe(false);
+    const body = JSON.parse(String(cite.value)) as { counted: number; degraded?: boolean };
+    expect(body).toEqual({ counted: 1 });
+    expect(await usageOf(root, store.rolloutKey)).toBe(1);
+
+    detach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
+
+  test("the store-fault filter is bounded: caller errors and aborts still fail memory_cite", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("cite-bounded-filter"), {
+      meta: { cwd: join(root, "workspace") },
+    });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: false,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(session);
+    await seedCitedBlock(root, "dsh|cite-bounded-filter");
+
+    // Caller error (bad argument type): rejected by the argument parser BEFORE
+    // the store-fault catch, so the degraded shape must not mask it.
+    const badArgs = await executeOne(ctx, {
+      callId: ToolCallId("cite-bad-args"),
+      name: "memory_cite",
+      arguments: { entries: "MEMORY.md:1-1" },
+      agent: { session },
+    });
+    expect(badArgs.isError).toBe(true);
+
+    // Abort: a cancelled call must stay an aborted call, never a degraded
+    // success (the filter only maps store-structure faults).
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await executeOne(ctx, {
+      callId: ToolCallId("cite-aborted"),
+      name: "memory_cite",
+      arguments: { entries: ["MEMORY.md:1-1"] },
+      agent: { session },
+      signal: controller.signal,
+    });
+    expect(aborted.isError).toBe(true);
+
+    detach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
 });
 
 describe("A4 per-call usage caps", () => {
@@ -1518,6 +1643,63 @@ describe("A11 subagent classification (durable header)", () => {
       expect(plugin.isSubagentSession(prepare("a11-depth", { delegationDepth: 1 }))).toBe(true);
       expect(plugin.isSubagentSession(prepare("a11-nested", { origin: "subagent", delegationDepth: 2 }))).toBe(true);
     } finally {
+      await disposeFibers(fibers);
+    }
+  });
+});
+
+describe("FTS preview backend wiring (B5)", () => {
+  test("the session adapter retrieves through the live settings backend", async () => {
+    // The plugin wires the volatile Settings value into the adapter's reserved
+    // `buildDynamicContext` host API. Capture the session adapter through a
+    // prototype seam the same way the injection tests capture the pre-step
+    // build: the adoption hook calls syncMemoryBlocks on the real instance.
+    const engine = await import("../src/engine.js");
+    const proto = engine.MemcurioAdapter.prototype;
+    const original = proto.syncMemoryBlocks;
+    let sessionAdapter: typeof proto | undefined;
+    proto.syncMemoryBlocks = async function (this: typeof proto, options: { reason?: string } = {}) {
+      sessionAdapter ??= this;
+      return original.call(this, options);
+    };
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("preview-backend-wiring"), {
+      meta: { cwd: join(root, "workspace") },
+    });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    let pluginFiber: { dispose: () => Promise<void> } | undefined;
+    try {
+      pluginFiber = await ctx.plugin(plugin, {
+        root,
+        scope: "global",
+        injectContext: false,
+        provider: "test",
+        model: "test",
+        searchBackend: "fts5",
+      });
+      await ctx.sessions.flush(session);
+      writeWorkspaceText(root, "MEMORY.md", "# Task Group: preview\n\n- wired preview fact\n");
+      const deadline = Date.now() + 5_000;
+      while (sessionAdapter === undefined && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(sessionAdapter).toBeDefined();
+      const text = (await sessionAdapter?.buildDynamicContext("/w", "wired preview", 1500)) ?? "";
+      expect(text).toContain("wired preview fact");
+      // The live fts5 setting was actually forwarded: the derived index was
+      // built by this retrieval (default/lexical would leave it untouched).
+      const index = await Index.create(indexDb(root));
+      try {
+        expect(index.memoryFtsCount()).toBeGreaterThan(0);
+      } finally {
+        index.close();
+      }
+    } finally {
+      proto.syncMemoryBlocks = original;
+      detach();
+      await pluginFiber?.dispose();
       await disposeFibers(fibers);
     }
   });

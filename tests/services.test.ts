@@ -213,6 +213,64 @@ describe("inject services", () => {
   });
 });
 
+describe("preview backend pass-through (FTS preview path)", () => {
+  /** The fts5 backend builds its derived index on first use; the lexical
+   *  backend never writes it. That is the observable difference between "the
+   *  preview forwarded the backend" and "the preview ignored it". */
+  async function ftsRows(root: string): Promise<number> {
+    const index = await Index.create(indexDb(root));
+    try {
+      return index.memoryFtsCount();
+    } finally {
+      index.close();
+    }
+  }
+
+  async function fallbackAudits(root: string): Promise<string[]> {
+    const index = await Index.create(indexDb(root));
+    try {
+      return index
+        .rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'search.backend_fallback'")
+        .map((row) => row.detail ?? "");
+    } finally {
+      index.close();
+    }
+  }
+
+  test("workbench search forwards the requested backend; default stays lexical", async () => {
+    const root = makeStore("prev-search");
+    await seedRollout(root, "dsh|prev-search", ["preview backend token fact"]);
+    // No option: the reference lexical scan, exactly as before the parameter
+    // existed (a preview must not silently build an index).
+    expect((await memorySearch(root, "preview backend")).hits.length).toBeGreaterThan(0);
+    expect(await ftsRows(root)).toBe(0);
+    const explicitLexical = await memorySearch(root, "preview backend", 10, { backend: "lexical" });
+    expect(await ftsRows(root)).toBe(0);
+    // fts5: the same derived backend the model-facing memory_search uses is
+    // actually exercised (index built, identical contract, same hits).
+    const indexed = await memorySearch(root, "preview backend", 10, { backend: "fts5" });
+    expect(await ftsRows(root)).toBeGreaterThan(0);
+    expect(indexed.hits.map((hit) => hit.content)).toEqual(explicitLexical.hits.map((hit) => hit.content));
+    expect(indexed.degraded).toBe(false);
+  });
+
+  test("injection simulator forwards the backend and keeps the audited fallback", async () => {
+    const root = makeStore("prev-sim");
+    await seedRollout(root, "dsh|prev-sim", ["simulated injection token fact"]);
+    const lexical = await simulate(root, "simulated injection");
+    expect(await ftsRows(root)).toBe(0);
+    const indexed = await simulate(root, "simulated injection", 8, { backend: "fts5" });
+    expect(await ftsRows(root)).toBeGreaterThan(0);
+    expect(indexed.hits.map((hit) => hit.content)).toEqual(lexical.hits.map((hit) => hit.content));
+    // A query the index grammar cannot represent ("第2章") is answered from the
+    // lexical fallback and audited: the forwarded backend is live, not a no-op.
+    writeWorkspaceText(root, "MEMORY.md", "# Task Group: dates\n\n- 第2章 部署说明\n");
+    const fallback = await simulate(root, "第2章", 8, { backend: "fts5" });
+    expect(fallback.hits.some((hit) => hit.content.includes("第2章"))).toBe(true);
+    expect((await fallbackAudits(root)).some((detail) => detail.includes("cannot represent"))).toBe(true);
+  });
+});
+
 describe("usage services", () => {
   test("byKey maps stage-1 usage fields and handles a miss", async () => {
     const root = makeStore("use");

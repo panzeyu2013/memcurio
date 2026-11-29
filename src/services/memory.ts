@@ -38,6 +38,7 @@ import { readLenientText } from "../core/lenient.js";
 import { indexDb } from "../core/paths.js";
 import { listMemory, readMemory } from "../core/read.js";
 import { searchMemory } from "../core/search.js";
+import type { SearchBackendKind } from "../core/search-backend.js";
 
 export interface SearchHit {
   rel: string;
@@ -323,9 +324,23 @@ const MAX_HIT_CHARS = 500;
 
 /** Search the memory workspace (redacted, injection-filtered, 500-char
  *  truncated hits). Workbench previews opt out of usage telemetry
- *  (trackUsage:false) — only model-driven reuse should move the window. */
-export async function search(root: string, query: string, topK = 10): Promise<SearchResult> {
-  const result = await searchMemory(root, query, topK, { trackUsage: false });
+ *  (trackUsage:false) — only model-driven reuse should move the window.
+ *
+ *  B5 preview parity: the optional `backend` is forwarded to the core search
+ *  so a workbench preview can show the SAME retrieval path the live setting
+ *  selects (a preview that silently stayed lexical would disagree with the
+ *  model's memory_search after switching to fts5). Omitted means the core
+ *  default (lexical), so existing callers are unchanged. */
+export async function search(
+  root: string,
+  query: string,
+  topK = 10,
+  options: { backend?: SearchBackendKind } = {},
+): Promise<SearchResult> {
+  const result = await searchMemory(root, query, topK, {
+    trackUsage: false,
+    ...(options.backend === undefined ? {} : { backend: options.backend }),
+  });
   return {
     hits: result.hits.map((hit) => ({
       rel: hit.rel,

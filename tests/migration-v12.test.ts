@@ -10,7 +10,7 @@
  *   build can still open it (no snapshot, no version bump).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -216,12 +216,174 @@ describe("v11 -> v12 migration", () => {
         .map((row) => row.name);
       expect(tables).toContain("memory_blocks");
       expect(tables).toContain("memory_block_sources");
+      // The repair runs under the SAME cross-process lock as the v11 migration
+      // and records one bounded audit row naming the recreated objects + lock.
+      const repairs = healed.auditRecent(20).filter((row) => String(row.action) === "migration.v12_repair");
+      expect(repairs).toHaveLength(1);
+      expect(String(repairs[0]?.detail)).toContain("recreated=");
+      expect(String(repairs[0]?.detail)).toContain("memory_block_sources");
+      expect(String(repairs[0]?.detail)).toContain("lock=state/migration.lock");
     } finally {
       healed.close();
     }
     // No version change was needed, so no rollback image is written.
     expect(snapshotFiles(dir)).toHaveLength(snapsBefore);
+    // The lock is released after the repair (a leftover would block later opens).
+    expect(existsSync(migrationLockPath(dir))).toBe(false);
+    // A second open is a no-op: the repair is not re-run.
+    const reopened = await Index.create(dbPath);
+    try {
+      expect(reopened.auditRecent(20).filter((row) => String(row.action) === "migration.v12_repair")).toHaveLength(1);
+    } finally {
+      reopened.close();
+    }
   });
+
+  test("a v12 self-heal waits on a live migration lock before it repairs (R4V-P2)", async () => {
+    const seed = await Index.create(dbPath);
+    seed.close();
+    const raw = await openDb(dbPath);
+    try {
+      raw.exec("DROP TABLE memory_fts");
+    } finally {
+      raw.close();
+    }
+    // A live holder: the parent's own pid is alive, so the lock is never stale.
+    const lockPath = migrationLockPath(dir);
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+    const goPath = join(dir, "heal-lock-go");
+    writeFileSync(goPath, "go"); // no start barrier: the child opens immediately
+    const readyPath = join(dir, "heal-lock-ready");
+    const child = Bun.spawn({
+      cmd: [process.execPath, "-e", migrationChildScript(readyPath, goPath)],
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      await waitForPath(readyPath, 20_000);
+      // The child is at Index.create now. If the heal path did NOT take the
+      // migration lock it would recreate memory_fts within a few ms and exit;
+      // blocking here is the proof that the repair honors a live holder.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(child.exitCode).toBeNull();
+      unlinkSync(lockPath);
+      const code = await child.exited;
+      const stdout = child.stdout === undefined ? "" : await new Response(child.stdout).text();
+      const stderr = child.stderr === undefined ? "" : await new Response(child.stderr).text();
+      if (code !== 0) {
+        throw new Error(`self-heal child failed (${String(code)}): ${stderr}`);
+      }
+      const report = JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}") as { ok: boolean; version?: string };
+      expect(report.ok).toBe(true);
+      expect(report.version).toBe("12");
+    } finally {
+      child.kill();
+      await child.exited.catch(() => undefined);
+    }
+    const healed = await Index.create(dbPath);
+    try {
+      expect(
+        healed.driver.all<{ name: string }>("SELECT name FROM sqlite_master WHERE name = 'memory_fts'"),
+      ).toHaveLength(1);
+      expect(healed.auditRecent(20).filter((row) => String(row.action) === "migration.v12_repair")).toHaveLength(1);
+    } finally {
+      healed.close();
+    }
+    expect(existsSync(migrationLockPath(dir))).toBe(false);
+  }, 30_000);
+
+  test("a healthy v12 open takes no migration lock (a live foreign lock is left alone)", async () => {
+    const seed = await Index.create(dbPath);
+    seed.close();
+    const lockPath = migrationLockPath(dir);
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+    const started = Date.now();
+    const healthy = await Index.create(dbPath);
+    try {
+      expect(healthy.metaGet("schema_version")).toBe("12");
+    } finally {
+      healthy.close();
+    }
+    // The complete-store fast path must not contend for (or steal) the lock: a
+    // wait here would mean every ordinary open pays the migration critical
+    // section. The foreign holder's file is untouched.
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(existsSync(lockPath)).toBe(true);
+    unlinkSync(lockPath);
+  }, 30_000);
+
+  test("two processes opening a v12 store that lost memory_fts repair it exactly once (R4V-P2)", async () => {
+    const seed = await Index.create(dbPath);
+    try {
+      seed.stageUpsert({
+        rolloutKey: "test|heal-race",
+        rawMemory: "raw",
+        rolloutSummary: "summary",
+        rolloutSlug: "heal",
+        sourceUpdatedAt: new Date().toISOString(),
+      });
+    } finally {
+      seed.close();
+    }
+    const raw = await openDb(dbPath);
+    try {
+      raw.exec("DROP TABLE memory_fts");
+    } finally {
+      raw.close();
+    }
+    const goPath = join(dir, "heal-race-go");
+    const children = ["a", "b"].map((tag) => {
+      const readyPath = join(dir, `heal-race-ready-${tag}`);
+      return {
+        readyPath,
+        child: Bun.spawn({
+          cmd: [process.execPath, "-e", migrationChildScript(readyPath, goPath)],
+          stdout: "pipe",
+          stderr: "pipe",
+        }),
+      };
+    });
+    try {
+      await Promise.all(children.map(({ readyPath }) => waitForPath(readyPath, 20_000)));
+      writeFileSync(goPath, "go");
+      const reports = await Promise.all(
+        children.map(async ({ child }) => {
+          const code = await child.exited;
+          const stdout = child.stdout === undefined ? "" : await new Response(child.stdout).text();
+          const stderr = child.stderr === undefined ? "" : await new Response(child.stderr).text();
+          if (code !== 0) {
+            throw new Error(`heal child failed (${String(code)}): ${stderr}`);
+          }
+          return JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}") as { ok: boolean; version?: string };
+        }),
+      );
+      for (const report of reports) {
+        expect(report.ok).toBe(true);
+        expect(report.version).toBe("12");
+      }
+    } finally {
+      for (const { child } of children) {
+        child.kill();
+      }
+      await Promise.all(children.map(({ child }) => child.exited.catch(() => undefined)));
+    }
+    const healed = await Index.create(dbPath);
+    try {
+      // Only ONE process may rotate the derived meta + recreate the objects; a
+      // second healer that re-cleared the meta after the winner would be a
+      // regression (the loser must observe the committed repair under the lock).
+      expect(healed.auditRecent(20).filter((row) => String(row.action) === "migration.v12_repair")).toHaveLength(1);
+      expect(healed.driver.all<{ name: string }>("SELECT name FROM sqlite_master WHERE name = 'memory_fts'")).toHaveLength(1);
+      expect(healed.memoryFtsCount()).toBe(0);
+      expect(healed.driver.get<{ integrity_check: string }>("PRAGMA integrity_check")?.integrity_check).toBe("ok");
+      expect(healed.stageGet("test|heal-race")).toBeDefined();
+    } finally {
+      healed.close();
+    }
+    expect(existsSync(migrationLockPath(dir))).toBe(false);
+    // A v12 store needs no rollback image: the repair is additive.
+    expect(snapshotFiles(dir)).toEqual([]);
+  }, 60_000);
 
   test("legacy v11 ad_hoc_notes without provenance columns gets them ALTERed", async () => {
     const legacy = await openDb(dbPath);

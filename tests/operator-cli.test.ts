@@ -13,11 +13,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import * as api from "../src/api.js";
-import { addAdHocNote } from "../src/core/adhoc.js";
+import { addAdHocNote, adHocNotesUsage, revokeNote } from "../src/core/adhoc.js";
 import { Index } from "../src/core/db.js";
 import { applyGeneration, GenerationConflictError, inspectConflictBundles, isRecoveryPending, prepareGeneration } from "../src/core/generation.js";
 import type { GenerationScope } from "../src/core/generation.js";
-import { ensureLayout, indexDb } from "../src/core/paths.js";
+import { adHocNotesDir, ensureLayout, indexDb } from "../src/core/paths.js";
 import { recordHistoryEntry } from "../src/core/restore.js";
 import { listSecurityEvents, recordSecurityEvent, securityLedgerHead, verifySecurityLedger } from "../src/core/security-ledger.js";
 import { readWorkspaceText, writeWorkspaceText } from "../src/core/workspace.js";
@@ -477,6 +477,113 @@ describe("memcurio-restore notes CLI (B7 revoke surface, task3b)", () => {
     expect(run.stdout).toContain("notes list");
     expect(run.stdout).toContain("notes revoke");
     expect(run.stdout).toContain("--reason <text>");
+    // B7 follow-up: the quota-reclaiming compaction is an operator action too.
+    expect(run.stdout).toContain("notes compact");
+    expect(run.stdout).toContain("--revoked-before <days>");
+  });
+
+  test("notes compact deletes old revoked notes, reclaims quota and mirrors ledger evidence", async () => {
+    const oldId = await seedNote("old revoked note to compact");
+    const pendingId = await seedNote("pending note must stay");
+    await revokeNote(root, oldId);
+    const backdate = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.driver.run("UPDATE ad_hoc_notes SET revoked_at = ? WHERE id = ?", [backdate, oldId]);
+    } finally {
+      idx.close();
+    }
+    const filesBefore = readdirSync(adHocNotesDir(root)).filter((name) => name.endsWith(".md")).length;
+
+    const run = await runCli([
+      "notes",
+      "compact",
+      "--root",
+      root,
+      "--revoked-before",
+      "7",
+      "--confirm",
+      "--actor",
+      "ops-cli",
+      "--json",
+    ]);
+    expect(run.stderr).toBe("");
+    expect(run.code).toBe(0);
+    const result = JSON.parse(run.stdout) as { deleted: number; bytes: number; cutoff: string; retained: number };
+    expect(result.deleted).toBe(1);
+    expect(result.bytes).toBeGreaterThan(0);
+    expect(result.retained).toBe(0);
+    expect(Number.isNaN(Date.parse(result.cutoff))).toBe(false);
+    expect(adHocNotesUsage(root).files).toBe(filesBefore - 1);
+
+    const check = await Index.create(indexDb(root));
+    try {
+      expect(check.noteGet(oldId)).toBeUndefined();
+      expect(check.noteGet(pendingId)?.revokedAt).toBeNull();
+      expect(check.rawAll("SELECT rowid FROM audit WHERE action = 'notes.compacted'")).toHaveLength(1);
+    } finally {
+      check.close();
+    }
+
+    // The bounded audit row is prunable; the destructive write is also anchored
+    // in the hash-chained ledger with the operator identity.
+    const events = listSecurityEvents(root, { action: "notes.compacted" });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.ns).toBe("extensions/ad_hoc/notes");
+    expect(String(events[0]?.detail)).toContain("deleted=1");
+    expect(String(events[0]?.detail)).toContain("revoked_before_days=7");
+    expect(String(events[0]?.detail)).toContain("actor=ops-cli");
+    expect(verifySecurityLedger(root).ok).toBe(true);
+  });
+
+  test("notes compact is a successful no-op when nothing is old enough", async () => {
+    const recentId = await seedNote("revoked only just now");
+    await revokeNote(root, recentId);
+    const run = await runCli(["notes", "compact", "--root", root, "--revoked-before", "7", "--confirm", "--json"]);
+    expect(run.stderr).toBe("");
+    expect(run.code).toBe(0);
+    const result = JSON.parse(run.stdout) as { deleted: number; bytes: number };
+    expect(result).toMatchObject({ deleted: 0, bytes: 0 });
+    // Nothing was deleted, so there is no security event and no audit row.
+    expect(listSecurityEvents(root, { action: "notes.compacted" })).toEqual([]);
+    const idx = await Index.create(indexDb(root));
+    try {
+      expect(idx.rawAll("SELECT rowid FROM audit WHERE action = 'notes.compacted'")).toHaveLength(0);
+      expect(idx.noteGet(recentId)?.revokedAt).not.toBeNull();
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("notes compact usage errors exit 2 and never touch the store", async () => {
+    const missingDays = await runCli(["notes", "compact", "--root", root, "--confirm"]);
+    expect(missingDays.code).toBe(2);
+    expect(missingDays.stderr).toContain("--revoked-before is required for notes compact");
+
+    const missingConfirm = await runCli(["notes", "compact", "--root", root, "--revoked-before", "7"]);
+    expect(missingConfirm.code).toBe(2);
+    expect(missingConfirm.stderr).toContain("--confirm is required for notes compact");
+
+    for (const invalid of ["abc", "-1", "1.5"]) {
+      const run = await runCli(["notes", "compact", "--root", root, "--revoked-before", invalid, "--confirm"]);
+      expect(run.code).toBe(2);
+      expect(run.stderr).toContain("--revoked-before must be a non-negative integer");
+    }
+
+    const tooBig = await runCli(["notes", "compact", "--root", root, "--revoked-before", "1000001", "--confirm"]);
+    expect(tooBig.code).toBe(2);
+    expect(tooBig.stderr).toContain("--revoked-before must be between 0 and 1000000 days");
+
+    const wrongCommand = await runCli(["notes", "list", "--root", root, "--revoked-before", "7"]);
+    expect(wrongCommand.code).toBe(2);
+    expect(wrongCommand.stderr).toContain("--revoked-before is only valid for notes compact");
+
+    const idx = await Index.create(indexDb(root));
+    try {
+      expect(idx.rawAll("SELECT rowid FROM audit WHERE action = 'notes.compacted'")).toHaveLength(0);
+    } finally {
+      idx.close();
+    }
   });
 });
 

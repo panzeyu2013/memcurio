@@ -5,6 +5,7 @@ import {
   MAX_ADHOC_NOTES_BYTES,
   addAdHocNote,
   adHocNotesUsage,
+  compactRevokedNotes,
   ensureAdHocInstructions,
   listAdHocNotes,
   listNotesExtended,
@@ -16,7 +17,7 @@ import { listNotesExtended as apiListNotesExtended, revokeNote as apiRevokeNote 
 import { adHocNotesDir, ensureLayout, indexDb, memoryWorkspace } from "../src/core/paths.js";
 import { NOTE_FILENAME_RE, deleteAdHocNoteFile, listAdHocNoteFiles, readAdHocNoteFile, readWorkspaceText } from "../src/core/workspace.js";
 import { Index } from "../src/core/db.js";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -668,3 +669,167 @@ describe("note provenance and revoke (v12/B7)", () => {
   });
 });
 
+/** v12/B7 follow-up: revoke is a tombstone, so the notes quota counts revoked
+ *  files until an explicit compaction reclaims them. The compaction must only
+ *  ever touch old tombstones: applied memory and pending input are off limits. */
+describe("revoked-note compaction (quota reclaim)", () => {
+  const DAY = 86_400_000;
+  const oldTombstone = (): string => new Date(Date.now() - 30 * DAY).toISOString();
+
+  async function backdateRevocation(id: string, revokedAt: string): Promise<void> {
+    const idx = await Index.create(indexDb(dir));
+    try {
+      idx.driver.run("UPDATE ad_hoc_notes SET revoked_at = ? WHERE id = ?", [revokedAt, id]);
+    } finally {
+      idx.close();
+    }
+  }
+
+  test("deletes only tombstones older than the cutoff and reclaims file + bytes", async () => {
+    const pending = await addAdHocNote(dir, "pending consolidation input");
+    const applied = await addAdHocNote(dir, "already merged fact");
+    await markAdHocNotesApplied(dir, [applied.id]);
+    const oldRevoked = await addAdHocNote(dir, "old revoked fact");
+    await revokeNote(dir, oldRevoked.id);
+    await backdateRevocation(oldRevoked.id, oldTombstone());
+    const recentRevoked = await addAdHocNote(dir, "recent revoked fact");
+    await revokeNote(dir, recentRevoked.id);
+    expect(adHocNotesUsage(dir).files).toBe(4);
+
+    const result = await compactRevokedNotes(dir, { olderThanDays: 7 });
+    expect(result.deleted).toBe(1);
+    expect(result.bytes).toBeGreaterThan(0);
+    expect(result.retained).toBe(0);
+    // The cutoff is "now - 7 days" (within a generous clock tolerance).
+    expect(Math.abs(Date.parse(result.cutoff) - (Date.now() - 7 * DAY))).toBeLessThan(60_000);
+
+    // The old tombstone's row AND file are gone; nothing else was touched.
+    expect(existsSync(join(adHocNotesDir(dir), oldRevoked.filename))).toBe(false);
+    const notes = await listAdHocNotes(dir);
+    expect(notes.map((note) => note.id).sort()).toEqual([pending.id, applied.id, recentRevoked.id].sort());
+    expect(notes.find((note) => note.id === applied.id)?.applied).toBe(true);
+    expect(notes.find((note) => note.id === pending.id)?.revokedAt).toBeNull();
+    expect(notes.find((note) => note.id === recentRevoked.id)?.revokedAt).not.toBeNull();
+    expect(existsSync(join(adHocNotesDir(dir), recentRevoked.filename))).toBe(true);
+    expect(adHocNotesUsage(dir).files).toBe(3);
+
+    // The reclaim is one bounded audit row (the ledger mirror lives in the CLI).
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const audits = idx.rawAll<{ action: string; ns: string; detail: string }>(
+        "SELECT action, ns, detail FROM audit WHERE action = 'notes.compacted'",
+      );
+      expect(audits).toHaveLength(1);
+      expect(audits[0]?.ns).toBe("extensions/ad_hoc/notes");
+      expect(String(audits[0]?.detail)).toContain("deleted=1");
+      expect(String(audits[0]?.detail)).toContain("olderThanDays=7");
+    } finally {
+      idx.close();
+    }
+
+    // A second run has nothing left to reclaim: no row, no extra audit.
+    const again = await compactRevokedNotes(dir, { olderThanDays: 7 });
+    expect(again.deleted).toBe(0);
+    const check = await Index.create(indexDb(dir));
+    try {
+      expect(check.rawAll("SELECT rowid FROM audit WHERE action = 'notes.compacted'")).toHaveLength(1);
+    } finally {
+      check.close();
+    }
+
+    // 0 days reclaims the RECENT tombstone and still never touches pending/applied.
+    const zero = await compactRevokedNotes(dir, { olderThanDays: 0 });
+    expect(zero.deleted).toBe(1);
+    expect((await listAdHocNotes(dir)).map((note) => note.id).sort()).toEqual([pending.id, applied.id].sort());
+    // The pending note is still consolidation input, not an orphan to re-adopt.
+    expect((await pendingAdHocNotes(dir)).map((note) => note.id)).toEqual([pending.id]);
+  });
+
+  test("never deletes an applied note, even with a forged tombstone", async () => {
+    const applied = await addAdHocNote(dir, "merged fact");
+    await markAdHocNotesApplied(dir, [applied.id]);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      // A contradictory row (applied + revoked_at) is not producible through the
+      // writers; the compaction SQL still refuses it.
+      idx.driver.run("UPDATE ad_hoc_notes SET revoked_at = ? WHERE id = ?", [oldTombstone(), applied.id]);
+    } finally {
+      idx.close();
+    }
+    const result = await compactRevokedNotes(dir, { olderThanDays: 7 });
+    expect(result.deleted).toBe(0);
+    expect(await listAdHocNotes(dir)).toHaveLength(1);
+    expect(existsSync(join(adHocNotesDir(dir), applied.filename))).toBe(true);
+  });
+
+  test("reclaims a tombstoned row whose file is already gone (0 bytes)", async () => {
+    const note = await addAdHocNote(dir, "file vanished before compaction");
+    await revokeNote(dir, note.id);
+    await backdateRevocation(note.id, oldTombstone());
+    unlinkSync(join(adHocNotesDir(dir), note.filename));
+    const result = await compactRevokedNotes(dir, { olderThanDays: 7 });
+    expect(result).toMatchObject({ deleted: 1, bytes: 0, retained: 0 });
+    expect(await listAdHocNotes(dir)).toEqual([]);
+  });
+
+  test("keeps a tombstoned row whose file is not a safe regular file", async () => {
+    const note = await addAdHocNote(dir, "swapped note file");
+    await revokeNote(dir, note.id);
+    await backdateRevocation(note.id, oldTombstone());
+    const path = join(adHocNotesDir(dir), note.filename);
+    rmSync(path, { force: true });
+    mkdirSync(path);
+    const result = await compactRevokedNotes(dir, { olderThanDays: 7 });
+    // The row is the tombstone evidence and the file is not ours to delete: both stay.
+    expect(result).toMatchObject({ deleted: 0, bytes: 0, retained: 1 });
+    expect((await listAdHocNotes(dir)).map((entry) => entry.id)).toEqual([note.id]);
+  });
+
+  test("compaction releases the notes quota so a new note fits again", async () => {
+    const note = await addAdHocNote(dir, "revoked quota holder");
+    await revokeNote(dir, note.id);
+    await backdateRevocation(note.id, oldTombstone());
+    const notesDir = adHocNotesDir(dir);
+    for (let index = 0; index < MAX_ADHOC_NOTE_FILES - 1; index += 1) {
+      writeFileSync(join(notesDir, `2026-01-01T00-00-${String(index % 60).padStart(2, "0")}-quota-${String(index)}.md`), "n");
+    }
+    expect(adHocNotesUsage(dir).overQuota).toBe(true);
+    await expect(addAdHocNote(dir, "no room yet", "remember")).rejects.toThrow(/quota/);
+
+    const result = await compactRevokedNotes(dir, { olderThanDays: 7 });
+    expect(result.deleted).toBe(1);
+    expect(adHocNotesUsage(dir)).toMatchObject({ files: MAX_ADHOC_NOTE_FILES - 1, overQuota: false });
+
+    const added = await addAdHocNote(dir, "fits after compaction", "remember");
+    expect(adHocNotesUsage(dir).files).toBe(MAX_ADHOC_NOTE_FILES);
+    expect((await listAdHocNotes(dir)).some((entry) => entry.id === added.id)).toBe(true);
+  });
+
+  test("rejects an invalid tombstone age instead of guessing", async () => {
+    await expect(compactRevokedNotes(dir, { olderThanDays: -1 })).rejects.toThrow(/non-negative integer/);
+    await expect(compactRevokedNotes(dir, { olderThanDays: 1.5 })).rejects.toThrow(/non-negative integer/);
+    await expect(compactRevokedNotes(dir, { olderThanDays: Number.NaN })).rejects.toThrow(/non-negative integer/);
+    await expect(compactRevokedNotes(dir, { olderThanDays: 7, now: new Date(Number.NaN) })).rejects.toThrow(/valid Date/);
+  });
+
+  test("two concurrent compactions reclaim every note exactly once", async () => {
+    for (let index = 0; index < 2; index += 1) {
+      const note = await addAdHocNote(dir, `concurrent revoked ${String(index)}`);
+      await revokeNote(dir, note.id);
+      await backdateRevocation(note.id, oldTombstone());
+    }
+    const [first, second] = await Promise.all([
+      compactRevokedNotes(dir, { olderThanDays: 7 }),
+      compactRevokedNotes(dir, { olderThanDays: 7 }),
+    ]);
+    // The row delete is guarded in SQL, so the loser reclaims nothing.
+    expect(first.deleted + second.deleted).toBe(2);
+    expect(await listAdHocNotes(dir)).toEqual([]);
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.rawAll("SELECT rowid FROM audit WHERE action = 'notes.compacted'")).toHaveLength(1);
+    } finally {
+      idx.close();
+    }
+  });
+});

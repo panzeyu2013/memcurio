@@ -14,6 +14,7 @@ import { renderHitBlock, renderStaticContext } from "./core/inject.js";
 import { readLenientText } from "./core/lenient.js";
 import { StateLayoutError, assertStateLayout, memoryWorkspace, rootDir as coreRoot, ensureLayout, indexDb } from "./core/paths.js";
 import { resolveMemoryUsage, searchMemory, registerMemoryUsage, usageRefsOfPlan } from "./core/search.js";
+import type { SearchBackendKind } from "./core/search-backend.js";
 import { clearSessionLease, markActivityFailure, publishActivitySafely, readActivityState, readStoreOrigin, recordStoreOrigin, touchSessionLease, touchStoreOriginActivity, writeActivityToken } from "./core/store-meta.js";
 import { hasWorkspaceChanges, listWorkspaceFiles, readWorkspaceText } from "./core/workspace.js";
 import { hasPendingRecovery, isRecoveryPending, RecoveryPendingError } from "./core/generation.js";
@@ -299,6 +300,12 @@ export interface AdapterOptions {
    *  global-scope adapters omit it so one workspace cannot cancel the shared
    *  store's consolidation. */
   consolidatePaused?: () => boolean;
+  /** B5 preview parity: the retrieval backend for the reserved
+   *  {@link MemcurioAdapter.buildDynamicContext} host API. A LIVE accessor (the
+   *  plugin passes the volatile Settings value) so flipping the setting is
+   *  honored without rebuilding the adapter; omitted defaults to the core
+   *  default (lexical). */
+  searchBackend?: () => SearchBackendKind;
 }
 
 /** Outcome of one MEMORY.md block-table backfill (B3/B4). */
@@ -355,6 +362,10 @@ export class MemcurioAdapter {
   private paused = false;
   private readonly pauseWhen: (() => boolean) | undefined;
   private readonly consolidatePaused: (() => boolean) | undefined;
+  /** B5: live retrieval backend accessor for buildDynamicContext (undefined =
+   *  core default). Read on every build, never cached: a volatile Settings
+   *  change must apply to the next retrieval. */
+  private readonly searchBackend: (() => SearchBackendKind) | undefined;
 
   constructor(opts: AdapterOptions = {}) {
     this.root = resolve(opts.root ?? coreRoot());
@@ -371,6 +382,7 @@ export class MemcurioAdapter {
     this.durableQueue = opts.durableQueue === true;
     this.pauseWhen = opts.pauseWhen;
     this.consolidatePaused = opts.consolidatePaused;
+    this.searchBackend = opts.searchBackend;
   }
 
   state(sessionId: string): SessionState | undefined {
@@ -2164,7 +2176,10 @@ export class MemcurioAdapter {
     const root = this.root;
     const budget = budgetTokens ?? this.#injectionBudget();
     const hitLimit = Math.max(MIN_DYNAMIC_HITS, Math.min(MAX_DYNAMIC_HITS, Math.floor(budget / DYNAMIC_HIT_TOKENS)));
-    const { hits, blocked } = await searchMemory(root, query, hitLimit);
+    // B5 preview parity: a host integration must retrieve through the same
+    // backend the live setting selects, or its dynamic context would disagree
+    // with the model-facing memory_search after switching to fts5.
+    const { hits, blocked } = await searchMemory(root, query, hitLimit, { backend: this.#searchBackendKind() });
     // Audits are for events, not for every quiet step: a miss stays silent so
     // the audit tail (and the workbench feed) is not flooded by "0 hit(s)".
     if (hits.length > 0 || blocked > 0) {
@@ -2197,6 +2212,17 @@ export class MemcurioAdapter {
       idx.audit("adapter.dynamic_miss", workdir, query.slice(0, 200));
     } finally {
       idx.close();
+    }
+  }
+
+  /** B5: resolve the retrieval backend for one dynamic-context build. The
+   *  accessor is host glue and untrusted: a throw (or a stale/garbage value)
+   *  must degrade to the reference backend instead of failing the retrieval. */
+  #searchBackendKind(): SearchBackendKind {
+    try {
+      return this.searchBackend?.() === "fts5" ? "fts5" : "lexical";
+    } catch {
+      return "lexical";
     }
   }
 

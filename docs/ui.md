@@ -77,11 +77,11 @@ DSH Web（浏览器）
 |---|---|---|---|
 | 上下文 | `store.resolve()` | 当前 session → store root/workspace key/隔离态（含 no-cwd 告警） | `src/plugin/scope.ts`、session.header.cwd |
 | 上下文 | `store.list()` | → 可浏览的工作区 store 列表（只读） | scope 派生 + 各 store config 存在性 |
-| 读 | `memory.search(query, topK)` | → hits（rel/line/content 截断 500）+ blocked 计数；**服务端再脱敏 + 注入过滤** | `api.ts` integrationSearch → `core/search.ts` |
+| 读 | `memory.search(query, topK, { backend? })` | → hits（rel/line/content 截断 500）+ blocked 计数；`backend` 可选（`lexical`\|`fts5`，缺省 lexical），与服务端同一 fallback/审计；**服务端再脱敏 + 注入过滤** | `services/memory.ts` search → `core/search.ts` |
 | 读 | `memory.tree/list/read` | 目录树/分页/内容（行/Token 截断、再脱敏、符号链接拒绝） | `api.ts` integrationList/Read → `core/read.ts` |
 | 读 | `memory.status` | stage1 计数/notes/队列/审计数 + notesQuota（files/bytes/上限/overQuota；`api.integrationStatus`、`services/memory.status` 与 `/memcurio/snapshot` 同源投影，见 [contract.md](contract.md)）+ capacity（软/硬限、组数、adhoc、unreadable）+ consolidation.blocked/deferredNotes/repairHint + recovery（pending/degraded/conflicts） | `api.ts` integrationStatus（模型 `memory_status`）；workbench 快照取自 `services/memory.status` |
 | 注入 | `inject.static()` | → 静态上下文全文 + 预算内裁剪后形态（预览） | `engine.buildStaticContext` |
-| 注入 | `inject.simulate(query)` | **注入模拟器**（手动预览，非自动注入）：query → 预算派生 4–8 命中+来源+blocked+脱敏预览+预算占用 | `engine.buildDynamicContext` / `searchMemory` 内部组装 |
+| 注入 | `inject.simulate(query, topK?, { backend? })` | **注入模拟器**（手动预览，非自动注入）：query → 预算派生 4–8 命中+来源+blocked+脱敏预览+预算占用；`backend` 可选，缺省 lexical；会话 Adapter 跟随 live `searchBackend` | `engine.buildDynamicContext` / `services/inject.ts` → `searchMemory` |
 | 用量 | `usage.list/byKey` | usage_count/last_usage（db stage 行；预览路径不计数） | `src/services/usage.ts`（最近命中时间线为客户端对 usage-tick 增量的折叠，宿主无内存态） |
 | 状态 | `queue.list()` | 抽取 job：pending/processing/blocked/completed（终态，不入列表）/dead + attempts + lastError（脱敏） | db `extractionList` |
 | 状态 | `consolidation.state()` | 自动整合 last/failed/冷却剩余（meta 键） | `metaGet("consolidation_auto_last"/"_failed")` |

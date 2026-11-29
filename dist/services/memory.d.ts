@@ -1,6 +1,7 @@
 import type { AdHocNotesUsage } from "../core/adhoc.js";
 import type { ConflictBundleInfo, RecoveryPendingState } from "../core/generation.js";
 import { listMemory, readMemory } from "../core/read.js";
+import type { SearchBackendKind } from "../core/search-backend.js";
 export interface SearchHit {
     rel: string;
     line: number;
@@ -158,8 +159,16 @@ export interface StatusResult {
 }
 /** Search the memory workspace (redacted, injection-filtered, 500-char
  *  truncated hits). Workbench previews opt out of usage telemetry
- *  (trackUsage:false) — only model-driven reuse should move the window. */
-export declare function search(root: string, query: string, topK?: number): Promise<SearchResult>;
+ *  (trackUsage:false) — only model-driven reuse should move the window.
+ *
+ *  B5 preview parity: the optional `backend` is forwarded to the core search
+ *  so a workbench preview can show the SAME retrieval path the live setting
+ *  selects (a preview that silently stayed lexical would disagree with the
+ *  model's memory_search after switching to fts5). Omitted means the core
+ *  default (lexical), so existing callers are unchanged. */
+export declare function search(root: string, query: string, topK?: number, options?: {
+    backend?: SearchBackendKind;
+}): Promise<SearchResult>;
 export declare function list(root: string, options?: {
     path?: string;
     maxResults?: number;

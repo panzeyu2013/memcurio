@@ -278,6 +278,15 @@ export declare class Index {
      *  forget/purge path instead. The row and its file are never deleted; only
      *  revoked_at is set, and a second revoke is a no-op on the timestamp. */
     noteRevoke(id: string, revokedAt: string): "revoked" | "already_revoked" | "applied" | "not_found";
+    /** Delete the given REVOKED note rows for quota-reclaim compaction (B7
+     *  follow-up). Two guards keep the compaction from ever touching live input:
+     *  a row must still be `applied = 0` and its tombstone must still be strictly
+     *  older than `revokedBefore`; a row another process already re-applied (or
+     *  a caller that raced the cutoff) simply does not change. The note FILE is
+     *  removed by the caller (core/adhoc compactRevokedNotes) before this runs;
+     *  this method only owns the rows, and the caller wraps it in a transaction
+     *  with the `notes.compacted` audit row. Returns the ids actually deleted. */
+    noteDeleteRevoked(ids: string[], revokedBefore: string): string[];
     /** Mark the given notes applied and return the ids this call actually
      *  applied. The revoked guard is load-bearing (R4V-P2): a note can be revoked
      *  between the plan that listed it and this commit, and a row that is both

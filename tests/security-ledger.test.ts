@@ -1357,6 +1357,145 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
     expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
   });
 
+  test("a torn tail next to a count-mismatch head repairs both (tail evidence, then head evidence)", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    recordSecurityEvent(root, { action: "notes.revoked", ns: "remember", detail: "three" });
+    const name = ledgerFiles()[0] ?? "";
+    const file = ledgerFile();
+    // A tampered head.count (claims 2 of the 3 events on disk) AND a crash-torn
+    // half line in the same store: the repair must truncate the crash artifact
+    // first and then anchor the count mismatch, so neither damage is laundered.
+    const saved = JSON.parse(readFileSync(headPath(), "utf8")) as Record<string, unknown>;
+    saved.count = 2;
+    writeFileSync(headPath(), JSON.stringify(saved));
+    const torn = '{"v":1,"seq":4,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+    writeFileSync(file, readFileSync(file, "utf8") + torn);
+    const before = verifySecurityLedger(root);
+    expect(before.checkpoint).toMatchObject({
+      ok: false,
+      reason: "count-mismatch",
+      expected: { seq: 3, count: 2 },
+      actual: { seq: 3, count: 3 },
+    });
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: "count-mismatch" });
+    expect(result.before).toEqual(before.checkpoint);
+    expect(result.tornTails).toEqual([{ ns: name, droppedBytes: torn.length, action: "truncated" }]);
+    // The tail evidence comes first (seq 4), then the head mismatch (seq 5).
+    expect(result.event).toMatchObject({ seq: 5, action: "security.repaired", ns: SECURITY_HEAD_REL });
+    expect(result.event?.detail).toContain("reason=count-mismatch");
+    expect(result.event?.detail).toContain("prev=seq=3 count=3 hash=");
+    expect(result.event?.detail).toContain("expected=seq=3 count=2 hash=");
+    expect(result.event?.detail).toContain("actual=seq=3 count=3 hash=");
+    expect(listSecurityEvents(root).map((event) => [event.seq, event.ns])).toEqual([
+      [5, SECURITY_HEAD_REL],
+      [4, name],
+      [3, "remember"],
+      [2, "-"],
+      [1, "MEMORY.md"],
+    ]);
+    expect(result.after).toMatchObject({ ok: true, expected: { seq: 5, count: 5 } });
+    const stored = readFileSync(file, "utf8");
+    expect(stored).not.toContain(torn);
+    expect(stored.endsWith("\n")).toBe(true);
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 5, checkpoint: { ok: true } });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 5, count: 5 });
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after repair" })?.seq).toBe(6);
+    expect(verifySecurityLedger(root).checkpoint).toMatchObject({ ok: true, expected: { seq: 6, count: 6 } });
+  });
+
+  test("a >64KiB torn tail is truncated by the backward chunked scan, not from the file start", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "two" });
+    const name = ledgerFiles()[0] ?? "";
+    const file = ledgerFile();
+    const intact = readFileSync(file);
+    // Half a JSON line larger than one 64KiB backward-scan chunk: the first
+    // chunk holds no newline at all, so the scan must keep moving backwards
+    // instead of truncating from the file start and losing both events.
+    const torn = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","ns":"x","detail":"'
+      + "x".repeat(70 * 1024);
+    expect(torn.length).toBeGreaterThan(64 * 1024);
+    writeFileSync(file, Buffer.concat([intact, Buffer.from(torn, "utf8")]));
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: false, count: 2, checkpoint: { ok: true } });
+
+    const result = repairSecurityLedgerHead(root, { actor: "ops" });
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: null });
+    expect(result.tornTails).toEqual([{ ns: name, droppedBytes: torn.length, action: "truncated" }]);
+    expect(result.event).toMatchObject({ seq: 3, action: "security.repaired", ns: name });
+    expect(result.event?.detail).toContain(`dropped=${String(torn.length)}B`);
+    // Only the crash artifact is gone: the intact events survive byte-for-byte
+    // and the evidence line is chained after them.
+    const repaired = readFileSync(file);
+    expect(repaired.subarray(0, intact.length).equals(intact)).toBe(true);
+    expect(repaired.length).toBeGreaterThan(intact.length);
+    expect(repaired[repaired.length - 1]).toBe(0x0a);
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 3, checkpoint: { ok: true } });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 3, count: 3 });
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after repair" })?.seq).toBe(4);
+  });
+
+  test("multiple files with repairable tails are repaired in one pass, one evidence event per file", () => {
+    recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "jan", at: "2026-01-05T00:00:00.000Z" });
+    recordSecurityEvent(root, { action: "purge.hard", ns: "-", detail: "feb", at: "2026-02-05T00:00:00.000Z" });
+    const seeded = ledgerFiles();
+    expect(seeded).toEqual(["ledger-2026-01.jsonl", "ledger-2026-02.jsonl"]);
+    const [janName, febName] = seeded;
+    if (janName === undefined || febName === undefined) throw new Error("two monthly ledger files expected");
+    const janPath = join(ledgerDir(), janName);
+    const febPath = join(ledgerDir(), febName);
+    // Jan lost only the trailing newline of its COMPLETE event; Feb carries a
+    // half-line crash artifact. Both are repairable.
+    writeFileSync(janPath, readFileSync(janPath, "utf8").replace(/\n$/, ""));
+    const torn = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
+
+    // Three-state control: a COMPLETE but invalid tail is tampering, not a crash
+    // artifact, so this exact store is refused with the ledger and head
+    // byte-identical (the repairable states are not collapsed into "truncate").
+    const febIntact = readFileSync(febPath, "utf8");
+    writeFileSync(febPath, febIntact + "null");
+    const janBefore = readFileSync(janPath, "utf8");
+    const headBefore = readFileSync(headPath(), "utf8");
+    const refused = repairSecurityLedgerHead(root);
+    expect(refused).toMatchObject({ ok: false, repaired: false, tornTailRepaired: false, tornTails: [], event: null });
+    expect(refused.error).toContain("does not match the security event shape");
+    expect(readFileSync(janPath, "utf8")).toBe(janBefore);
+    expect(readFileSync(febPath, "utf8")).toBe(febIntact + "null");
+    expect(readFileSync(headPath(), "utf8")).toBe(headBefore);
+    expect(listSecurityEvents(root, { action: "security.repaired" })).toHaveLength(0);
+
+    // One repair pass anchors one evidence event per repairable file, oldest
+    // file first: the newline-only state is recovered without dropping a byte,
+    // the half line is truncated with its dropped byte count.
+    writeFileSync(febPath, febIntact + torn);
+    const result = repairSecurityLedgerHead(root);
+    expect(result).toMatchObject({ ok: true, repaired: true, tornTailRepaired: true, reason: null });
+    expect(result.tornTails).toEqual([
+      { ns: janName, droppedBytes: 0, action: "newline" },
+      { ns: febName, droppedBytes: torn.length, action: "truncated" },
+    ]);
+    const repairs = listSecurityEvents(root, { action: "security.repaired" });
+    expect(repairs.map((event) => [event.seq, event.ns])).toEqual([
+      [4, febName],
+      [3, janName],
+    ]);
+    expect(repairs[1]?.detail).toContain("dropped=0B");
+    expect(repairs[1]?.detail).toContain("newline restored");
+    expect(repairs[0]?.detail).toContain(`dropped=${String(torn.length)}B`);
+    // The recovered Jan event is kept (never truncated); Feb loses only the torn
+    // bytes and both files end cleanly.
+    expect(readFileSync(janPath, "utf8")).toBe(janBefore + "\n");
+    expect(readFileSync(janPath, "utf8")).toContain('"detail":"jan"');
+    expect(readFileSync(febPath, "utf8")).toBe(febIntact);
+    expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 4, checkpoint: { ok: true } });
+    expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4 });
+    // Idempotent: a second repair is a real no-op, then ordinary appends resume.
+    expect(repairSecurityLedgerHead(root)).toMatchObject({ ok: true, repaired: false, tornTailRepaired: false, event: null });
+    expect(recordSecurityEvent(root, { action: "history.failed", ns: "purge", detail: "after repair" })?.seq).toBe(5);
+  });
+
   test("a head path that cannot be written refuses after anchoring the event (fail-soft evidence)", () => {
     recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "one" });
     const outside = join(root, "outside-head.json");

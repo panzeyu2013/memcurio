@@ -122,3 +122,49 @@ export interface AdHocNoteExtended extends AdHocNote {
  *  file state. The read face of B7: listAdHocNotes (the merge-pipeline read)
  *  and this extended view never disagree because they share the rows table. */
 export declare function listNotesExtended(root: string): Promise<AdHocNoteExtended[]>;
+/** Options for {@link compactRevokedNotes}. */
+export interface CompactRevokedNotesOptions {
+    /** A tombstone must be STRICTLY older than this many days to be reclaimed.
+     *  The age is measured on `revoked_at` (the tombstone), never on the note's
+     *  creation time: a note revoked yesterday is still recent evidence. */
+    olderThanDays: number;
+    /** Clock seam for a deterministic cutoff (tests, replaying an operator
+     *  action); defaults to the current time. */
+    now?: Date;
+}
+/** Outcome of {@link compactRevokedNotes}. */
+export interface NoteCompactionResult {
+    /** Revoked note rows deleted by THIS call (each one also had its file
+     *  removed, so it no longer counts toward the notes quota). */
+    deleted: number;
+    /** Note-file bytes removed together with those rows. A row whose file was
+     *  already gone is counted as 0 bytes, never as an error. */
+    bytes: number;
+    /** The cutoff instant as ISO-8601: only tombstones strictly older qualify. */
+    cutoff: string;
+    /** Candidates KEPT because the file could not be removed safely (a
+     *  non-regular file or a symlink escape in place of the note file, or an
+     *  unlink failure). A row is never deleted without its file: a surviving
+     *  tombstone row keeps the file from being re-adopted as a fresh note. */
+    retained: number;
+}
+/**
+ * Reclaim quota from REVOKED ad-hoc notes (B7 follow-up). Revocation is a
+ * tombstone, not a deletion, and the file-count/byte quota counts the
+ * tombstoned files until this compaction removes them. The deletion is
+ * deliberately narrow:
+ *  - only rows with a non-null `revoked_at` strictly older than the cutoff are
+ *    considered: applied and pending notes are never touched (an applied note
+ *    is committed memory; a pending one is still consolidation input);
+ *  - the note FILE is removed first and the row second: a row whose file cannot
+ *    be removed safely is kept, so a still-present file can never become an
+ *    orphan that adoption re-imports after the tombstone row is gone;
+ *  - the row delete is guarded again in SQL (`applied = 0`,
+ *    `revoked_at < cutoff`), and the delete plus the `notes.compacted` audit row
+ *    share one transaction.
+ *
+ * The security-ledger mirror (`notes.compacted`) is written by the operator
+ * surface (scripts/memcurio-restore.ts) that owns actor/opt-in evidence, the
+ * same split as notes.revoked (core audit → api/CLI ledger mirror).
+ */
+export declare function compactRevokedNotes(root: string, options: CompactRevokedNotesOptions): Promise<NoteCompactionResult>;

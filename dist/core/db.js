@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, readFileSync, statSync, statfsSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, relative } from "node:path";
 import { artifactFilenameForId, artifactIdForRolloutKey } from "./artifacts.js";
-import { migrationLockPath, migrationSnapshotPath, pruneMigrationSnapshots } from "./paths.js";
+import { MIGRATION_LOCK_REL, migrationLockPath, migrationSnapshotPath, pruneMigrationSnapshots } from "./paths.js";
 import { isSqliteBusyError, openDb, openDbSync, runWithSqliteBusyRetry } from "./sqlite.js";
 import { HOSTS } from "./events.js";
 import { redactSecrets } from "./sanitize.js";
@@ -698,6 +698,32 @@ export class Index {
             id,
         ]);
         return "revoked";
+    }
+    /** Delete the given REVOKED note rows for quota-reclaim compaction (B7
+     *  follow-up). Two guards keep the compaction from ever touching live input:
+     *  a row must still be `applied = 0` and its tombstone must still be strictly
+     *  older than `revokedBefore`; a row another process already re-applied (or
+     *  a caller that raced the cutoff) simply does not change. The note FILE is
+     *  removed by the caller (core/adhoc compactRevokedNotes) before this runs;
+     *  this method only owns the rows, and the caller wraps it in a transaction
+     *  with the `notes.compacted` audit row. Returns the ids actually deleted. */
+    noteDeleteRevoked(ids, revokedBefore) {
+        const deleted = [];
+        for (let start = 0; start < ids.length; start += 400) {
+            const chunk = ids.slice(start, start + 400);
+            const marks = chunk.map(() => "?").join(",");
+            const rows = this.driver.all(`SELECT id FROM ad_hoc_notes
+          WHERE applied = 0 AND revoked_at IS NOT NULL AND revoked_at < ? AND id IN (${marks})`, [revokedBefore, ...chunk]);
+            if (rows.length === 0) {
+                continue;
+            }
+            this.driver.run(`DELETE FROM ad_hoc_notes
+          WHERE applied = 0 AND revoked_at IS NOT NULL AND revoked_at < ? AND id IN (${marks})`, [revokedBefore, ...chunk]);
+            for (const row of rows) {
+                deleted.push(row.id);
+            }
+        }
+        return deleted;
     }
     /** Mark the given notes applied and return the ids this call actually
      *  applied. The revoked guard is load-bearing (R4V-P2): a note can be revoked
@@ -1635,6 +1661,10 @@ const V12_OBJECT_NAMES = ["memory_blocks", "memory_block_sources", "memory_fts"]
  *  "fresh mirror with no citations", which drops every citation's retention
  *  protection and (for FTS) blocks the rebuild as up to date (R4V-1). */
 const V12_DERIVED_META_KEYS = ["memory_blocks_content_hash", "memory_blocks_synced_at", "memory_fts_meta"];
+/** Audit action recorded once per completed v12 self-heal (R4V-P2): the
+ *  additive repair is a schema write, so operators get one bounded row naming
+ *  the recreated objects and the lock the repair ran under. */
+const V12_REPAIR_AUDIT_ACTION = "migration.v12_repair";
 function missingV12Objects(driver) {
     const existing = new Set(driver.all("SELECT name FROM sqlite_master WHERE type IN ('table','view')").map((row) => row.name));
     return V12_OBJECT_NAMES.filter((name) => !existing.has(name));
@@ -1679,6 +1709,19 @@ function migrate(driver, dbPath) {
         // copy target). The lock makes snapshot + DDL one critical section, and the
         // version is re-read INSIDE it so the loser becomes a no-op instead of
         // writing a second "pre-v12" image of an already-migrated store.
+        withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath));
+        return;
+    }
+    // R4V-P2: an ALREADY-v12 store can lose a v12 object (downgrade, manual
+    // drop) and self-heals additively. The repair is a schema write, so it takes
+    // the same cross-process lock as the migration: without it two processes
+    // that both saw the object missing would each clear the derived meta
+    // (blocking an FTS rebuild the winner already made fresh) and race the
+    // DDL. The probe below is a cheap pre-filter; migrateStore re-reads both the
+    // version and the missing-object set INSIDE the lock, so a process that
+    // waited for a winner's heal becomes a no-op. The lock is never taken twice
+    // on one open: the v11 branch above returns.
+    if (version !== undefined && current >= 12 && missingV12Objects(driver).length > 0) {
         withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath));
         return;
     }
@@ -1812,14 +1855,17 @@ function migrateSchema(driver, current) {
     // read. The note columns are ALTERed before the version gate for the same
     // reason and stay idempotent through addMissingColumns.
     addMissingColumns(driver, "ad_hoc_notes", V12_NOTE_COLUMNS);
-    const lostV12 = missingV12Objects(driver);
     // R4V-1: an object that is about to be (re)created invalidates the meta
     // derived from it. Clear it in the SAME transaction as the DDL, so a healed
-    // store can never end up with an empty table and a live token.
+    // store can never end up with an empty table and a live token. The missing
+    // set is recomputed INSIDE the write transaction (not from a pre-lock read):
+    // a process that waited for another one's repair must observe the committed
+    // objects and skip the reset, or it would invalidate a meta the winner just
+    // rebuilt (R4V-P2).
     if (current < 12) {
         driver.exec("BEGIN IMMEDIATE");
         try {
-            if (lostV12.length > 0) {
+            if (missingV12Objects(driver).length > 0) {
                 clearDerivedV12Meta(driver);
             }
             driver.exec(V12);
@@ -1836,11 +1882,20 @@ function migrateSchema(driver, current) {
             throw err;
         }
     }
-    else if (lostV12.length > 0) {
+    else if (missingV12Objects(driver).length > 0) {
+        // A v12 store lost an object: repair it under the migration lock that
+        // migrate() took for the caller. The transaction starts after that lock, so
+        // a concurrent healer cannot commit between our probe and our DDL; the set
+        // is recomputed under the lock anyway so a loser reads zero missing and
+        // leaves the winner's derived meta alone.
+        let repaired = [];
         driver.exec("BEGIN IMMEDIATE");
         try {
-            clearDerivedV12Meta(driver);
-            driver.exec(V12);
+            repaired = missingV12Objects(driver);
+            if (repaired.length > 0) {
+                clearDerivedV12Meta(driver);
+                driver.exec(V12);
+            }
             driver.exec("COMMIT");
         }
         catch (err) {
@@ -1851,6 +1906,11 @@ function migrateSchema(driver, current) {
                 void 0;
             }
             throw err;
+        }
+        if (repaired.length > 0) {
+            // Best effort (recordMigrationAudit never throws): the repair already
+            // committed, so a diagnostics failure must not fail the open.
+            recordMigrationAudit(driver, V12_REPAIR_AUDIT_ACTION, `recreated=${repaired.join(",")}, lock=${MIGRATION_LOCK_REL}`);
         }
     }
     else {

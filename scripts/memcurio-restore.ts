@@ -19,6 +19,8 @@
  *   bun scripts/memcurio-restore.ts notes list --root <store> [--json]
  *   bun scripts/memcurio-restore.ts notes revoke --root <store> --id <note-id> \
  *       [--reason <text>] [--actor ops] [--json]
+ *   bun scripts/memcurio-restore.ts notes compact --root <store> \
+ *       --revoked-before <days> --confirm [--actor ops] [--json]
  *   bun scripts/memcurio-restore.ts security verify --root <store> [--json]
  *   bun scripts/memcurio-restore.ts security verify --root <store> --repair-head \
  *       --confirm [--actor ops] [--json]
@@ -57,8 +59,10 @@ import {
   verifySecurityLedger,
 } from "../src/api.js";
 import { rootDir } from "../src/core/paths.js";
-import { repairSecurityLedgerHead, securityLedgerReadError } from "../src/core/security-ledger.js";
+import { recordSecurityEvent, repairSecurityLedgerHead, securityLedgerReadError } from "../src/core/security-ledger.js";
 import type { SecurityLedgerHeadRepairResult } from "../src/core/security-ledger.js";
+import { compactRevokedNotes } from "../src/core/adhoc.js";
+import type { NoteCompactionResult } from "../src/core/adhoc.js";
 import {
   RESTORE_RELS,
   RestoreError,
@@ -89,6 +93,9 @@ const USAGE = [
   "  notes list         list ad-hoc notes with provenance/revoke state",
   "  notes revoke       tombstone ONE never-applied note (--id); an applied note",
   "                     is already merged memory and is refused (use forget/purge)",
+  "  notes compact      delete revoked notes whose tombstone is older than",
+  "                     --revoked-before <days>, reclaiming the notes quota;",
+  "                     requires --confirm (the note files and rows are removed)",
   "  security verify    recompute the security ledger hash chain and compare it",
   "                     with state/security-head.json (detects a deleted month",
   "                     file or trimmed tail lines); exit 1 on any mismatch",
@@ -103,12 +110,16 @@ const USAGE = [
   "  --source <name>     \"latest\" or a state/history entry name (default: latest)",
   "  --confirm <sha12>   current file sha256 prefix printed by plan (required for apply);",
   "                      a bare --confirm acknowledges security verify --repair-head",
-  "                      (any other command is a usage error)",
+  "                      or notes compact (any other command is a usage error)",
   "  --repair-head       security verify: rebuild state/security-head.json (requires",
   "                      --confirm; exit 1 when the chain is broken, 2 without --confirm)",
   "  --id <value>        conflict bundle id (conflicts resolve) or note id",
   "                      (notes revoke)",
   "  --reason <text>     operator reason recorded with a note revocation",
+  "  --revoked-before <days>",
+  "                      notes compact: only tombstones older than this many whole",
+  "                      days are deleted (0..1000000; required; 0 = every revoked",
+  "                      note)",
   "  --limit <n>         security list: events to print (default 200)",
   "  --action <value>    security list: exact action or a \"restore.*\" prefix",
   "  --resolution <value>",
@@ -133,6 +144,7 @@ type CliCommand =
   | "conflicts.resolve"
   | "notes.list"
   | "notes.revoke"
+  | "notes.compact"
   | "security.verify"
   | "security.list";
 
@@ -147,6 +159,8 @@ interface CliArgs {
   actor?: string;
   /** Note id for `notes revoke` (a bare --id is command-scoped). */
   noteId?: string;
+  /** `notes compact`: only tombstones strictly older than this many days. */
+  revokedBeforeDays?: number;
   /** Operator reason recorded with a note revocation. */
   reason?: string;
   /** `security list`: how many events to print (default 200). */
@@ -187,7 +201,7 @@ function assertRel(value: string | undefined): RestoreRel {
  *  ignored. */
 const SUBCOMMANDS: Record<string, readonly string[]> = {
   conflicts: ["list", "resolve"],
-  notes: ["list", "revoke"],
+  notes: ["list", "revoke", "compact"],
   security: ["verify", "list"],
 };
 
@@ -219,6 +233,24 @@ function parseCommand(positionals: readonly string[]): CliCommand {
   throw new UsageError(`unknown command: ${first}`);
 }
 
+/** `notes compact --revoked-before <days>`: a non-negative whole number of
+ *  days. The upper bound keeps the computed cutoff a representable instant
+ *  (and turns a nonsense value into a usage error instead of a Date throw). */
+function assertRevokedBeforeDays(value: string | undefined): number {
+  if (value === undefined) {
+    throw new UsageError("--revoked-before is required for notes compact");
+  }
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new UsageError("--revoked-before must be a non-negative integer number of days");
+  }
+  const days = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(days) || days > 1_000_000) {
+    throw new UsageError("--revoked-before must be between 0 and 1000000 days");
+  }
+  return days;
+}
+
 function assertResolution(value: string | undefined): ConflictResolution {
   if (value === undefined) {
     throw new UsageError("--resolution is required for conflicts resolve (rollback-to-before or accept-current)");
@@ -239,6 +271,7 @@ function parseArgs(argv: string[]): CliArgs {
   let resolution: string | undefined;
   let actor: string | undefined;
   let reason: string | undefined;
+  let revokedBefore: string | undefined;
   let limit: string | undefined;
   let action: string | undefined;
   let dryRun = false;
@@ -289,6 +322,10 @@ function parseArgs(argv: string[]): CliArgs {
     }
     if (arg === "--reason") {
       reason = takeValue(argv, ++index, "--reason");
+      continue;
+    }
+    if (arg === "--revoked-before") {
+      revokedBefore = takeValue(argv, ++index, "--revoked-before");
       continue;
     }
     if (arg === "--limit") {
@@ -372,6 +409,12 @@ function parseArgs(argv: string[]): CliArgs {
       // apply needs the plan's sha prefix; a bare flag is not a confirmation.
       throw new UsageError("--confirm requires a value for apply (copy the sha prefix printed by plan)");
     }
+  } else if (command === "notes.compact") {
+    if (confirm === undefined) {
+      // Compaction permanently removes revoked note files/rows: the operator
+      // must opt in explicitly, never get it by default.
+      throw new UsageError("--confirm is required for notes compact (it permanently deletes revoked note files)");
+    }
   } else if (confirm !== undefined) {
     // --confirm is CAS evidence for apply and the explicit opt-in for the head
     // repair; a read-only command must not accept it silently (C7 P2).
@@ -400,6 +443,14 @@ function parseArgs(argv: string[]): CliArgs {
       throw new UsageError("--action is only valid for security list");
     }
     args.action = action;
+  }
+  if (revokedBefore !== undefined) {
+    if (command !== "notes.compact") {
+      throw new UsageError("--revoked-before is only valid for notes compact");
+    }
+    args.revokedBeforeDays = assertRevokedBeforeDays(revokedBefore);
+  } else if (command === "notes.compact") {
+    throw new UsageError("--revoked-before is required for notes compact");
   }
   if (command === "conflicts.resolve") {
     if (id === undefined) {
@@ -602,6 +653,24 @@ function printNoteRevoke(result: NoteRevokeResult): void {
     return;
   }
   console.error(`note revocation refused (${result.reason ?? "unknown"}): ${result.id}`);
+}
+
+function printNoteCompaction(result: NoteCompactionResult, days: number, actor: string): void {
+  if (result.deleted === 0) {
+    console.log(`notes compact: no revoked note is older than ${String(days)} day(s) (cutoff ${result.cutoff})`);
+    if (result.retained > 0) {
+      console.log(`  retained    ${String(result.retained)} candidate(s) with an unremovable note file`);
+    }
+    console.log(`  actor       ${actor}`);
+    return;
+  }
+  console.log(`notes compacted (revoked older than ${String(days)} day(s), cutoff ${result.cutoff})`);
+  console.log(`  deleted     ${String(result.deleted)} note(s), ${String(result.bytes)} B`);
+  if (result.retained > 0) {
+    console.log(`  retained    ${String(result.retained)} candidate(s) with an unremovable note file`);
+  }
+  console.log("  audit       notes.compacted (mirrored to the security ledger)");
+  console.log(`  actor       ${actor}`);
 }
 
 function printSecurityEvents(events: readonly SecurityEvent[]): void {
@@ -872,6 +941,39 @@ async function main(argv: string[]): Promise<number> {
       // A refused revocation (applied / not_found / already_revoked) is an
       // operator error, not a crash: exit 1 so scripts can gate on it.
       return result.revoked ? 0 : 1;
+    }
+    if (args.command === "notes.compact") {
+      const days = args.revokedBeforeDays;
+      // parseArgs guarantees the value; the guard keeps the script honest if the
+      // parser ever changes without this branch.
+      if (days === undefined) {
+        throw new UsageError("--revoked-before is required for notes compact");
+      }
+      const actor = args.actor?.trim() ? args.actor.trim() : "operator";
+      let result: NoteCompactionResult;
+      try {
+        result = await compactRevokedNotes(args.root, { olderThanDays: days });
+      } catch (err) {
+        console.error(`note compaction failed: ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+      if (result.deleted > 0) {
+        // The bounded audit row is written by the core; the hash-chained ledger
+        // mirror is the non-prunable evidence of a destructive operator write
+        // (same split as notes.revoked). Fail-soft by contract: a read-only
+        // ledger does not turn a completed compaction into a failed command.
+        recordSecurityEvent(args.root, {
+          action: "notes.compacted",
+          ns: "extensions/ad_hoc/notes",
+          detail: `deleted=${String(result.deleted)}; bytes=${String(result.bytes)}; revoked_before_days=${String(days)}; cutoff=${result.cutoff}; actor=${actor}`,
+        });
+      }
+      if (args.json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        printNoteCompaction(result, days, actor);
+      }
+      return 0;
     }
     if (args.command === "security.verify") {
       if (args.repairHead) {

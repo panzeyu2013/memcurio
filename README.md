@@ -10,7 +10,7 @@
 
 **不需要额外模型凭据，没有后台 daemon，没有向量数据库**——模型访问走宿主自己的 `ctx.llm` 路由，引擎核心零运行时依赖（`node:sqlite`），唯一运行时依赖是配置面用的 schemastery。
 
-> 状态：开发者预览（v0.0.14，未上 registry，按带校验和的 Release tarball 安装）。自动记忆闭环已可用；崩溃恢复（半应用 generation 前滚/回滚 + 冲突泊位/收敛 + 读面降级）、运维回退（`state/history` → `MEMORY.md`/`memory_summary.md`）、两阶段修剪（outbox → `state/pruned` 归档 → ledger，citation keep-set 保护）与容量闸（软/硬上限、blocked(capacity)、deferred notes）已可用；Unreleased 另有 schema v12（MEMORY.md 块镜像 + `pinned:`/块级保留保护、ad-hoc note 来源/撤销）、可选的 FTS5 检索后端（`searchBackend`，默认 lexical）与 `state/security` 哈希链安全账本；孤儿 store 的隔离/恢复/清除（默认开启：空店 3h / 孤儿 12h / trash 7 天；0 可关闭）已可用；可视化记忆工作台是下一里程碑，见 [docs/todo.md](docs/todo.md)。
+> 状态：开发者预览（v0.0.14，未上 registry，按带校验和的 Release tarball 安装）。自动记忆闭环已可用；崩溃恢复（半应用 generation 前滚/回滚 + 冲突泊位/收敛 + 读面降级）、运维回退（`state/history` → `MEMORY.md`/`memory_summary.md`）、两阶段修剪（outbox → `state/pruned` 归档 → ledger，citation keep-set 保护）与容量闸（软/硬上限、blocked(capacity)、deferred notes）已可用；Unreleased 另有 schema v12（MEMORY.md 块镜像 + `pinned:`/块级保留保护、ad-hoc note 来源/撤销/过期墓碑回收）、可选的 FTS5 检索后端（`searchBackend`，默认 lexical）与 `state/security` 哈希链安全账本；孤儿 store 的隔离/恢复/清除（默认开启：空店 3h / 孤儿 12h / trash 7 天；0 可关闭）已可用；可视化记忆工作台是下一里程碑，见 [docs/todo.md](docs/todo.md)。
 
 ## 核心优点
 
@@ -110,7 +110,7 @@ dsh plugin --profile <profile> add ./memcurio-dsh-plugin-0.0.14.tgz
 
 - **记忆数据**：`<DSH home>/memcurio/dsh/<workspace 密钥>/` 下的 `memory/`（Markdown 真源）、`index.sqlite`（stage-1、审计、任务、租约、prune outbox/ledger、v12 块镜像 `memory_blocks`/`memory_block_sources` 与 FTS 索引 `memory_fts`）、`config.json`，以及 `state/`（回退环 `history/`、删除归档 `pruned/`、迁移前整库快照 `snap/`、安全账本 `security/`、半应用 generation `consolidation/`、冲突泊位 `conflicts/`、读面降级标记 `recovery_pending.json` 等运行状态）。
 - **插件配置**：profile 内的 `scope` / `injectContext` / `registerTools` / `injectBudgetTokens` / `provider` / `model` / `writeApproval` / `subagentExtraction` / `searchBackend` / `defaultWorkspaceEnabled` / `workspaceOverrides`（生命周期/回收键见 [docs/operations.md](docs/operations.md)），推荐在 Settings 页修改。
-- **运维入口**：`bun scripts/memcurio-restore.ts list|plan|apply`（文档回退）、`… conflicts list|resolve`（冲突泊位收敛）、`… notes list|revoke`（ad-hoc note 来源/撤销）与 `… security verify|list`（账本校验/事件列表；head 缺失或与账本不一致时 `… security verify --repair-head --confirm` 显式重建）；安全账本在 `state/security/`，校验入口是 `api.verifySecurityLedger`。全部须在**源码检出**内运行（tarball 不含 `scripts/`/`src/`），细节、本地信任边界与备份口径见 [docs/operations.md](docs/operations.md)。
+- **运维入口**：`bun scripts/memcurio-restore.ts list|plan|apply`（文档回退）、`… conflicts list|resolve`（冲突泊位收敛）、`… notes list|revoke|compact`（ad-hoc note 来源/撤销、过期墓碑配额回收）与 `… security verify|list`（账本校验/事件列表；head 缺失或与账本不一致时 `… security verify --repair-head --confirm` 显式重建）；安全账本在 `state/security/`，校验入口是 `api.verifySecurityLedger`。全部须在**源码检出**内运行（tarball 不含 `scripts/`/`src/`），细节、本地信任边界与备份口径见 [docs/operations.md](docs/operations.md)。
 - **环境变量**：`DSH_HOME`、`MEMCURIO_ROOT`（覆盖数据基目录）、`MEMCURIO_LLM_PROVIDER=none`（禁用 LLM 整合，回落确定性 rule provider）。
 
 ## 同类项目与定位

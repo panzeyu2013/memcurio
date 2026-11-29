@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readdirSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Index } from "./db.js";
 import { indexDb, ensureLayout, adHocNotesDir, resolveWorkspacePath } from "./paths.js";
@@ -672,4 +672,113 @@ export async function listNotesExtended(root) {
             return { ...note, fileExists: false, fileBytes: null };
         }
     });
+}
+// ---------------------------------------------- revoked-note compaction (quota)
+/** One day in milliseconds: the tombstone age is measured in whole days. */
+const DAY_MS = 86_400_000;
+/**
+ * Reclaim quota from REVOKED ad-hoc notes (B7 follow-up). Revocation is a
+ * tombstone, not a deletion, and the file-count/byte quota counts the
+ * tombstoned files until this compaction removes them. The deletion is
+ * deliberately narrow:
+ *  - only rows with a non-null `revoked_at` strictly older than the cutoff are
+ *    considered: applied and pending notes are never touched (an applied note
+ *    is committed memory; a pending one is still consolidation input);
+ *  - the note FILE is removed first and the row second: a row whose file cannot
+ *    be removed safely is kept, so a still-present file can never become an
+ *    orphan that adoption re-imports after the tombstone row is gone;
+ *  - the row delete is guarded again in SQL (`applied = 0`,
+ *    `revoked_at < cutoff`), and the delete plus the `notes.compacted` audit row
+ *    share one transaction.
+ *
+ * The security-ledger mirror (`notes.compacted`) is written by the operator
+ * surface (scripts/memcurio-restore.ts) that owns actor/opt-in evidence, the
+ * same split as notes.revoked (core audit → api/CLI ledger mirror).
+ */
+export async function compactRevokedNotes(root, options) {
+    const olderThanDays = options.olderThanDays;
+    if (!Number.isSafeInteger(olderThanDays) || olderThanDays < 0) {
+        throw new Error("olderThanDays must be a non-negative integer");
+    }
+    const nowMs = options.now === undefined ? Date.now() : options.now.getTime();
+    if (!Number.isFinite(nowMs)) {
+        throw new Error("now must be a valid Date");
+    }
+    const cutoffDate = new Date(nowMs - olderThanDays * DAY_MS);
+    if (Number.isNaN(cutoffDate.getTime())) {
+        throw new Error("olderThanDays is out of range");
+    }
+    const cutoff = cutoffDate.toISOString();
+    const cutoffMs = cutoffDate.getTime();
+    const idx = await Index.create(indexDb(root));
+    try {
+        const candidates = idx.noteList().filter((note) => {
+            // Applied = already merged memory; revokedAt null = still pending input.
+            if (note.applied || note.revokedAt === null) {
+                return false;
+            }
+            const revokedMs = Date.parse(note.revokedAt);
+            // A malformed tombstone is kept: it cannot be proven old.
+            return Number.isFinite(revokedMs) && revokedMs < cutoffMs;
+        });
+        const freed = new Map();
+        let retained = 0;
+        for (const note of candidates) {
+            const path = noteFilePathLenient(root, note.filename);
+            if (path === null) {
+                // Escaping/unresolvable path: never delete the row behind the file.
+                retained += 1;
+                continue;
+            }
+            let size = 0;
+            try {
+                const stat = lstatSync(path);
+                if (!stat.isFile()) {
+                    // A directory/symlink swapped in for the note file: not ours to unlink.
+                    retained += 1;
+                    continue;
+                }
+                size = stat.size;
+            }
+            catch (err) {
+                if (err.code !== "ENOENT") {
+                    retained += 1;
+                    continue;
+                }
+                // File already gone: the row is the only thing left to reclaim.
+                freed.set(note.id, 0);
+                continue;
+            }
+            try {
+                unlinkSync(path);
+            }
+            catch (err) {
+                if (err.code !== "ENOENT") {
+                    retained += 1;
+                    continue;
+                }
+                // Unlinked by a concurrent compaction between lstat and unlink: the
+                // row still gets reclaimed, but do not claim bytes this call did not free.
+                size = 0;
+            }
+            freed.set(note.id, size);
+        }
+        if (freed.size === 0) {
+            return { deleted: 0, bytes: 0, cutoff, retained };
+        }
+        const reclaimable = [...freed.keys()];
+        let deleted = [];
+        idx.withTransaction(() => {
+            deleted = idx.noteDeleteRevoked(reclaimable, cutoff);
+            if (deleted.length > 0) {
+                const bytes = deleted.reduce((sum, id) => sum + (freed.get(id) ?? 0), 0);
+                idx.audit("notes.compacted", "extensions/ad_hoc/notes", `deleted=${String(deleted.length)} bytes=${String(bytes)} cutoff=${cutoff} olderThanDays=${String(olderThanDays)}`);
+            }
+        });
+        const bytes = deleted.reduce((sum, id) => sum + (freed.get(id) ?? 0), 0);
+        return { deleted: deleted.length, bytes, cutoff, retained };
+    }
+    finally {
+        idx.close();
+    }
 }

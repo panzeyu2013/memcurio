@@ -58,15 +58,15 @@ dev 语料的反向证据：在 v1（synthetic placeholder）上 fts5 的 20 项
 
 1. **证据面不足以支撑默认切换**：v2 是单操作者、258 行的 de-identified 切片，manifest 自己声明不是一般化质量结论。fts5 的两个真实设计目标（大语料下索引的延迟收益、混合 CJK+ASCII 的覆盖/回退）在小语料上无法区分；lexical 的「任意子串 ASCII 召回」正是 fts5 有意不复现的能力（`search-backend.ts` 文件头），该风险在 v2 上没有出现，也没有被证伪。
 2. **确定性门禁会立刻红**：committed baseline 是 lexical 的。把默认切成 fts5 后 `eval:retrieval:v2` 因 `hitTokens` 均值 +0.19（tolerance=0）exit 1，必须先按 fts5 重 bless baseline 并说明 delta；这是 release 级动作，不能夹带在预览评估里（`--update-baseline --backend fts5` 已被 harness 拒绝，防止误 bless）。
-3. **预览面不一致**：工作台 `services/memory.search`、注入模拟器、`Adapter.buildDynamicContext` 仍不传 backend（见 [docs/todo.md](todo.md) 的 FTS 预览路径条目），切默认后这些面会展示 lexical 结果，用户看到的两套检索行为不一致。
-4. **没有可复现的大语料 A/B**：能复现 fts5 优势的语料（≥2 万行、混合 CJK+ASCII）尚未进入 fixture；在小语料上「打平」既不能证明转正收益，也不能证明没有回退。
+3. **没有可复现的大语料 A/B**：能复现 fts5 优势的语料（≥2 万行、混合 CJK+ASCII）尚未进入 fixture；在小语料上「打平」既不能证明转正收益，也不能证明没有回退。
+
+预览面不再是阻碍：`services/memory.search` 与注入模拟器 `services/inject.simulate` 已接受可选 `backend` 并原样透传（调用方不传 = core 默认 `lexical`），会话 Adapter 的 `buildDynamicContext` 跟随 live `searchBackend`；切默认时未显式传参的预览由 core 默认后端决定，调用方传 live 值时预览与模型 `memory_search` 完全同源。
 
 ### 转正（切默认）的最小变更集
 
 1. 用大语料 fixture（保留 v2 作为回归集）重跑本文 A/B，要求：Recall@5 ≥ 0.80、ΔRecall@5（holdout）≥ -0.01、pinned/abstention/injection/redaction/leakage 全等、`searchBackendFallbacks` 为 0 或逐条解释。
 2. 新增 fts5 的 baseline 并重 bless，`eval:retrieval:v2` 的 `hitTokens` 门槛按新证据重新定（不再是 lexical 的 delta-0）；`--update-baseline --backend fts5` 的禁令届时改成显式 `--bless-backend fts5` 之类的窄口子。
-3. 把 live `searchBackend` 设置透传到预览面，或在 UI 标明预览为 lexical。
-4. 转正后保留 lexical 作为 fallback 参照：fts5 失败必须继续回退 lexical 并审计，不得因为「默认」而把回退降级成静默。
+3. 转正后保留 lexical 作为 fallback 参照：fts5 失败必须继续回退 lexical 并审计，不得因为「默认」而把回退降级成静默。
 
 ## 残余风险
 

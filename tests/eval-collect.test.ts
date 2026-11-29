@@ -462,6 +462,38 @@ describe("committed eval/quality/v2 fixture", () => {
     expect(failures).toContain("api-key");
   });
 
+  test("verify fails closed on a home path pasted into README.md (exit 1, names the README target)", () => {
+    const copyDir = join(temp.root("memcurio-eval-readme-scan-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const readmePath = join(copyDir, "README.md");
+    writeFileSync(readmePath, readFileSync(readmePath, "utf8") + "\nLeaked operator path: /root/private/notes.txt\n");
+    const result = runScript(collectorScript, ["verify", "--out", copyDir]);
+    expect(result.status).toBe(1);
+    const report = asRecord(JSON.parse(result.stdout) as unknown, "verify report");
+    expect(report.ok).toBe(false);
+    const failures = asArray(report.failures, "failures");
+    expect(failures.join("\n")).toContain("privacy scan failed for README.md: home-path");
+    // README is free text outside the offline rebuild: privacy is the only failure.
+    expect(failures).toHaveLength(1);
+  });
+
+  test("verify fails closed on a private key pasted into a baseline copy (exit 1, names the baseline target)", () => {
+    const copyDir = join(temp.root("memcurio-eval-baseline-scan-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const baselinePath = join(copyDir, "fixtures", "baseline", "retrieval-v2.json");
+    const baseline = asRecord(readJson(baselinePath), "baseline");
+    baseline.operatorNote = "-----BEGIN RSA PRIVATE KEY-----\nMIIE-not-a-real-key";
+    writeFileSync(baselinePath, JSON.stringify(baseline, null, 2) + "\n");
+    const result = runScript(collectorScript, ["verify", "--out", copyDir]);
+    expect(result.status).toBe(1);
+    const report = asRecord(JSON.parse(result.stdout) as unknown, "verify report");
+    expect(report.ok).toBe(false);
+    const failures = asArray(report.failures, "failures");
+    expect(failures.join("\n")).toContain("privacy scan failed for fixtures/baseline/retrieval-v2.json: private-key");
+    // The baseline is not part of the offline rebuild: privacy is the only failure.
+    expect(failures).toHaveLength(1);
+  });
+
   test("build fails closed when a stale gold MEMORY.md anchor maps to no retained line", () => {
     const copyDir = join(temp.root("memcurio-eval-stale-anchor-"), "v2");
     cpSync(qualityDir, copyDir, { recursive: true });
@@ -605,6 +637,65 @@ describe("committed eval/quality/v2 fixture", () => {
     expect(contentLeak.failures).toContain("privacy scan failed for fixtures/workspace.json: windows-home-path");
     // The metadata target blanks content: the same leak must not be re-reported there.
     expect(contentLeak.failures).not.toContain("privacy scan failed for fixtures/workspace.json#metadata");
+  });
+
+  test("verify covers the remaining Windows home-path cells in workspace content and metadata", () => {
+    // Content: a LOWERCASE backslash profile path is the Windows spelling the
+    // pre-fix case-sensitive rule let through; the scan target is the decoded
+    // content text, so the one-separator form must hit.
+    const contentLeak = verifyPatchedWorkspace("memcurio-eval-win-content-backslash-", (workspace) => {
+      const doc = asRecord(asArray(workspace.files, "files")[0], "file");
+      doc.content = asString(doc.content, "content") + " leaked c:\\users\\alice\\notes.txt\n";
+    });
+    expect(contentLeak.status).toBe(1);
+    expect(contentLeak.failures).toContain("privacy scan failed for fixtures/workspace.json: windows-home-path");
+    // The metadata target blanks content: the same leak must not be re-reported there.
+    expect(contentLeak.failures).not.toContain("privacy scan failed for fixtures/workspace.json#metadata");
+
+    // Metadata: the JSON target keeps the escaped separators
+    // ("c:\\users\\alice"), so the one-or-two-separator rule must still hit.
+    const metadataLeak = verifyPatchedWorkspace("memcurio-eval-win-meta-backslash-", (workspace) => {
+      const provenance = asRecord(workspace.provenance, "workspace.provenance");
+      provenance.captureSourcePath = "c:\\users\\alice\\notes.txt";
+    });
+    expect(metadataLeak.status).toBe(1);
+    expect(metadataLeak.failures).toContain("privacy scan failed for fixtures/workspace.json#metadata: windows-home-path");
+    // The metadata target never re-scans doc contents.
+    expect(metadataLeak.failures).not.toContain("privacy scan failed for fixtures/workspace.json: ");
+  });
+
+  test("verify covers the remaining sessions/selection.json Windows home-path forms", () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      // Uppercase forward slash: pins the case-insensitive forward-slash branch
+      // of the Windows rule (the POSIX /Users/ rule also fires on this one).
+      ["forward-upper", "C:/Users/alice/notes.txt"],
+      // Drive-less "\Users\" profile form.
+      ["no-drive", "\\Users\\alice\\notes.txt"],
+      // JSON double-escaped separators: a single backslash in the decoded
+      // string is serialized as "C:\\Users\\alice" in the raw scan target.
+      ["json-escaped", "C:\\Users\\alice\\notes.txt"],
+    ];
+    for (const [label, value] of cases) {
+      const copyDir = join(temp.root("memcurio-eval-selection-win-" + label + "-"), "v2");
+      cpSync(qualityDir, copyDir, { recursive: true });
+      const selectionPath = join(copyDir, "sessions", "selection.json");
+      const selection = asRecord(readJson(selectionPath), "selection");
+      selection.captureSourcePath = value;
+      writeFileSync(selectionPath, JSON.stringify(selection, null, 2) + "\n");
+      if (label === "json-escaped") {
+        // Prove the raw target really carries the doubled separator the rule
+        // promises to accept (single separators are covered by the other cases).
+        expect(readFileSync(selectionPath, "utf8")).toContain(JSON.stringify(value).slice(1, -1));
+      }
+      const result = runScript(collectorScript, ["verify", "--out", copyDir]);
+      expect(result.status).toBe(1);
+      const report = asRecord(JSON.parse(result.stdout) as unknown, "verify report");
+      const failures = asArray(report.failures, "failures");
+      expect(failures.join("\n")).toContain("privacy scan failed for sessions/selection.json");
+      expect(failures.join("\n")).toContain("windows-home-path");
+      // selection.json is outside the offline rebuild: privacy is the only failure.
+      expect(failures).toHaveLength(1);
+    }
   });
 
   test("verify scans every workspace.json field, including fields the schema does not know (exit 1)", () => {
@@ -851,6 +942,41 @@ describe("committed eval/quality/v2 fixture", () => {
     expect(build.status).toBe(2);
     expect(build.stderr).toContain("lineStatusNote");
     expect(readFileSync(manifestPath, "utf8")).toBe(written);
+  });
+
+  test("a per-query gold declaration given as the legacy gold.note alias rebuilds to lineStatusNote", () => {
+    const copyDir = join(temp.root("memcurio-eval-per-query-alias-"), "v2");
+    cpSync(qualityDir, copyDir, { recursive: true });
+    const manifestPath = join(copyDir, "manifest.json");
+    const manifest = asRecord(readJson(manifestPath), "manifest");
+    // Hand-author the legacy alias input (the key the committed fixture used
+    // before the rename): the collector must accept it as input and emit the
+    // documented key, never the alias.
+    manifest.gold = {
+      lineStatusPolicy: "per-query",
+      note: "alias rationale for the mixed per-query line labelling",
+    };
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+
+    const build = runScript(collectorScript, ["build", "--out", copyDir]);
+    expect(build.status).toBe(0);
+    const rebuiltGold = asRecord(asRecord(readJson(manifestPath), "manifest").gold, "rebuilt manifest.gold");
+    expect(rebuiltGold.lineStatusPolicy).toBe("per-query");
+    expect(rebuiltGold.lineStatusNote).toBe("alias rationale for the mixed per-query line labelling");
+    expect(rebuiltGold.note).toBeUndefined();
+
+    // The rebuilt manifest is reproducible: verify's byte-identical offline
+    // rebuild of the same fixture stays green.
+    const verify = runScript(collectorScript, ["verify", "--out", copyDir]);
+    expect(verify.status).toBe(0);
+
+    // Accepting the alias must not drift the committed line-exclusive fixture:
+    // its manifest still rebuilds byte-for-byte.
+    const committedDir = join(temp.root("memcurio-eval-per-query-alias-committed-"), "v2");
+    cpSync(qualityDir, committedDir, { recursive: true });
+    const committedBuild = runScript(collectorScript, ["build", "--out", committedDir]);
+    expect(committedBuild.status).toBe(0);
+    expect(readFileSync(join(committedDir, "manifest.json"), "utf8")).toBe(readFileSync(join(qualityDir, "manifest.json"), "utf8"));
   });
 
   test("verify rejects a fixture whose committed session text leaks a secret or home path", () => {

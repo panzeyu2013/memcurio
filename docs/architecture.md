@@ -23,7 +23,7 @@ Harness 层          DeepSeek Harness（唯一宿主；Cordis 生命周期）
 - **写记忆的决策交给模型**：Phase 1 抽取（session 结束 → 模型产出 rollout_summary/raw_memory），Phase 2 整合（模型基于 diff 直接改写 MEMORY.md 文档）；
 - **遗忘 = 选择窗口 + diff 驱动的外科删除**：不再有 active/stale/archived 状态机；窗口外 stage1 标记 deleted，其 rollout_summary 与 MEMORY.md 引用块被剪除；
 - **引擎只做安全与基础设施**：原子写、密钥脱敏、注入扫描、审计、沙箱（模型写文件走引擎校验）；
-- **用户显式操作走 ad-hoc note**：仅在用户明确要求 remember/forget/update 时调用 memory_remember（与 codex ad_hoc_note 一致）；kind 默认 remember，forget/update 由 LLM 整合 agent 语义执行，下次整合时生效。v12 起 note 另带 session/origin 来源与 revoke 墓碑：撤销只对从未应用的 note 生效，行与文件保留、永不合并。
+- **用户显式操作走 ad-hoc note**：仅在用户明确要求 remember/forget/update 时调用 memory_remember（与 codex ad_hoc_note 一致）；kind 默认 remember，forget/update 由 LLM 整合 agent 语义执行，下次整合时生效。v12 起 note 另带 session/origin 来源与 revoke 墓碑：撤销只对从未应用的 note 生效，行与文件保留、永不合并；过期墓碑可由 `notes compact`（core `compactRevokedNotes`）按墓碑年龄回收行+文件以释放 notes 配额，applied/pending 永不参与，文件不是安全常规文件时保留行。
 
 ## 存储布局
 
@@ -48,7 +48,7 @@ Harness 层          DeepSeek Harness（唯一宿主；Cordis 生命周期）
                                      #   recovery_pending.json（读面降级标记；恢复安全后清除）
                                      #   history/<origin>-<ts>-<rel>（A8 回退环形，每 rel 5 份；写者 restore/consolidate/purge；.baseline 不是备份）
                                      #   pruned/<stamp>/<rel>（A2 物理删除前的归档副本，至少保留一个保留期）
-                                     #   snap/pre-v12-<stamp>.sqlite（v11→v12 前的整库快照，保留 3 份）＋ migration.lock（快照+DDL 临界区）
+                                     #   snap/pre-v12-<stamp>.sqlite（v11→v12 前的整库快照，保留 3 份）＋ migration.lock（v11→v12 快照+DDL 与「已 v12 store 缺对象自愈」的临界区；健康 v12 打开既不加锁、也不会仅为加锁创建 state/）
                                      #   security/ledger-<yyyy-mm>.jsonl（G4 安全动作哈希链，只增不改；+ .append.lock）＋ security-head.json（head 检查点：最新 seq/hash/count + updatedAt；0600、原子写）
 ```
 
@@ -76,13 +76,13 @@ src/
 ├── api.ts           稳定的宿主集成边界（integration* 读写入口 + 类型导出；坏 store/坏文件的读面降级占位 + 脱敏 reason，写面 fail-closed；宿主包只从 api/engine 入口消费）
 ├── engine.ts        宿主集成引擎（MemcurioAdapter：会话记账 / durable checkpoint / worker / 注入 / 压缩上下文 / 自动整合）
 ├── core/
-│   ├── adhoc.ts        ad-hoc notes（add/list/pending/markApplied + 脱敏 + v12 provenance/revoke 墓碑）
+│   ├── adhoc.ts        ad-hoc notes（add/list/pending/markApplied + 脱敏 + v12 provenance/revoke 墓碑 + compactRevokedNotes 过期墓碑配额回收）
 │   ├── consolidate.ts  Phase 2 整合（planConsolidation / syncArtifacts / Rule + LlmLoop（name=llm-loop）provider / runConsolidation）
 │   │                    + A2 两阶段 prune（scan → outbox → drain：archive/ledger）+ A3 citation keep-set + workspace 写租约
 │   ├── artifacts.ts    rollout key → stable artifact id/filename
 │   ├── channel.ts      LlmChannel 契约（宿主 ctx.llm 注入的模型通道；引擎不直连任何 provider；
 │   │                   assistant 轮的 native/opaque 回放字段承载宿主 replayState，core 只原样搬运）
-│   ├── db.ts           stage1_outputs / ad_hoc_notes / sessions / audit / extraction_jobs / consolidation_leases / prune_outbox / prune_ledger / meta / memory_blocks / memory_block_sources / memory_fts（schema v12 + 迁移/快照/锁）
+│   ├── db.ts           stage1_outputs / ad_hoc_notes / sessions / audit / extraction_jobs / consolidation_leases / prune_outbox / prune_ledger / meta / memory_blocks / memory_block_sources / memory_fts（schema v12 + 迁移/快照/锁 + v12 缺对象自愈）
 │   ├── events.ts       事件模型（host/event 校验，不变）
 │   ├── extract.ts      Phase 1 抽取（EvidenceSnapshot/队列 → Stage1Output；save_extraction/skip_extraction 原生工具回合 + 校验/脱敏）
 │   ├── ids.ts          UUIDv4 id（newEntryId / derivedEntryId）
@@ -103,7 +103,7 @@ src/
 │   ├── generation.ts   A1 提交协议：generation manifest v2（id/seq/owner 认证）、before/after 快照、提交标记、
 │   │                   崩溃恢复（前滚/回滚）、state/conflicts 冲突泊位与 rollback-to-before / accept-current 收敛
 │   ├── restore.ts      A8 运维回退：state/history 环形 → MEMORY.md / memory_summary.md（CAS + provenance 阻断；不进模型工具）
-│   ├── security-ledger.ts  G4 安全动作账本：state/security/ledger-<yyyy-mm>.jsonl 哈希链 + state/security-head.json 检查点（13 动作、残尾修复、head 不一致证据、fail-soft；非 HMAC）
+│   ├── security-ledger.ts  G4 安全动作账本：state/security/ledger-<yyyy-mm>.jsonl 哈希链 + state/security-head.json 检查点（14 动作含 notes.compacted、残尾修复、head 不一致证据、fail-soft；非 HMAC）
 │   ├── capacity.ts     A12/A13 容量模型：软/硬字节、组数、ad hoc 组、summary index 预算收紧、write/commit 闸
 │   ├── lenient.ts      超限读面：>1MiB 文件 head+tail / 流式行窗口，读路径不再因手改大文件整体抛错
 │   ├── workspace.ts    工作区读写/快照/diff/baseline（MEMORY_DOCS / snapshot / diffTexts / saveBaseline）
@@ -111,8 +111,8 @@ src/
 │   └── config.ts       config.json（budget + pipeline 配置）
 ├── services/         UI host 读服务与事件投影（纯 node、无 DSH 依赖；barrel 别名 usageList/queueList/auditList/auditCount）
 │   ├── context.ts       store 解析/列举（resolveStoreRoot / listStores，含 no-cwd 与 global 标记）
-│   ├── memory.ts        memory.search/list/read/status 包装（预览 trackUsage:false；status 另投影 recovery/store/notesQuota，search 透传 degraded/truncated）
-│   ├── inject.ts        staticParts/staticContext + 注入模拟器（simulate，trackUsage:false；透传 degraded/truncated）
+│   ├── memory.ts        memory.search/list/read/status 包装（预览 trackUsage:false；status 另投影 recovery/store/notesQuota，search 透传 degraded/truncated 与可选 retrieval backend）
+│   ├── inject.ts        staticParts/staticContext + 注入模拟器（simulate，trackUsage:false；透传 degraded/truncated 与可选 retrieval backend）
 │   ├── usage.ts / queue.ts / audit.ts   用量、队列（counts+jobs，错误脱敏）、审计（list/count，object=ns）
 │   ├── intent.ts        意图草稿（remember/update/remove 中文模板，不落库）
 │   ├── projector.ts     8 类 InputRecord → 9 类脱敏 delta（inject/usage/citation/evidence/prune/queue 单 job/memory-list/receipt/snapshot-ready）
@@ -180,7 +180,7 @@ SYSTEM PROMPT（与工具 schema 同区，order 2950）：read_path 指南的**�
 注入的 user message：只放记忆内容本体 —— memory_summary.md 非空时以摘要区块注入（脱敏 + 注入扫描 + 预算裁剪）；空库什么都不发（无占位符、无指南、无 system prompt 段）
 模型自检索：按需调用 memory_* 工具（各自 schema 自带说明，不经文件系统）；memory_search 的后端由 live 设置 searchBackend 决定：
   默认 lexical 全量扫描；fts5 走 memory_fts 派生索引（CJK bigram + ASCII 前缀），索引过期/缺对象时单事务重建，
-  覆盖不足或索引异常时回退 lexical 并审计 search.backend_fallback（搜索永不因加速器失败）
+  覆盖不足或索引异常时回退 lexical 并审计 search.backend_fallback（搜索永不因加速器失败）；预览面同源：services 的 memory.search / inject.simulate 接受可选 backend 透传（未传=lexical），会话 Adapter 的 buildDynamicContext 跟随 AdapterOptions.searchBackend live accessor（缺省/抛错→lexical）
 注入（对齐 codex）：每个上下文窗口至多注入一次整份 memory_summary.md（2500 token 预算；超预算按 codex 式中间截断保头尾），时机为会话首轮、空库的 INIT 摘要落地后的第一步与 compaction/end 之后（窗口闩只由非空注入置位：空库不闩，保证 `## memory` 指南与摘要同一步出现），稳态轮次不注入；检索由模型经 memory_search 主动发起（引擎仍保留 buildDynamicContext 与模拟器 API）
 注入线格式（引擎与 simulator 共用）：摘要块 = 一行标签 + 一行 data-only 警告 + 带 per-injection nonce 的 `<<<MEMORY_SUMMARY:<nonce>` / `>>>MEMORY_SUMMARY:<nonce>` 定界（记忆正文即使含字面标记也无法提前闭合）；动态块（一行 "Memory hits:" + 每行 "rel:line content"，空白折叠、220 字符截断）只服务注入模拟器，不再进入会话上下文
 使用遥测：read 类工具 filePath 命中 + grep/rg/search/list 的 args.path 目录读（按子目录内记忆文件计数）+ shell 工具命令串词法解析（白名单只读命令、绝不执行）+ memory_cite 原生调用 + search/read 命中 + 原生 read/shell cat/grep 读 MEMORY.md 时按所读 Task Group 的 citation 计（同一交互合并、每 rollout 一次；memory_summary.md 不计）
@@ -241,8 +241,8 @@ prune（引擎内自动执行，无 CLI；两阶段、可恢复）：
    audit 是 20k 行裁剪的 best-effort 证据，不是防篡改账本（安全动作另镜像到 state/security 哈希链，见下）
    不推进 .baseline、不写 generation marker：恢复内容等价一次手工编辑，下次整合按 diff 重新折入
 安全账本（G4，state/security/ledger-<yyyy-mm>.jsonl + state/security-head.json）
-  13 个必须长期留存的动作（security.repaired / security.head_mismatch / restore.* / recovery.conflict_resolved /
-  purge.hard / write.approval / history.failed / notes.revoked / notes.revoke_rejected）以 sha256 链 + 连续 seq 追加；
+  14 个必须长期留存的动作（security.repaired / security.head_mismatch / restore.* / recovery.conflict_resolved /
+  purge.hard / write.approval / history.failed / notes.revoked / notes.revoke_rejected / notes.compacted）以 sha256 链 + 连续 seq 追加；
   O_APPEND+fsync、跨进程 .append.lock、残尾三态（完整合法缺换行→补换行恢复；半行→截断；完整非法→拒绝且零字节写）记 security.repaired（append 或显式 repair）；事件 fsync 之后原子写 head（seq/hash/count，0600），
   「链仍自洽但尾被裁/最新月被删」由 head 检查点发现（verify.checkpoint 7 种 reason；summary.checkpointOk/bytes）；
   operator 入口 scripts/memcurio-restore.ts security verify|list（exit 0 clean / 1 finding / 2 usage）；
