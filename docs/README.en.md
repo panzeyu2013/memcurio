@@ -10,7 +10,7 @@ English · [简体中文](../README.md)
 
 **No extra model credentials, no background daemon, no vector database** — model access runs exclusively over the harness's own `ctx.llm` route. The engine core has zero runtime dependencies (`node:sqlite`); the only runtime dependency is the schemastery schema library used by the config surface.
 
-> Status: developer preview (v0.0.15, not on a registry yet; install from the checksummed Release tarball). The automatic memory loop is usable; crash recovery (forward/rollback of half-applied generations, conflict parking/resolution, a degraded read face), operator restore (`state/history` → `MEMORY.md`/`memory_summary.md`), two-phase pruning (outbox → `state/pruned` archive → ledger, with a citation keep-set) and capacity gates (soft/hard ceilings, `blocked(capacity)`, deferred notes) are available; this release adds schema v12 (a `MEMORY.md` block mirror with `pinned:` source protection and ad-hoc note provenance/revoke/compaction), an optional FTS5 retrieval backend (`searchBackend`, default `lexical`) and a hash-chained `state/security` ledger; quarantining/restoring/purging orphan stores (on by default: empty 3h / orphan 12h / trash 7d; set 0 to disable) is available; the visual memory workbench is the next milestone — see [todo.md](todo.md).
+> Status: developer preview (v0.0.16, not on a registry yet; install from the checksummed Release tarball). The automatic memory loop is usable; crash recovery (forward/rollback of half-applied generations, conflict parking/resolution, a degraded read face), operator restore (`state/history` → `MEMORY.md`/`memory_summary.md`), two-phase pruning (outbox → `state/pruned` archive → ledger, with a citation keep-set) and capacity gates (soft/hard ceilings, `blocked(capacity)`, deferred notes) are available; this release adds schema v12 (a `MEMORY.md` block mirror with `pinned:` source protection and ad-hoc note provenance/revoke/compaction), an optional FTS5 retrieval backend (`searchBackend`, default `lexical`) and a hash-chained `state/security` ledger; quarantining/restoring/purging orphan stores (on by default: empty 3h / orphan 12h / trash 7d; set 0 to disable) is available; the visual memory workbench is the next milestone — see [todo.md](todo.md).
 
 ## Why memcurio
 
@@ -70,7 +70,7 @@ Requires node >= 22.13 (`node:sqlite`, no flag) and a working DSH profile. That 
 
 ```bash
 dsh plugin --profile <profile> add \
-  https://github.com/panzeyu2013/memcurio/releases/download/v0.0.15/memcurio-dsh-plugin-0.0.15.tgz
+  https://github.com/panzeyu2013/memcurio/releases/download/v0.0.15/memcurio-dsh-plugin-0.0.16.tgz
 ```
 
 Building from source (development):
@@ -79,8 +79,8 @@ Building from source (development):
 git clone https://github.com/panzeyu2013/memcurio && cd memcurio
 bun install --frozen-lockfile
 bun run build          # tsc → dist/ + esbuild → lib/client.js (artifacts committed; CI guards drift)
-bun pm pack            # → memcurio-dsh-plugin-0.0.15.tgz
-dsh plugin --profile <profile> add ./memcurio-dsh-plugin-0.0.15.tgz
+bun pm pack            # → memcurio-dsh-plugin-0.0.16.tgz
+dsh plugin --profile <profile> add ./memcurio-dsh-plugin-0.0.16.tgz
 ```
 
 `cordis.patch.yml` inserts the plugin into the profile automatically with defaults `scope: workspace` / `injectContext: true` / `registerTools: true`; do not hand-edit the config.

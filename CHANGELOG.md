@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.16] - 2026-11-29
+
+A release-gate and correctness hardening pass after the 0.0.15 post-release review. No memory data migration; the install surface (peers, tarball layout) is unchanged.
+
+### Changed
+
+- **The compatibility matrix covers the peer floor again.** CI and the release gate now boot `0.2.2-rc.3` (the `^0.2.2-rc.3` floor and the local chamber deployment), `0.2.2-rc.5` and `0.2.3-alpha.2`. The rc.3 line installs and boots the packed tarball through the real `dsh plugin add` gate and serves the `/memcurio` surface.
+- **The release gate is no longer weaker than CI.** It runs the parallel suite (`bun run test`) in addition to `test:coverage`, and publication is tag-push-only: a manual dispatch runs the gate, notes and pack but never creates a tag or a Release. A tag must be an annotated tag at the run's commit, and a completed CI run on `main` for that commit must be green (push main, wait, then tag). The workflow rejects a lightweight or re-pointed tag before any mutation.
+
+### Fixed
+
+- **The browser transport declares its route anonymous.** DSH `0.2.3-alpha.2` defaults `WebRoute.auth` to `required`, so the host's admission layer answered 401 (no session peer) or 503 (no authorize listener) before the plugin's own token/origin gate; the probe's session cookie only masked it. The `/memcurio` route now registers `auth: "anonymous"` (older hosts ignore the field), and the compatibility probe asserts the plugin's 403/405/404 surface **without** a host session cookie.
+- **A missing security-ledger head on a non-empty ledger is evidence, not a silent re-baseline.** Deleting `state/security-head.json` and trimming the newest ledger lines used to let the next ordinary append recompute a healthy head with no `security.head_mismatch`; the append now records the mismatch (surviving seq/count) before re-baselining. Only the empty-ledger first append stays silent (an R4 store's upgrade path).
+- **An opt-in FTS5 rebuild cannot stall the host on a held write lock.** The rebuild transaction now runs with a 250 ms busy budget and does not retry a busy `BEGIN`; a busy fallback audit is bounded the same way. With another process holding the write lock, an `fts5` search used to block the event loop for 82–102 s before silently falling back; it now falls back in well under a second and audits `search.backend_fallback`.
+- **A host 401 is treated as offline by the client.** The transport and the chamber workspace inventory now classify 401 like 403 (drop the memoized boot payload / stop polling and back off) instead of retrying forever, matching the "never 401-loop" contract.
+- **The committed eval v2 baselines were re-blessed on a clean `src/scripts/client` tree** (the 0.0.15 files recorded `gitHead=67c31d8, dirtyPaths=5`); a new gate asserts the committed baselines carry `dirtyPaths: 0`.
+- **Documentation corrections.** `writeApproval` is documented as the one new setting whose default (`once-per-window`) changes upgrade behavior — the 0.0.15 upgrade note wrongly claimed all three settings preserved previous behavior; the 0.0.15 search bullet is narrowed to its actual delta (locators, UTF-8/line/wall-clock budgets, explicit truncation, topK clamp, pending notes in the budget, oversize files skipped) rather than re-crediting 0.0.14's IDF/phrase/dedup/per-file cap; the contract no longer claims the search path writes `warn.promptware`; the operations probe/matrix/release-flow text matches the three-host matrix, the anonymous route and the tag-push-only publication.
+
+### Upgrade notes
+
+- **`writeApproval` still defaults to `once-per-window`.** In a standard web profile with the host approval service mounted, the first `memory_remember` after upgrading asks once; one denial closes the window (subsequent remember/forget/update in that window fail closed). Set `writeApproval: off` in the profile patch to keep 0.0.14's no-prompt behavior. `subagentExtraction: keep` and `searchBackend: lexical` keep their previous behavior.
+- **No new data migration.** Stores already on v12 stay v12; a v11 store still takes the pre-v12 snapshot on first open (0.0.15 behavior).
+- **The tag is now part of the release identity.** If a tag-triggered gate fails before publication, fix forward with a new patch version (or delete/re-push the tag only while no Release exists); never re-point a published tag.
+
 ## [0.0.15] - 2026-11-29
 
 ### Added

@@ -262,8 +262,8 @@
   },
   "provenance": null,
   "source": {
-    "gitHead": "67c31d8aae1ce360636ef2bd20f86a59b90982ed",
-    "dirtyPaths": 5,
-    "note": "recorded with 5 in-flight path(s) under src/scripts/client; regenerate after those merges land"
+    "gitHead": "7435ca5bba99a029937d6759bb03dce30e99d84c",
+    "dirtyPaths": 0,
+    "note": "clean worktree for src/scripts/client"
   }
 }
