@@ -90,6 +90,29 @@ describe("Index schema v12", () => {
     }
   });
 
+  test("addMissingColumns with nothing missing takes no write transaction (P1-1)", async () => {
+    const driverA = await openDb(dbPath);
+    const driverB = await openDb(dbPath);
+    try {
+      driverA.exec("CREATE TABLE t(a TEXT)");
+      const columns = [{ name: "a", ddl: "ALTER TABLE t ADD COLUMN a TEXT" }];
+      // Hold the write lock on a second connection. The old shape opened
+      // BEGIN IMMEDIATE before reading the schema, so this call would spend the
+      // whole 20s write budget and then throw SQLITE_BUSY on a store that needs
+      // no ALTER at all.
+      driverB.exec("BEGIN IMMEDIATE");
+      const started = Date.now();
+      expect(() => addMissingColumns(driverA, "t", columns)).not.toThrow();
+      expect(Date.now() - started).toBeLessThan(2_000);
+      // The table is untouched and the writer's lock was never joined.
+      expect(driverA.all<{ name: string }>("PRAGMA table_info(t)").map((row) => row.name)).toEqual(["a"]);
+      driverB.exec("ROLLBACK");
+    } finally {
+      driverA.close();
+      driverB.close();
+    }
+  }, 30_000);
+
   test("base tables exist", async () => {
     const idx = await Index.create(dbPath);
     try {
@@ -1140,6 +1163,23 @@ describe("consolidation_leases", () => {
       expect(idx.consolidationAcquire("workspace", "two", "2026-08-11T00:00:01.001Z", 1_000)).toBe(true);
       expect(idx.consolidationRelease("workspace", "one")).toBe(false);
       expect(idx.consolidationRelease("workspace", "two")).toBe(true);
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("consolidationLeaseOwner returns undefined when there is no lease row (P2-1)", async () => {
+    const idx = await Index.create(dbPath);
+    try {
+      // bun:sqlite's get() returns NULL for "no row" while node:sqlite returns
+      // undefined; the old `row !== undefined` guard dereferenced the null row
+      // and threw a TypeError (the call site is a lease fence used by recovery).
+      expect(idx.consolidationLeaseOwner("workspace")).toBeUndefined();
+      expect(idx.consolidationLeaseOwner("workspace", "1970-01-01T00:00:00.000Z")).toBeUndefined();
+      // Same contract on an expired row's key: no live owner, no throw.
+      expect(idx.consolidationAcquire("workspace", "expired", "2026-08-11T00:00:00.000Z", 1_000)).toBe(true);
+      expect(idx.consolidationLeaseOwner("workspace", "2026-08-11T00:00:00.500Z")).toBe("expired");
+      expect(idx.consolidationLeaseOwner("workspace", "2026-08-11T00:00:01.001Z")).toBeUndefined();
     } finally {
       idx.close();
     }

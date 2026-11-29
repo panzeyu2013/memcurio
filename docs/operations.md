@@ -107,7 +107,7 @@ Workspaces 面板会写同一份配置；手改时 key 必须是 canonical 路�
 - **兼容矩阵改为两条线**：`SUPPORTED_HOSTS = ["0.2.2-rc.5", "0.2.3-alpha.2"]`，CI 与 release gate 都 boot；`0.2.2-rc.3`/`rc.4` 仍可安装但不再取样。
 - **行为适配（对旧宿主不变）**：0.2.3 的 `system/message` 可能只携带章节增量，指南行改为按 `source.sections` 累计；组装上下文优先读 `context.session`（新字段），旧宿主的 `agent`/`scope` 形态保留。
 - **测试宿主**：0.2.3 的 `system-prompt` 注入 `sessionProjections`、`tools` 注入 `systemPrompt`，`tests/support/host.ts` 相应挂载 `dsh-session-projection` 并调整挂载顺序；`tests/client-settings-renderer.test.ts` 为 0.2.3 renderer 的 `modules` 注入补桩。
-- **记忆数据升到 schema v12（首次打开 v11 库会先做整库快照）。** v12 新增 `memory_blocks` / `memory_block_sources`（MEMORY.md 块镜像与 provenance）与 `memory_fts`（FTS5 派生索引），以及 `ad_hoc_notes` 的 `session_id` / `origin` / `revoked_at` 三列。v11→v12 的首次打开在 `state/migration.lock` 内先把整库 `VACUUM INTO state/snap/pre-v12-<stamp>.sqlite`（保留最新 3 份、副本完整性校验），再建对象并写 `schema_version=12`；任一步失败都会中止打开、store 保持 v11（旧版本仍可打开，失败快照被删除）。降级后再升级走加法自愈：已 v12 store 缺对象时在同一把 `state/migration.lock` 内重新探测/重建（事务内重算缺失集合；等待者读到 0 缺失时不进事务、只执行同一组幂等 `CREATE … IF NOT EXISTS` DDL 空转，不重复重建、不清派生 meta、不审计；锁外预筛之后才被外部并发 DROP 打出的缺对象不会无锁修复——整轮改到锁内重跑；提交后记一条有界 audit `migration.v12_repair`），健康 v12 打开不取锁、不创建 `state/`；自愈不写快照、不改版本。升级前建议备份 `memory/`、`index.sqlite`、`config.json`、`state/pruned/`、`state/history/`、`state/snap/`、`state/security/` 与 `state/security-head.json`；回滚到 0.0.14 时旧代码忽略未知表/列，但块镜像、FTS 与 note revoke 状态不再被维护。
+- **记忆数据升到 schema v12（首次打开 v11 库会先做整库快照）。** v12 新增 `memory_blocks` / `memory_block_sources`（MEMORY.md 块镜像与 provenance）与 `memory_fts`（FTS5 派生索引），以及 `ad_hoc_notes` 的 `session_id` / `origin` / `revoked_at` 三列。v11→v12 的首次打开在 `state/migration.lock` 内先把整库 `VACUUM INTO state/snap/pre-v12-<stamp>.sqlite`（保留最新 3 份、副本完整性校验），再建对象并写 `schema_version=12`；任一步失败都会中止打开、store 保持 v11（旧版本仍可打开，失败快照被删除）。降级后再升级走加法自愈：已 v12 store 缺对象时在同一把 `state/migration.lock` 内重新探测/重建（事务内重算缺失集合；等待者读到 0 缺失时不进事务、只重跑同一组幂等 `CREATE … IF NOT EXISTS`，不重复重建、不清派生 meta、不审计；锁外预筛之后才被外部并发 DROP 打出的缺对象不会无锁修复——整轮改到锁内重跑；提交后记一条有界 audit `migration.v12_repair`），健康 v12 打开不取锁、不创建 `state/`、也不取写事务（v12 列已齐时只读预检后直接返回）；v11→v12 迁移失败时 busy 类错误跳过 `migration.failed` 审计（不再为诊断多花一个 20s 写预算；打开仍失败并保持 v11），其余失败照常审计；自愈不写快照、不改版本。升级前建议备份 `memory/`、`index.sqlite`、`config.json`、`state/pruned/`、`state/history/`、`state/snap/`、`state/security/` 与 `state/security-head.json`；回滚到 0.0.14 时旧代码忽略未知表/列，但块镜像、FTS 与 note revoke 状态不再被维护。
 - **新增三个 profile 设置键。** `writeApproval`（`off` | `once-per-window` 默认 | `always`）、`subagentExtraction`（`keep` 默认 | `skip`）与 `searchBackend`（`lexical` 默认 = 历史行为 | `fts5` opt-in 派生索引，失败自动回退 lexical 并审计 `search.backend_fallback`）：既有部署行为不变；面板 advanced 区可直接改，也可继续手写 profile patch。
 - **新的运维/评测面。** MEMORY.md / memory_summary.md 的 `state/history/` 回退环入口 `bun scripts/memcurio-restore.ts list|plan|apply`（源码检出内运行：tarball 不含 `scripts/`/`src/`）；`state/conflicts/` 泊位用 `conflicts list|resolve` 收敛；ad-hoc note 可用 `notes list|revoke` 查看来源/撤销未应用 note，消耗配额的是文件而非 applied 状态，`notes compact --revoked-before <days> --confirm` 回收过期 revoked 墓碑的行+文件并按 `notes.compacted` 镜像 ledger；restore/purge/recovery/审批/revoke 决策另写 `state/security/ledger-<yyyy-mm>.jsonl` 哈希链（`api.verifySecurityLedger` 校验）；MEMORY.md 的 Task Group 另镜像进 v12 块表（含 `pinned:`/`stale:` 头标志的保留保护）。删除操作仍是两阶段（outbox → `state/pruned` 归档 → ledger），审计 `prune.*` / `history.*` / `blocks.*`。真实数据 eval v2 在 `evals/quality/v2/`（`bun run eval:collect verify` + `bun run eval:retrieval:v2`），已接入 CI 与 nightly。详见本文「Restore / 安全账本 / 修剪归档」与 `docs/contract.md`。
 - **安全账本新增 head 检查点与 `security verify|list`。** 账本头（最新 `seq`/`hash`、总 `count`、`updatedAt`）写在 `state/security-head.json`（0600、原子替换、在事件行 fsync 之后写），用于发现「链自身仍然自洽、但尾部被裁掉或最新月文件被删」的情况；备份/迁移必须带上这个文件（见「修剪归档与备份口径」）。升级后一个 R4 store（有账本、无 head）第一次 `security verify` 会报 `head-missing` 并以 1 退出，这是可见的升级态而非链损坏：下一次安全事件会按账本重建 head，或直接 `security verify --repair-head --confirm` 显式重建。月度账本文件不能单独删/移走（会让 `count`/`seq` 与 head 不一致，`security verify` 判失败）；轮转/外送只能复制，或把 `state/security/` 与 head 一起归档（等价于从空账本开始）。`api.integrationStatus.securityLedger` 增加 `checkpointOk`/`bytes`。详见「安全账本（state/security）」。
@@ -364,7 +364,7 @@ nightly.yml  schedule (03:23 UTC) + workflow_dispatch
              → 真实数据 fixture v2：eval:collect verify（隐私/consent/provenance + 离线 rebuild 一致性）+ retrieval-v2/extraction-v2
              → 与 committed baseline 比较 + manifest 不变量；live-extraction 只手动 dispatch 且需 secrets（趋势，不 gate）
 release.yml  tag v* or workflow_dispatch(version, dry_run)
-             → same gate (含 test:coverage 与 smoke:node)
+             → same gate (含 test:coverage、smoke:node 与 eval:lexical / eval:collect verify / eval:retrieval:v2 确定性 eval 链)
              → compatibility matrix (--all, sequential)
              → tag/version sanity → notes → pack + sha256
              → refuse-published → GitHub Release (+ tgz/sha256 assets)
@@ -464,8 +464,9 @@ workflow/script/pin change with one dry run before the formal tag.
   closed; stale drafts are deleted first). Only gh's explicit not-found signal
   counts as "no release yet" — network, rate-limit and 5xx errors fail the
   gate closed instead of falling through to an overwrite.
-- Tag pushes run the same CI chain as `main` — a tag can never carry an
-  untested commit.
+- Tag pushes run the same CI chain as `main`, including the secret-free
+  deterministic eval chain (`eval:lexical`/`eval:collect verify`/`eval:retrieval:v2`)
+  — a tag can never carry an untested commit.
 - `dist/` and `lib/` are committed and drift-checked in CI and in the release gate (`git diff --exit-code -- dist/ lib/`);
   `prepare` only verifies artifacts (consumers never build).
 - `*.tgz` and `.smoke/` are git-ignored; the release artifact is exactly the

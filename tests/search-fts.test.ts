@@ -14,7 +14,7 @@
  * - revoked pending notes are never candidates on either backend.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -455,6 +455,80 @@ describe("mixed CJK/ASCII query grammar (R4F-2)", () => {
   });
 });
 
+/** P2-1: the ceiling probe must not add a second full MATCH count, and the
+ *  post-MATCH re-rank must obey the same wall-clock budget as the lexical scan
+ *  it replaces — an opt-in accelerator may not be strictly slower on a common
+ *  term and still call itself an accelerator. */
+describe("candidate ceiling probe and re-rank budget (P2-1)", () => {
+  const budgets = { maxScanBytes: 32 * 1024 * 1024, maxScanLines: 200_000, maxScanMs: 2_000 };
+
+  test("the ceiling is probed with one LIMIT MAX+1 query; an over-ceiling match falls back without a count", async () => {
+    const lines = ["# Task Group: noise"];
+    for (let i = 0; i <= SEARCH_INDEX_MAX_CANDIDATES; i += 1) {
+      lines.push(`- probe-ceiling-token entry ${String(i)}`);
+    }
+    writeWorkspaceText(dir, "MEMORY.md", `${lines.join("\n")}\n`);
+    const searchLimits: number[] = [];
+    let countCalls = 0;
+    const originalSearch = Index.prototype.memoryFtsSearch;
+    const originalCount = Index.prototype.memoryFtsMatchCount;
+    Index.prototype.memoryFtsSearch = function (this: Index, expression: string, limit: number) {
+      searchLimits.push(limit);
+      return originalSearch.call(this, expression, limit);
+    };
+    Index.prototype.memoryFtsMatchCount = function (this: Index, expression: string) {
+      countCalls += 1;
+      return originalCount.call(this, expression);
+    };
+    try {
+      const collected = await collectCandidates(
+        dir,
+        { terms: ["probe", "ceiling", "token"], phrase: "" },
+        budgets,
+        "fts5",
+      );
+      expect(collected.backend).toBe("lexical");
+      expect(collected.fallback?.reason ?? "").toContain("candidate ceiling");
+      // ONE probe query at MAX+1 rows: the MAX'th row alone cannot tell a
+      // complete set from a truncated one, and the answer never needs more.
+      expect(searchLimits).toEqual([SEARCH_INDEX_MAX_CANDIDATES + 1]);
+      expect(countCalls).toBe(0);
+    } finally {
+      Index.prototype.memoryFtsSearch = originalSearch;
+      Index.prototype.memoryFtsMatchCount = originalCount;
+    }
+  });
+
+  test("a match exactly at the ceiling still answers from the index", async () => {
+    const lines = ["# Task Group: boundary"];
+    for (let i = 0; i < SEARCH_INDEX_MAX_CANDIDATES; i += 1) {
+      lines.push(`- probe-exact-token entry ${String(i)}`);
+    }
+    writeWorkspaceText(dir, "MEMORY.md", `${lines.join("\n")}\n`);
+    const collected = await collectCandidates(
+      dir,
+      { terms: ["probe", "exact", "token"], phrase: "" },
+      budgets,
+      "fts5",
+    );
+    expect(collected.fallback).toBeUndefined();
+    expect(collected.candidates).toHaveLength(SEARCH_INDEX_MAX_CANDIDATES);
+  });
+
+  test("a re-rank over the wall-clock budget falls back and is audited, never a silent partial answer", async () => {
+    writeWorkspaceText(dir, "MEMORY.md", "- rank-budget-token fact\n");
+    const exhausted = await searchMemory(dir, "rank-budget-token", 10, { backend: "fts5", maxScanMs: -1 });
+    expect(exhausted.hits).toHaveLength(0);
+    const audits = await withStore((index) =>
+      index.rawAll<{ detail: string }>("SELECT detail FROM audit WHERE action = 'search.backend_fallback'"),
+    );
+    expect(audits.some((audit) => (audit.detail ?? "").includes("time budget"))).toBe(true);
+    // A real budget still answers from the index: the guard must not strand it.
+    const indexed = await searchMemory(dir, "rank-budget-token", 10, { backend: "fts5", maxScanMs: 60_000 });
+    expect(indexed.hits).toHaveLength(1);
+  });
+});
+
 /** R4F-P1: df was the OR-match count of a CJK term's bigrams, so a line that
  *  shared one bigram inflated a multi-character term's df and flipped the
  *  ranking against the lexical scan's whole-term literal count. */
@@ -551,5 +625,28 @@ describe("pending notes with revocation (B7)", () => {
     // Neither backend may surface the tombstoned text as a pending candidate.
     expect((await searchMemory(dir, "revoked-fts-token", 10, { backend: "fts5" })).hits.some((hit) => hit.pending)).toBe(false);
     expect((await searchMemory(dir, "revoked-fts-token", 10)).hits.some((hit) => hit.pending)).toBe(false);
+  });
+});
+
+/** P2-3: the lexical backend is a pure READ path. Opening the store to look for
+ *  pending notes used to CREATE and migrate `index.sqlite` on every search, even
+ *  though the derived index is opt-in — a read must not write (CONTRIBUTING §1). */
+describe("the read path does not create the derived index (P2-3)", () => {
+  test("a lexical search on a store with no index.sqlite answers and leaves none behind", async () => {
+    writeWorkspaceText(dir, "skills/noindex/SKILL.md", "- noindex-token fact\n");
+    expect(existsSync(indexDb(dir))).toBe(false);
+    const result = await searchMemory(dir, "noindex-token", 10);
+    expect(result.hits).toHaveLength(1);
+    expect(result.hits[0]?.rel).toBe("skills/noindex/SKILL.md");
+    expect(existsSync(indexDb(dir))).toBe(false);
+  });
+
+  test("an existing store still serves unapplied pending notes", async () => {
+    const note = await addAdHocNote(dir, "pending-noindex-token note", "remember");
+    expect(existsSync(indexDb(dir))).toBe(true);
+    const result = await searchMemory(dir, "pending-noindex-token", 10);
+    const pending = result.hits.filter((hit) => hit.pending === true);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.rel).toBe(`extensions/ad_hoc/notes/${note.filename}`);
   });
 });

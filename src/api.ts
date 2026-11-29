@@ -191,14 +191,20 @@ const MANAGED_MEMORY_DOCS: ReadonlySet<string> = new Set(["MEMORY.md", "memory_s
 function structuralFailureCategory(error: unknown, callerPath?: string): string | undefined {
   const candidate = error as { code?: unknown; message?: unknown } | null;
   const code = typeof candidate?.code === "string" ? candidate.code : "";
-  if (STRUCTURAL_READ_CODES.has(code)) {
+  // Both branches are bounded by the SAME rule: only the store's managed
+  // documents (or an internal read with no caller path) may be relabeled a
+  // store fault. An errno raised on a caller-named path is the caller's error
+  // (P2-2: `MEMORY.md/nested` reported "store memory file is unavailable:
+  // ENOTDIR" instead of the path error it is).
+  const mayDegrade = callerPath === undefined || MANAGED_MEMORY_DOCS.has(callerPath);
+  if (mayDegrade && STRUCTURAL_READ_CODES.has(code)) {
     return code;
   }
   // core/read.ts + core/lenient.ts refuse a non-file path with a plain Error
   // (lstat already succeeded, so there is no errno to forward). Normalize it to
   // the class the OS reports for a directory read so one fault has one reason.
   if (
-    (callerPath === undefined || MANAGED_MEMORY_DOCS.has(callerPath))
+    mayDegrade
     && typeof candidate?.message === "string"
     && candidate.message.includes("memory path is not a file")
   ) {

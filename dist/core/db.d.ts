@@ -514,13 +514,18 @@ export declare class Index {
     rawAll<T = SqlRow>(sql: string, params?: unknown[]): T[];
     close(): void;
 }
-/** Add missing columns atomically and idempotently. The schema is re-read
- *  INSIDE the BEGIN IMMEDIATE transaction, which serializes with any other
- *  migrator: a concurrent first open that added a column between the caller's
- *  schema snapshot and this call is skipped instead of failing Index.create
- *  with "duplicate column name". The duplicate-column catch covers writers
- *  that did not honor the write lock; a real failure still rolls the whole
- *  batch back. Exported for tests. */
+/** Add missing columns atomically and idempotently. A read-only
+ *  `PRAGMA table_info` precheck runs FIRST: a healthy store has every column
+ *  already, so it must not open a write transaction just to discover there is
+ *  nothing to add (P1-1: the unconditional BEGIN IMMEDIATE serialized every
+ *  ordinary open with live writers and made the read faces pay a full 20s busy
+ *  budget). Only a genuinely missing column starts the write transaction; the
+ *  schema is re-read INSIDE it, which serializes with any other migrator: a
+ *  concurrent first open that added a column between this precheck and the
+ *  transaction is skipped instead of failing Index.create with "duplicate
+ *  column name". The duplicate-column catch covers writers that did not honor
+ *  the write lock; a real failure still rolls the whole batch back.
+ *  Exported for tests. */
 export declare function addMissingColumns(driver: DbDriver, table: string, columns: ReadonlyArray<{
     name: string;
     ddl: string;

@@ -312,6 +312,39 @@ describe("v11 -> v12 migration", () => {
     unlinkSync(lockPath);
   }, 30_000);
 
+  test("a healthy v12 open takes no write transaction: a live writer does not block it (P1-1)", async () => {
+    const seed = await Index.create(dbPath);
+    seed.close();
+    const writer = await openDb(dbPath);
+    try {
+      // A held write lock is the observable form of "this open took no write
+      // transaction": the old unconditional addMissingColumns(ad_hoc_notes) did
+      // BEGIN IMMEDIATE on EVERY open, so with a live writer it spent the full
+      // 20s write budget and then failed the open (the read faces degraded after
+      // two budgets because the failure audit wrote too). A read-only schema
+      // precheck must let a complete store open without touching the write lock.
+      writer.exec("BEGIN IMMEDIATE");
+      const started = Date.now();
+      const opened = await Index.create(dbPath);
+      const elapsed = Date.now() - started;
+      try {
+        expect(opened.metaGet("schema_version")).toBe("12");
+        // Well under WRITE_BUSY_TIMEOUT_MS (20s); the only bounded wait left is
+        // the connection's best-effort WAL checkpoint (100ms).
+        expect(elapsed).toBeLessThan(2_000);
+      } finally {
+        opened.close();
+      }
+    } finally {
+      try {
+        writer.exec("ROLLBACK");
+      } catch {
+        // the open never joined the transaction; nothing to roll back
+      }
+      writer.close();
+    }
+  }, 30_000);
+
   test("a v12 self-heal discovered after the lock-free pre-filter re-runs under the migration lock (P2-5)", async () => {
     const seed = await Index.create(dbPath);
     seed.close();

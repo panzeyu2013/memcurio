@@ -48,7 +48,7 @@ Harness 层          DeepSeek Harness（唯一宿主；Cordis 生命周期）
                                      #   recovery_pending.json（读面降级标记；恢复安全后清除）
                                      #   history/<origin>-<ts>-<rel>（A8 回退环形，每 rel 5 份；写者 restore/consolidate/purge；.baseline 不是备份）
                                      #   pruned/<stamp>/<rel>（A2 物理删除前的归档副本，至少保留一个保留期）
-                                     #   snap/pre-v12-<stamp>.sqlite（v11→v12 前的整库快照，保留 3 份）＋ migration.lock（v11→v12 快照+DDL 与「已 v12 store 缺对象自愈」的临界区；健康 v12 打开既不加锁、也不会仅为加锁创建 state/；锁外缺对象预筛只是快路——第二次探测发现缺对象即整轮改持锁重跑，不存在无锁修复窗口）
+                                     #   snap/pre-v12-<stamp>.sqlite（v11→v12 前的整库快照，保留 3 份）＋ migration.lock（v11→v12 快照+DDL 与「已 v12 store 缺对象自愈」的临界区；健康 v12 打开既不加锁、也不会仅为加锁创建 state/，且不取写事务——note 列补齐先做只读 `PRAGMA table_info` 预检，列全在时不会 `BEGIN IMMEDIATE`；锁外缺对象预筛只是快路——第二次探测发现缺对象即整轮改持锁重跑，不存在无锁修复窗口）
                                      #   security/ledger-<yyyy-mm>.jsonl（G4 安全动作哈希链，只增不改；+ .append.lock）＋ security-head.json（head 检查点：最新 seq/hash/count + updatedAt；0600、原子写）
 ```
 
@@ -177,11 +177,11 @@ session 事件（DSH：session lifecycle + turn/end + compaction 摘要）
 
 ```
 SYSTEM PROMPT（与工具 schema 同区，order 2950）：read_path 指南的**契约版**（标题 `## memory`；决策边界 / verify 防漂移与披露 / 条件式 citation 遥测：只对真正 search/read 过的文件调用 memory_cite，仅靠注入摘要不计 / 写入门槛：仅用户显式要求，只写 note / 用户优先序）——检索机制（布局、quick pass 步骤与预算）已下沉到 memory_* 工具 description，system 段不再常驻；全文无文件系统路径；**仅当该会话 store 的 memory_summary.md 非空且通过注入扫描（可注入）、且本进程确实注册了记忆工具（registerTools 的 apply 期快照，改设置需重启）时才注册**（codex 同款：空摘要 → None → 什么都不发）
-注入的 user message：只放记忆内容本体 —— memory_summary.md 非空时以摘要区块注入（脱敏 + 注入扫描 + 预算裁剪）；空库什么都不发（无占位符、无指南、无 system prompt 段）
+注入的 user message：只放记忆内容本体 —— memory_summary.md 非空时以摘要区块注入（先按预算中间截断保头尾，再只对注入窗口脱敏 + 注入扫描）；空库什么都不发（无占位符、无指南、无 system prompt 段）
 模型自检索：按需调用 memory_* 工具（各自 schema 自带说明，不经文件系统）；memory_search 的后端由 live 设置 searchBackend 决定：
   默认 lexical 全量扫描；fts5 走 memory_fts 派生索引（CJK bigram + ASCII 前缀），索引过期/缺对象时单事务重建，
-  覆盖不足或索引异常时回退 lexical 并审计 search.backend_fallback（搜索永不因加速器失败）；预览面同源：services 的 memory.search / inject.simulate 接受可选 backend 透传（未传=lexical），会话 Adapter 的 buildDynamicContext 跟随 AdapterOptions.searchBackend live accessor（缺省/抛错→lexical）
-注入（对齐 codex）：每个上下文窗口至多注入一次整份 memory_summary.md（2500 token 预算；超预算按 codex 式中间截断保头尾），时机为会话首轮、空库的 INIT 摘要落地后的第一步与 compaction/end 之后（窗口闩只由非空注入置位：空库不闩，保证 `## memory` 指南与摘要同一步出现），稳态轮次不注入；检索由模型经 memory_search 主动发起（引擎仍保留 buildDynamicContext 与模拟器 API）
+  覆盖不足/候选超上限/重排超墙钟预算/索引异常时回退 lexical 并审计 search.backend_fallback（搜索永不因加速器失败）；预览面同源：services 的 memory.search / inject.simulate 接受可选 backend 透传（未传=lexical），会话 Adapter 的 buildDynamicContext 跟随 AdapterOptions.searchBackend live accessor（缺省/抛错→lexical）
+注入（对齐 codex）：每个上下文窗口至多注入一次整份 memory_summary.md（2500 token 预算；超预算按 codex 式中间截断保头尾，截断后只对注入窗口做脱敏/注入扫描——窗口外的 promptware 不注入、不阻塞），时机为会话首轮、空库的 INIT 摘要落地后的第一步与 compaction/end 之后（窗口闩只由非空注入置位：空库不闩，保证 `## memory` 指南与摘要同一步出现），稳态轮次不注入；检索由模型经 memory_search 主动发起（引擎仍保留 buildDynamicContext 与模拟器 API）
 注入线格式（引擎与 simulator 共用）：摘要块 = 一行标签 + 一行 data-only 警告 + 带 per-injection nonce 的 `<<<MEMORY_SUMMARY:<nonce>` / `>>>MEMORY_SUMMARY:<nonce>` 定界（记忆正文即使含字面标记也无法提前闭合）；动态块（一行 "Memory hits:" + 每行 "rel:line content"，空白折叠、220 字符截断）只服务注入模拟器，不再进入会话上下文
 使用遥测：read 类工具 filePath 命中 + grep/rg/search/list 的 args.path 目录读（按子目录内记忆文件计数）+ shell 工具命令串词法解析（白名单只读命令、绝不执行）+ memory_cite 原生调用 + search/read 命中 + 原生 read/shell cat/grep 读 MEMORY.md 时按所读 Task Group 的 citation 计（同一交互合并、每 rollout 一次；memory_summary.md 不计）
   → 引用 rollout_summaries 的 stage1 usage_count / last_usage（选择窗口依据）

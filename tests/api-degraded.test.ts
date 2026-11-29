@@ -15,6 +15,7 @@ import { Index } from "../src/core/db.js";
 import { clearRecoveryPending, hasPendingRecovery, isRecoveryPending, prepareGeneration } from "../src/core/generation.js";
 import { isReadFaceRecoveryPending, renderMemoryContext } from "../src/core/inject.js";
 import { ensureLayout, indexDb, memoryWorkspace } from "../src/core/paths.js";
+import { openDb } from "../src/core/sqlite.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
 
 let dir: string;
@@ -377,6 +378,65 @@ describe("the structural guard never relabels a caller path as a store fault (C7
     const context = await integrationContext(root); // summary is absent: empty, healthy
     expect(context.degraded).toBeUndefined();
   });
+
+  test("a path BELOW a managed file keeps the caller's errno error (P2-2)", async () => {
+    const root = join(dir, "caller-below-file");
+    ensureLayout(root);
+    writeWorkspaceText(root, "MEMORY.md", "# Task Group: proj\n\n- fact one\n");
+    writeWorkspaceText(root, "memory_summary.md", "v1\n\n- summary fact\n");
+
+    // MEMORY.md is a FILE: a path underneath it fails with the caller's own
+    // ENOTDIR (lstat of the nested component). The errno branch of the
+    // structural guard used to classify ANY ENOTDIR as a store fault, so this
+    // was answered `{degraded: true, reason: "... ENOTDIR"}` instead of the
+    // descriptive error the caller's argument deserves (C7 P2-5 contract).
+    await expect(integrationRead(root, { path: "MEMORY.md/nested" })).rejects.toThrow(/ENOTDIR/);
+    await expect(integrationRead(root, { path: "memory_summary.md/nested" })).rejects.toThrow(/ENOTDIR/);
+
+    // The managed documents themselves still fail soft (covered above) and a
+    // healthy read is unchanged.
+    const read = await integrationRead(root, { path: "MEMORY.md" });
+    expect(read.degraded).toBeUndefined();
+    expect(read.content).toContain("fact one");
+  });
+});
+
+describe("a read face pays at most one write budget (P1-1)", () => {
+  test("a live writer's lock does not make a healthy read face degrade", async () => {
+    const root = join(dir, "read-face-busy");
+    ensureLayout(root);
+    writeWorkspaceText(root, "MEMORY.md", "# Task Group: proj\n\n- budget fact\n");
+    const seed = await Index.create(indexDb(root));
+    seed.close();
+
+    const writer = await openDb(indexDb(root));
+    // Another connection holds the write lock for the WHOLE read. Before the
+    // P1-1 fix the open itself took BEGIN IMMEDIATE (wait 20s, fail) and the
+    // failed-migration audit spent a SECOND budget: the face answered degraded
+    // after ~40s. The open's schema precheck is now read-only, so the only write
+    // left is the face's best-effort audit INSERT: one swallowed budget, and the
+    // answer stays healthy.
+    writer.exec("BEGIN IMMEDIATE");
+    const started = Date.now();
+    let elapsed = -1;
+    const list = await (async () => {
+      try {
+        return await integrationList(root);
+      } finally {
+        elapsed = Date.now() - started;
+        try {
+          writer.exec("ROLLBACK");
+        } catch {
+          // the read face never joined the writer's transaction
+        }
+        writer.close();
+      }
+    })();
+    expect(list.degraded).toBeUndefined();
+    expect(list.entries.some((entry) => entry.path === "MEMORY.md")).toBe(true);
+    // One write budget is 20s; two budgets (the old regression) are >40s.
+    expect(elapsed).toBeLessThan(35_000);
+  }, 60_000);
 });
 
 describe("the structural guard never widens caller-error or gate semantics", () => {

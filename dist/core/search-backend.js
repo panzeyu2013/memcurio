@@ -23,6 +23,7 @@
  * the next consolidation folds it into MEMORY.md. Revoked notes are NOT
  * candidates (B7: a tombstoned note is permanently out of the merge pipeline).
  */
+import { existsSync } from "node:fs";
 import { Index } from "./db.js";
 import { lenientFileStat } from "./lenient.js";
 import { indexDb } from "./paths.js";
@@ -43,8 +44,16 @@ export function normalizeSearchBackend(value) {
  *  store simply has none — search must keep working on a workspace with no
  *  index. The two predicates are the ONE pending definition: applied notes are
  *  already in the handbook (double-reporting them would double-count) and
- *  revoked notes are permanently out of the pipeline (B7). */
+ *  revoked notes are permanently out of the pipeline (B7).
+ *
+ *  A store with no `index.sqlite` has no notes either, and opening one to find
+ *  that out would CREATE and migrate the derived index from a pure read path
+ *  (P2-3: the lexical backend is the default, so every search paid that write).
+ *  `Index.create` only runs when the store already exists. */
 async function pendingNotes(root) {
+    if (!existsSync(indexDb(root))) {
+        return [];
+    }
     try {
         const idx = await Index.create(indexDb(root));
         try {
@@ -208,9 +217,10 @@ async function collectLexical(root, query, budgets) {
 }
 /** Thrown when the token index cannot answer a query FAITHFULLY: a term has no
  *  usable clause (e.g. the mixed-script term "第2章"), the per-query clause
- *  ceiling cut the expression, or the MATCH hit the candidate ceiling. The
- *  answer would be an arbitrary subset of the lexical scanner's candidates, so
- *  the caller must fall back instead of returning it (R4F-2). */
+ *  ceiling cut the expression, the MATCH hit the candidate ceiling, or
+ *  re-ranking the MATCH rows ran past the scan budget. The answer would be an
+ *  arbitrary subset of the lexical scanner's candidates, so the caller must
+ *  fall back instead of returning it (R4F-2). */
 class SearchIndexCoverageError extends Error {
     constructor(message) {
         super(message);
@@ -248,18 +258,33 @@ async function collectFts5(root, query, budgets) {
         if (plan.expression === undefined) {
             throw new SearchIndexCoverageError("query produced no index clauses");
         }
-        const rows = index.memoryFtsSearch(plan.expression, SEARCH_INDEX_MAX_CANDIDATES);
-        if (rows.length >= SEARCH_INDEX_MAX_CANDIDATES) {
-            // The LIMIT result may be an arbitrary truncation, not the candidate set:
-            // a real hit can sit outside it. Count the MATCH without the LIMIT to tell
-            // "exactly at the ceiling" (complete) from "over it" (truncated). An over-
-            // ceiling list is not returned with only a `truncated` flag — the search
-            // answers from the lexical scan (audited fallback) instead.
-            if (index.memoryFtsMatchCount(plan.expression) > SEARCH_INDEX_MAX_CANDIDATES) {
-                throw new SearchIndexCoverageError(`candidate ceiling ${String(SEARCH_INDEX_MAX_CANDIDATES)} exceeded`);
-            }
+        // The LIMIT result may be an arbitrary truncation, not the candidate set: a
+        // real hit can sit outside it. One row PAST the ceiling is the probe (P2-1):
+        // "exactly at the ceiling" (complete) and "over it" (truncated) differ in
+        // whether the MAX+1'th row exists, which is answered by the same single
+        // query the answer needs — a full count(*) MATCH would rescan the match set
+        // only to throw it away. An over-ceiling list is not returned with only a
+        // `truncated` flag — the search answers from the lexical scan (audited
+        // fallback) instead.
+        const rankStartedAt = Date.now();
+        const rows = index.memoryFtsSearch(plan.expression, SEARCH_INDEX_MAX_CANDIDATES + 1);
+        if (rows.length > SEARCH_INDEX_MAX_CANDIDATES) {
+            throw new SearchIndexCoverageError(`candidate ceiling ${String(SEARCH_INDEX_MAX_CANDIDATES)} exceeded`);
         }
+        // The FETCH is bounded by the ceiling; the per-row re-rank below (literal
+        // occurrence counting + the injection scan) is not. The caller's wall-clock
+        // budget therefore covers the whole post-MATCH phase (P2-1): an opt-in
+        // accelerator answers within the same ceiling as the loop it replaces, and
+        // an over-budget re-rank falls back (audited) rather than returning a partial
+        // candidate set. Sampled every 256 rows — a per-row clock read would become
+        // the cost it measures.
+        let rankedRows = 0;
+        const rankBudgetExhausted = () => Date.now() - rankStartedAt > budgets.maxScanMs;
         for (const row of rows) {
+            if ((rankedRows & 0xff) === 0 && rankBudgetExhausted()) {
+                throw new SearchIndexCoverageError(`time budget ${String(budgets.maxScanMs)}ms exceeded while re-ranking`);
+            }
+            rankedRows += 1;
             if (row.blocked) {
                 blocked += 1;
                 continue;

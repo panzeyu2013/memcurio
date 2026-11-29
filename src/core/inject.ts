@@ -70,15 +70,8 @@ export function renderMemoryContext(root: string, budgetTokens?: number): string
   // still throws (caught by the pre-step's degradation path).
   const summaryRead = readLenientText(root, "memory_summary.md");
   const summary = summaryRead.text;
-  const verdict = sanitizeForInjection(summary);
-  let body: string;
   if (!summary.trim()) {
     return "";
-  } else if (!verdict.safe) {
-    body = "(memcurio memory summary blocked by injection scan)";
-    auditNote(root, "warn.promptware", "memory_summary.md blocked from injection");
-  } else {
-    body = redactSecrets(summary).text;
   }
   // Compact framing: the how-to-read rules live in the system prompt, so the
   // message only needs a one-line label, short delimiters and the data. Codex
@@ -103,11 +96,28 @@ export function renderMemoryContext(root: string, budgetTokens?: number): string
   if (bodyBudget < 1) {
     return "";
   }
-  const fitted = truncateMiddle(body.trim(), bodyBudget);
+  // Fit FIRST, then scan/redact the fitted window (P2-4). Only this window ever
+  // reaches the model, so a hand-edited ~1 MiB summary no longer pays a
+  // whole-document injection scan + secret redaction on every pre-step (and on
+  // every memory_context call); the middle truncation still keeps head AND tail.
+  // A promptware line in the omitted middle is not injected, so it cannot block
+  // — the scan covers exactly the text the model receives.
+  const fitted = truncateMiddle(summary.trim(), bodyBudget);
   if (!fitted) {
     return "";
   }
-  return [label, warning, open, fitted, close].join("\n");
+  const verdict = sanitizeForInjection(fitted);
+  let body: string;
+  if (!verdict.safe) {
+    body = truncateMiddle("(memcurio memory summary blocked by injection scan)", bodyBudget);
+    auditNote(root, "warn.promptware", "memory_summary.md blocked from injection");
+  } else {
+    body = redactSecrets(fitted).text.trim();
+  }
+  if (!body) {
+    return "";
+  }
+  return [label, warning, open, body, close].join("\n");
 }
 
 /** The read-path INSTRUCTIONS — the memory contracts a system-prompt section

@@ -160,6 +160,23 @@ function instructions(yml: string): string {
 /** A bare `bun run test` step (parallel mode), as opposed to test:coverage. */
 const PARALLEL_SUITE = /^\s*(?:- run: )?bun run test\s*$/m;
 
+/** True when some line of `text` runs exactly `command` — either as a plain
+ *  run-block line (arbitrary indentation) or as a `- run: <command>` list
+ *  item. A longer command merely containing the text does not count, and
+ *  `instructions()` has already dropped commented-out lines. */
+function runsCommand(text: string, command: string): boolean {
+  const escaped = command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^\\s*(?:-\\s*run:\\s*)?${escaped}\\s*$`, "m").test(text);
+}
+
+/** Deterministic, secret-free eval chain also enforced by ci.yml and
+ *  nightly.yml (no model, no network, no credentials). */
+const DETERMINISTIC_EVAL_COMMANDS = [
+  "bun run eval:lexical",
+  "bun run eval:collect verify",
+  "bun run eval:retrieval:v2",
+] as const;
+
 describe("release gate self-containment", () => {
   test("the release gate enforces the coverage floor, not only the parallel suite", () => {
     // release.yml states the gate must be self-contained: tag-triggered
@@ -168,6 +185,31 @@ describe("release gate self-containment", () => {
     const gate = instructions(workflow("release.yml"));
     expect(gate).toContain("bun run test:coverage");
     expect(gate).not.toMatch(PARALLEL_SUITE);
+  });
+
+  test("the release gate runs the same deterministic eval chain as ci", () => {
+    // Tag-triggered workflows race CI, so a red privacy/retrieval eval in the
+    // parallel CI run cannot block the Release: the release gate must run the
+    // chain itself (docs/operations.md "same gate" promise). Assert parity in
+    // both directions so neither workflow can silently drop a command.
+    const ci = instructions(workflow("ci.yml"));
+    const gate = instructions(workflow("release.yml"));
+    for (const command of DETERMINISTIC_EVAL_COMMANDS) {
+      expect(runsCommand(ci, command), `ci.yml no longer runs the deterministic eval command "${command}"`).toBe(true);
+      expect(
+        runsCommand(gate, command),
+        `release.yml "Full gate" is missing the deterministic eval command "${command}" (must match ci.yml's eval chain)`,
+      ).toBe(true);
+    }
+  });
+
+  test("the eval parity check tolerates indentation and ignores commented-out commands", () => {
+    expect(runsCommand("          bun run eval:lexical\n", "bun run eval:lexical")).toBe(true);
+    expect(runsCommand("      - run: bun run eval:lexical\n", "bun run eval:lexical")).toBe(true);
+    // A commented-out command carries no instruction (instructions() strips it).
+    expect(runsCommand(instructions("      # bun run eval:lexical\n"), "bun run eval:lexical")).toBe(false);
+    // A longer, unrelated command must not satisfy the invariant by substring.
+    expect(runsCommand("bun run eval:lexical:extra\n", "bun run eval:lexical")).toBe(false);
   });
 
   test("both workflows exercise the node:sqlite driver", () => {

@@ -35,15 +35,19 @@
 - [ ] **覆盖率闸门口径**：`scripts/check-coverage.ts` 比的是 bun 全表 `All files` 行，分母含 `tests/` 与 `scripts/`；当前 floors（90/93）在产品代码上同样成立，但新增未覆盖的测试辅助代码也会拉红。要不要按目录聚合尚未定。
 - [ ] **设置写入的 Host 级原子关联**：开关写与暂存表单的 rebase 依赖「一次文档变化 +1」的 revision 观察；毫秒级并发窗口目前只做保守拒绝（冲突），Host 若提供命名空间级关联可移除该假设。
 - [ ] **真实 Host 的 unset-pinning 集成验证**：客户端把「user 值等于 decoded base」视为未覆盖（为消掉 Host `set(inherited)` 回写造成的幽灵徽标）；该判定与 Host 文档的 presence 语义相反，需要一次真实 Host 端到端确认，并为「历史上等于 schema 默认的冗余 user 键」提供清理路径（当前只能改 profile patch）。
-- **`snapshot.capacity` 的消费者与断言**：宿主快照已投影 `capacity`，但客户端不消费、测试未断言；工作台状态面接入时补，并决定是否保留该字段。
+- **`snapshot.capacity` 的消费者**：宿主快照已投影 `capacity`（`tests/snapshot.test.ts` 已断言），但客户端还不消费；工作台状态面接入时补，并决定是否保留该字段。
 - **`notesQuota` 的客户端展示**：`notesQuota` 已在 `api.integrationStatus`、`services/memory.status` 与 `/memcurio/snapshot` 投影（`tests/snapshot.test.ts` 钉住），但客户端还不展示；工作台状态面接入时补。
 
 ## 记忆引擎 / 数据面残余
 
 - **安全账本的完整非法行仍无修复**：残尾按三态处理（完整合法只缺换行 → 补换行恢复事件；半行 → 截断并记 `security.repaired`；完整但非法 → append 丢弃本次事件 / repair 拒绝且零字节写），但完整但 hash/prevHash/seq 错的行只被 `verifySecurityLedger` 报告、绝不重写。判定篡改语义时仍只能看 verify 输出。
 - **安全账本 head 的信任边界**：head 与账本同受 store 写权限约束（非 HMAC）——能写 store 者可重写链与 head；显式修复不改变这一点（它只能对齐现存账本，找不回被删事件），把 `state/security/` 与 `state/security-head.json` 一起删掉后 verify 仍把 store 当作「从未写过账本」的健康空账本（`present:false`/`ok:true`），本地不可检测。要抗整体删除只能把账本外送/外部锚定（当前无产品内入口）。
-- **FTS5 转正（默认后端切换）未执行**：判定与最小变更集见 [fts-preview-eval.md](fts-preview-eval.md)。本 fixture 质量闸门 PASS 但不构成转正依据（单操作者小语料，无法证明大语料收益与 ASCII 子串召回不回归）；转正需大语料 A/B、按 fts5 重 bless baseline 后再切。
-- **安全账本无大小上限/动作覆盖**：`state/security/ledger-<yyyy-mm>.jsonl` 只增不删、无轮转（轮转/外送只能复制，见 operations）；`SECURITY_EVENT_ACTIONS` 未覆盖 `warn.promptware`/`recovery.conflict*`/`store_gc` 等诊断动作。
+- **FTS5 转正（默认后端切换）未执行**：判定与最小变更集见 [fts-preview-eval.md](fts-preview-eval.md)。本 fixture 质量闸门 PASS 但不构成转正依据（单操作者小语料，无法证明大语料收益与 ASCII 子串召回不回归）；转正需大语料 A/B、按 fts5 重 bless baseline 后再切。构建/内存包络也只在小 fixture 校准过：4.52MiB/61,320 行首建 ≈1.67s（占 2s 上限 83%）、RSS +60MiB，语料再大约 1.2× 即超预算回退 lexical；转正前补 ≥1MiB 真实语料构建预算/RSS 回归。
+- **安全账本无大小上限/动作覆盖**：`state/security/ledger-<yyyy-mm>.jsonl` 只增不删、无轮转（轮转/外送只能复制，见 operations）；`SECURITY_EVENT_ACTIONS` 未覆盖 `warn.promptware`/`recovery.conflict*`/`store_gc` 等诊断动作。append 在锁内读+parse 全部月度文件才能算 seq/prevHash（O(总事件数)）且每次 4 个 fsync，verify 全量重算：实测 5k 事件 append ≈26ms、verify ≈12ms（≈2.5µs/事件，50k 时 verify ≈125ms），尚无增量路径与耗时预算断言。
+- **注入窗口的边界脱敏**：注入摘要先按预算中间截断、再对窗口跑 `redactSecrets`；若一个 secret 恰好横跨截断点，两段都不再匹配完整模式，片段可能留在注入文本里。当前未做跨截断点的 redact（需按行/滑窗对齐或先脱敏再裁）；窗口外内容不进模型。
+- **重复的投影/谓词实现**：`status` 投影在 `services/memory.ts` 与 `api.ts` 各算一遍（`integrationStatus` 先取 service 结果再 `withIndex` 重算，实测多一次开库），`isPendingNote` 在 core 与 services 逐字重复；应单点化并加一条「service 与 api 计数相等」的回归断言。
+- **core 的 test-only 导出**：`clearRecoveryConflict`（`core/generation.ts`）已不在 `api.ts` 面、生产零调用、仅测试引用，但 contract 仍按 core 导出记录；应标 `@internal` 或删除并同步 contract 与测试。
+- **降级/账本边缘的测试盲区**：`probeStoreAccess` 的 root 不可读 / `index.sqlite` 非普通文件 / db lstat 失败三条降级 reason（`integrationStatus.store.reason`）与 `repairSecurityLedgerHead` 残尾修复写入失败路径（`after:null` + 已改动 `tornTails`）尚无断言。
 
 ## 开放决策（需人工/正式审核，不由实现者单方面决定）
 

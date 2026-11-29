@@ -145,7 +145,7 @@ DSH 生态已有其他记忆插件，社区也有通用记忆层。memcurio 的�
 工具链 bun 1.3.14（与 CI 对齐）；发布运行时是 node（CI 有 node 冒烟导入插件入口）。
 
 ```bash
-bun run test          # 全量测试（并行隔离，默认；本机 28 核 ~2.6s）
+bun run test          # 全量测试（并行隔离，默认）
 bun run test:coverage # CI 门禁：串行 + 覆盖率下限（函数 90 / 行 93）
 bun run test:serial   # 单进程隔离（排障/对比覆盖率）
 bun run smoke:node    # node:sqlite 驱动实跑（node >= 22.13，需 node 在 PATH）

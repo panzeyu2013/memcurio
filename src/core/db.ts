@@ -2039,7 +2039,10 @@ export class Index {
       "SELECT owner, lease_until FROM consolidation_leases WHERE lease_key=?",
       [leaseKey],
     );
-    return row !== undefined && row.lease_until > now ? row.owner : undefined;
+    // `get()` returns null on bun:sqlite and undefined on node:sqlite when
+    // there is no row (P2-1: `!== undefined` dereferenced null and threw a
+    // TypeError on every driver without a lease row).
+    return row != null && row.lease_until > now ? row.owner : undefined;
   }
 
   rawAll<T = SqlRow>(sql: string, params?: unknown[]): T[] {
@@ -2077,18 +2080,27 @@ function busyRetryWaitMs(attempt: number): number | null {
   return attempt < waits.length ? waits[attempt] ?? 1000 : null;
 }
 
-/** Add missing columns atomically and idempotently. The schema is re-read
- *  INSIDE the BEGIN IMMEDIATE transaction, which serializes with any other
- *  migrator: a concurrent first open that added a column between the caller's
- *  schema snapshot and this call is skipped instead of failing Index.create
- *  with "duplicate column name". The duplicate-column catch covers writers
- *  that did not honor the write lock; a real failure still rolls the whole
- *  batch back. Exported for tests. */
+/** Add missing columns atomically and idempotently. A read-only
+ *  `PRAGMA table_info` precheck runs FIRST: a healthy store has every column
+ *  already, so it must not open a write transaction just to discover there is
+ *  nothing to add (P1-1: the unconditional BEGIN IMMEDIATE serialized every
+ *  ordinary open with live writers and made the read faces pay a full 20s busy
+ *  budget). Only a genuinely missing column starts the write transaction; the
+ *  schema is re-read INSIDE it, which serializes with any other migrator: a
+ *  concurrent first open that added a column between this precheck and the
+ *  transaction is skipped instead of failing Index.create with "duplicate
+ *  column name". The duplicate-column catch covers writers that did not honor
+ *  the write lock; a real failure still rolls the whole batch back.
+ *  Exported for tests. */
 export function addMissingColumns(
   driver: DbDriver,
   table: string,
   columns: ReadonlyArray<{ name: string; ddl: string }>,
 ): void {
+  const before = new Set(driver.all<{ name: string }>(`PRAGMA table_info(${table})`).map((row) => row.name));
+  if (columns.every((column) => before.has(column.name))) {
+    return;
+  }
   driver.exec("BEGIN IMMEDIATE");
   try {
     const existing = new Set(driver.all<{ name: string }>(`PRAGMA table_info(${table})`).map((row) => row.name));
@@ -2386,11 +2398,18 @@ function migrateStore(driver: DbDriver, dbPath: string, lockHeld: boolean): void
     } catch {
       cleanup = ", snapshot cleanup failed";
     }
-    recordMigrationAudit(
-      driver,
-      "migration.failed",
-      `from=v${String(current)}${cleanup}: ${String(err instanceof Error ? err.message : err)}`,
-    );
+    // P1-1: a busy failure means another writer still holds the store, so the
+    // failure-audit INSERT would spend a SECOND full busy budget (20s) on top
+    // of the wait that just failed. Nothing was committed (the failed
+    // transaction rolled back) and a busy open is retryable, so skip the
+    // diagnostics row instead of stalling the caller twice.
+    if (!isSqliteBusyError(err)) {
+      recordMigrationAudit(
+        driver,
+        "migration.failed",
+        `from=v${String(current)}${cleanup}: ${String(err instanceof Error ? err.message : err)}`,
+      );
+    }
     throw err;
   }
   if (snapshotPath !== undefined) {
