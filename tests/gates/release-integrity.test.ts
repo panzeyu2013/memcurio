@@ -173,6 +173,7 @@ function runsCommand(text: string, command: string): boolean {
  *  nightly.yml (no model, no network, no credentials). */
 const DETERMINISTIC_EVAL_COMMANDS = [
   "bun run eval:lexical",
+  "bun run eval:retrieval",
   "bun run eval:collect verify",
   "bun run eval:retrieval:v2",
 ] as const;

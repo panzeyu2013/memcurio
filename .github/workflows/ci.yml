@@ -50,6 +50,7 @@ jobs:
       - run: test -f dist/plugin/index.js -a -f dist/engine.js -a -f dist/core/db.js -a -f lib/client.js
       - run: bun run pack:check
       - run: bun run eval:lexical
+      - run: bun run eval:retrieval
       # Deterministic eval v2 (de-identified real-session fixture): verify the
       # privacy/provenance fixture + byte-identical offline rebuild first, then
       # run the retrieval/extraction-replay suites against the committed

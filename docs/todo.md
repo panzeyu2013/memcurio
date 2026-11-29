@@ -48,7 +48,7 @@
 - **注入窗口的边界脱敏**：注入摘要先按预算中间截断、再对窗口跑 `redactSecrets`；若一个 secret 恰好横跨截断点，两段都不再匹配完整模式，片段可能留在注入文本里。当前未做跨截断点的 redact（需按行/滑窗对齐或先脱敏再裁）；窗口外内容不进模型。
 - **重复的投影/谓词实现**：`status` 投影在 `services/memory.ts` 与 `api.ts` 各算一遍（`integrationStatus` 先取 service 结果再 `withIndex` 重算，实测多一次开库），`isPendingNote` 在 core 与 services 逐字重复；应单点化并加一条「service 与 api 计数相等」的回归断言。
 - **core 的 test-only 导出**：`clearRecoveryConflict`（`core/generation.ts`）已不在 `api.ts` 面、生产零调用、仅测试引用，但 contract 仍按 core 导出记录；应标 `@internal` 或删除并同步 contract 与测试。
-- **降级/账本边缘的测试盲区**：`probeStoreAccess` 的 root 不可读 / `index.sqlite` 非普通文件 / db lstat 失败三条降级 reason（`integrationStatus.store.reason`）与 `repairSecurityLedgerHead` 残尾修复写入失败路径（`after:null` + 已改动 `tornTails`）尚无断言。
+- **降级边缘的测试盲区**：`probeStoreAccess` 的 root 不可读 / `index.sqlite` 非普通文件 / db lstat 失败三条降级 reason（`integrationStatus.store.reason`）尚无断言；`repairSecurityLedgerHead` 残尾修复写入失败路径已有 `after:null` + `tornTails` 断言。
 
 ## 开放决策（需人工/正式审核，不由实现者单方面决定）
 
