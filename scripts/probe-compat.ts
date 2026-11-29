@@ -407,19 +407,19 @@ async function probeVersion(options: Options): Promise<void> {
     const uiToken = /__MEMCURIO_UI__[^\n]{0,200}?"token":"([0-9a-f]{16,})"/.exec(html)?.[1];
     assert(uiToken !== undefined, "index.html carries no __MEMCURIO_UI__ token");
     const forbiddenBody = join(options.work, "forbidden.json");
-    const forbidden = http(port, "/memcurio/snapshot?session=probe", ["-H", "x-memcurio-token: bogus"], forbiddenBody);
+    const forbidden = http(port, "/memcurio/snapshot?session=probe", ["-c", jar, "-b", jar, "-H", "x-memcurio-token: bogus"], forbiddenBody);
     assert(forbidden === "403", `/memcurio/snapshot answered ${forbidden}, expected 403 (token rejected)`);
     assert(readFileSync(forbiddenBody, "utf8").includes("forbidden"), "403 body is not the plugin's forbidden response");
-    const head = http(port, "/memcurio/snapshot", ["-I"]);
+    const head = http(port, "/memcurio/snapshot", ["-c", jar, "-b", jar, "-I"]);
     assert(head === "405", `HEAD /memcurio/snapshot answered ${head}, expected 405 (the plugin handler's method guard)`);
     const snapshotBody = join(options.work, "snapshot.json");
-    const snapshot = http(port, "/memcurio/snapshot?session=probe", ["-H", `x-memcurio-token: ${uiToken}`], snapshotBody);
+    const snapshot = http(port, "/memcurio/snapshot?session=probe", ["-c", jar, "-b", jar, "-H", `x-memcurio-token: ${uiToken}`], snapshotBody);
     assert(snapshot === "404", `valid-token snapshot answered ${snapshot}, expected 404 (unknown-session)`);
     assert(readFileSync(snapshotBody, "utf8").includes("unknown-session"), "valid-token snapshot is not the unknown-session 404");
     // The workspace gate's metadata route is registered on every supported
     // host; an empty profile still answers with the inventory envelope.
     const workspacesBody = join(options.work, "workspaces.json");
-    const workspaces = http(port, "/memcurio/workspaces", ["-H", `x-memcurio-token: ${uiToken}`], workspacesBody);
+    const workspaces = http(port, "/memcurio/workspaces", ["-c", jar, "-b", jar, "-H", `x-memcurio-token: ${uiToken}`], workspacesBody);
     assert(workspaces === "200", `valid-token workspaces answered ${workspaces}, expected 200`);
     assert(readFileSync(workspacesBody, "utf8").includes('"workspaces"'), "workspaces body is not the inventory envelope");
 
@@ -428,11 +428,11 @@ async function probeVersion(options: Options): Promise<void> {
     const href = /href="(plugins\/\?\?[^"]*@memcurio\/dsh-plugin\/client\.js[^"]*)"/.exec(html)?.[1];
     assert(href !== undefined, "index.html carries no client bundle link");
     const bundleFile = join(options.work, "client-bundle.js");
-    const bundleStatus = http(port, `/${href.replaceAll("&amp;", "&")}`, ["-b", jar], bundleFile);
+    const bundleStatus = http(port, `/${href.replaceAll("&amp;", "&")}`, ["-c", jar, "-b", jar], bundleFile);
     assert(bundleStatus === "200", `client bundle answered ${bundleStatus}, expected 200`);
     assert(readFileSync(bundleFile, "utf8").includes("memory_cite"), "client bundle does not contain the memcurio client code");
 
-    const unknown = http(port, "/memcurio-nope");
+    const unknown = http(port, "/memcurio-nope", ["-c", jar, "-b", jar]);
     assert(unknown === "404", `unknown route answered ${unknown}, expected 404`);
     console.log(`   root=${root} forbidden=${forbidden} head=${head} snapshot=${snapshot} workspaces=${workspaces} bundle=${bundleStatus} unknown=${unknown}`);
   } finally {
