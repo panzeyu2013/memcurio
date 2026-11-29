@@ -1,7 +1,7 @@
 # FTS5 检索后端预览评估（A/B）
 
 > 范围：B5 检索后端 `lexical`（默认、参考行为）与 `fts5`（`memory_fts` 派生索引）在确定性 eval harness 上的 A/B。
-> 数据：`evals/quality/v2`（de-identified real-session 切片，单操作者；125 queries / 27 holdout，语料 258 行）。v2 manifest 明确该 fixture 是「harness validation + single-operator baseline，不是一般化质量结论」，本文所有数字只在这一范围内成立。
+> 数据：`evals/quality/v2`（de-identified real-session 切片，单操作者；125 queries / 27 holdout，语料 15 docs / 368 行（MEMORY.md 179 行））。v2 manifest 明确该 fixture 是「harness validation + single-operator baseline，不是一般化质量结论」，本文所有数字只在这一范围内成立。
 > 复跑：`bun run scripts/eval-retrieval.ts --quality-dir evals/quality/v2 --backend lexical|fts5 --no-gate --out <dir>`（`--no-gate` 只放行 exit code，report.status 仍为 fail；harness 默认仍是 lexical；`--update-baseline` 与 `--backend fts5` 组合被拒绝，exit 2）。
 
 ## 方法
@@ -39,12 +39,12 @@
 | hitTokens 均值 (holdout) | 188.2609 | 189.3478 | Δ +1.0870，95% CI [-2.8261, 5.6554]（含 0） |
 | hitTokensP95 | 229.5 | 233 | 111 个 hitTokens 单元中 22 个不同（-48…+42），P95 位移来自分布重排（见下） |
 | latency p50 / p95 | 3.53ms / 6.89ms | 3.13ms / 6.26ms | 同机交替各 5 次的中位数；中位差 p50 0.40ms / p95 0.63ms 大于组内极差（见下） |
-| 索引构建 | — | 14–27ms 空闲口径（258 行语料；v1 fixture 12ms；并发覆盖率下实测约 34ms） | 一次构建，revision 未变不复建 |
+| 索引构建 | — | 14–27ms 空闲口径（15 docs / 368 行；v1 fixture 12ms；并发覆盖率下实测约 34ms） | 一次构建，revision 未变不复建 |
 | backend fallback | — | 0 / 125 | fts5 全部真正走索引 |
 
 hitTokens 的位移不是「单条 query 的命中块恒定大 1 token」：111 个 hitTokens 单元里有 22 个不同（-48…+42），P95 229.5→233 来自命中块分布的重排。
 
-延迟只在同机交替运行的 5 组里取中位数：lexical p50 3.53ms / p95 6.89ms，fts5 p50 3.13ms / p95 6.26ms；中位差（约 11%/9%）实际大于两侧组内极差（p50 0.24/0.34ms、p95 0.53/0.45ms），即本轮差值大于 run-to-run 波动，不能简单归为噪声；但 258 行小语料上仍不足以证明索引收益，**延迟与构建耗时在本文不作为转正依据**。
+延迟只在同机交替运行的 5 组里取中位数：lexical p50 3.53ms / p95 6.89ms，fts5 p50 3.13ms / p95 6.26ms；中位差（约 11%/9%）实际大于两侧组内极差（p50 0.24/0.34ms、p95 0.53/0.45ms），即本轮差值大于 run-to-run 波动，不能简单归为噪声；但 368 行小语料上仍不足以证明索引收益，**延迟与构建耗时在本文不作为转正依据**。
 
 命中集合的差异面（不是指标回归）：125 条 query 中 37 条的 top-5 命中列表与 lexical 不同、5 条 `blocked` 计数不同；但**所有被标注（grade>0）的行集合与相对顺序完全一致**，差异只发生在 grade-0 行或它们之间的相对顺序。原因在两个 backend 的 df/IDF 口径：lexical 的 document frequency 统计全 workspace 命中行，fts5 只在 MATCH 候选集上按字面出现计数；这是 shared scorer 之上的候选集差异，不影响标注命中。
 
@@ -56,7 +56,7 @@ dev 语料的反向证据：在 v1（synthetic placeholder）上 fts5 的 20 项
 
 **默认后端：本轮不切换，保持 lexical。** 切默认不是「改一个常量」，而是一次需要单独评审的变更，理由按最坏后果排序：
 
-1. **证据面不足以支撑默认切换**：v2 是单操作者、258 行的 de-identified 切片，manifest 自己声明不是一般化质量结论。fts5 的两个真实设计目标（大语料下索引的延迟收益、混合 CJK+ASCII 的覆盖/回退）在小语料上无法区分；lexical 的「任意子串 ASCII 召回」正是 fts5 有意不复现的能力（`search-backend.ts` 文件头），该风险在 v2 上没有出现，也没有被证伪。
+1. **证据面不足以支撑默认切换**：v2 是单操作者、368 行的 de-identified 切片，manifest 自己声明不是一般化质量结论。fts5 的两个真实设计目标（大语料下索引的延迟收益、混合 CJK+ASCII 的覆盖/回退）在小语料上无法区分；lexical 的「任意子串 ASCII 召回」正是 fts5 有意不复现的能力（`search-backend.ts` 文件头），该风险在 v2 上没有出现，也没有被证伪。
 2. **确定性门禁会立刻红**：committed baseline 是 lexical 的。把默认切成 fts5 后 `eval:retrieval:v2` 因 `hitTokens` 均值 +0.19（tolerance=0）exit 1，必须先按 fts5 重 bless baseline 并说明 delta；这是 release 级动作，不能夹带在预览评估里（`--update-baseline --backend fts5` 已被 harness 拒绝，防止误 bless）。
 3. **没有可复现的大语料 A/B**：能复现 fts5 优势的语料（≥2 万行、混合 CJK+ASCII）尚未进入 fixture；在小语料上「打平」既不能证明转正收益，也不能证明没有回退。
 
@@ -72,4 +72,4 @@ dev 语料的反向证据：在 v1（synthetic placeholder）上 fts5 的 20 项
 
 - 小语料无法暴露 fts5 在大语料上的 df 漂移与候选上限（`SEARCH_INDEX_MAX_CANDIDATES`）行为；相关列级风险（CJK bigram df、混合 script 回退）只有单测覆盖。
 - `hitTokens` 的 fixture 相关波动意味着「质量打平」的结论对语料构成敏感；任何新 fixture 都要重跑本文而不是外推。
-- 本评估没有测量索引在真实大 store 上的构建/回退耗时与延迟收益（只测了 258 行语料、十几到二十几毫秒的构建；本机 run-to-run 波动大于两后端差值）。
+- 本评估没有测量索引在真实大 store 上的构建/回退耗时与延迟收益（只测了 368 行语料、十几到二十几毫秒的构建；本机 run-to-run 波动大于两后端差值）。
