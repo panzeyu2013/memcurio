@@ -20,7 +20,7 @@ import * as api from "../src/api.js";
 import { estimateTokens } from "../src/core/budget.js";
 import { Index } from "../src/core/db.js";
 import { markRecoveryPending } from "../src/core/generation.js";
-import { indexDb } from "../src/core/paths.js";
+import { ensureLayout, indexDb } from "../src/core/paths.js";
 import { writeWorkspaceText } from "../src/core/workspace.js";
 
 import { createTestHost, disposeTestHost, executeOne } from "./support/host.js";
@@ -140,6 +140,67 @@ describe("telemetry and session routes", () => {
       expect(decision.messages).toHaveLength(1);
     } finally {
       console.warn = originalConsoleWarn;
+    }
+
+    detach();
+    await pluginFiber.dispose();
+    await disposeFibers(fibers);
+  });
+
+  test("a degraded static injection audits once and warns once across retried steps (P2-3)", async () => {
+    const root = temporaryRoot();
+    const { ctx, fibers } = await runtime();
+    const session = ctx.sessions.prepare(SessionId("prestep-degrade-audit"), { meta: { cwd: join(root, "workspace") } });
+    const detach = ctx.sessions.enter(session);
+    ctx.sessions.announce(session);
+    const pluginFiber = await ctx.plugin(plugin, {
+      root,
+      scope: "global",
+      injectContext: true,
+      provider: "test",
+      model: "test",
+    });
+    await ctx.sessions.flush(session);
+    // The store stays writable, so the degradation can be recorded: a directory
+    // where the managed summary belongs makes the static READ throw (a true
+    // read-only store cannot persist its own audit).
+    ensureLayout(root);
+    mkdirSync(join(root, "memory", "memory_summary.md"));
+
+    const agent = { session, options: {} } as never;
+    const userMsg = createUserMessage({ content: [{ type: "text", text: "hello" }], source: { kind: "user" } });
+    const defaultNext = async (): Promise<PreStepDecision> => ({ kind: "enter", messages: [userMsg] });
+    const carrier = { [Context.filter]: () => false } as never;
+
+    // Two pre-steps retry the degraded build (staticInjected never latches).
+    for (const step of [1, 2]) {
+      const payload = {
+        agent,
+        messages: [userMsg],
+        turn: 1,
+        step,
+        signal: new AbortController().signal,
+      } as never;
+      const decision = await ctx.waterfall(carrier, "agent/pre-step", payload, defaultNext);
+      if (decision.kind !== "enter") throw new Error("expected enter");
+      expect(decision.messages).toHaveLength(1);
+    }
+    // The host warn stays de-duplicated (R2-P5): one log record, not one per
+    // retry. The default logger exporter buffers structured messages.
+    const warnings = ctx.logger.buffer.filter(
+      (message) => message.type === "warn" && String(message.args[0]).includes("pre-step injection failed"),
+    );
+    expect(warnings).toHaveLength(1);
+    const idx = await Index.create(indexDb(root));
+    try {
+      const rows = idx.auditRecent(20).filter((row) => String(row.action) === "adapter.static_context_degraded");
+      // ... and the store records ONE bounded row for the same window.
+      expect(rows).toHaveLength(1);
+      const detail = String(rows[0]?.detail);
+      expect(detail).toContain("phase=read");
+      expect(detail).not.toContain(root);
+    } finally {
+      idx.close();
     }
 
     detach();

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -980,6 +980,68 @@ describe("dynamic context wire format", () => {
     });
     expect(await broken.buildDynamicContext("/w", "fallback backend", 1500)).toContain("fallback backend fact");
     expect(await dynamicFtsCount()).toBe(0);
+  });
+});
+
+describe("static context injection degradation (P2-3)", () => {
+  function subject(): MemcurioAdapter {
+    return new MemcurioAdapter({
+      root: dir,
+      durableQueue: true,
+      extract: new LlmExtractProvider(undefined, "test-provider"),
+    });
+  }
+
+  test("an unreadable summary records ONE bounded degraded audit, then rethrows for the warn dedupe", async () => {
+    ensureLayout(dir);
+    // A directory where the managed summary belongs: a store-structural READ
+    // fault. The database stays writable, so the degradation can be recorded
+    // (a true read-only store cannot persist its own audit; see the next test).
+    mkdirSync(join(dir, "memory", "memory_summary.md"));
+    const adapter = subject();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(adapter.buildStaticContext("/w")).rejects.toThrow("memory path is not a file");
+    }
+    const idx = await Index.create(indexDb(dir));
+    try {
+      const rows = idx.auditRecent(20).filter((row) => String(row.action) === "adapter.static_context_degraded");
+      // Three failures inside the one-hour cooldown audit exactly once.
+      expect(rows).toHaveLength(1);
+      const detail = String(rows[0]?.detail);
+      expect(detail).toContain("phase=read");
+      expect(detail).toContain("category=");
+      // Sanitized category only: never a path or the raw fs message.
+      expect(detail).not.toContain(dir);
+      expect(detail).not.toContain("memory_summary.md");
+      // The cooldown itself is persisted in store meta.
+      expect(idx.metaGet("static_context_degraded_at")).toBeDefined();
+    } finally {
+      idx.close();
+    }
+  });
+
+  test("an unwritable store degrades without masking the error and recovers once writable", async () => {
+    ensureLayout(dir);
+    writeWorkspaceText(dir, "memory_summary.md", "durable summary fact\n");
+    const adapter = subject();
+    // The READ half works; the store database cannot be opened/written. A true
+    // read-only store is not reproducible under root in CI (same rationale as
+    // the recovery suite), so the unopenable database stands in for it.
+    writeFileSync(indexDb(dir), "not a sqlite database");
+    await expect(adapter.buildStaticContext("/w")).rejects.toThrow("file is not a database");
+    await expect(adapter.buildStaticContext("/w")).rejects.toThrow("file is not a database");
+    // Repair the store: the best-effort degraded audit could not be persisted
+    // while it was unwritable, and the failure left nothing blocking recovery.
+    unlinkSync(indexDb(dir));
+    expect(await adapter.buildStaticContext("/w")).toContain("MEMORY_SUMMARY:");
+    const idx = await Index.create(indexDb(dir));
+    try {
+      expect(idx.auditRecent(20).filter((row) => String(row.action) === "adapter.static_context_degraded")).toHaveLength(0);
+      // The successful build after recovery audits the real injection.
+      expect(idx.auditRecent(20).filter((row) => String(row.action) === "adapter.static_context")).toHaveLength(1);
+    } finally {
+      idx.close();
+    }
   });
 });
 

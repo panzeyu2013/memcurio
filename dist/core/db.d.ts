@@ -525,3 +525,15 @@ export declare function addMissingColumns(driver: DbDriver, table: string, colum
     name: string;
     ddl: string;
 }>): void;
+/** Test seam (P2-5): called immediately before the v12 missing-object probe
+ *  with whether the cross-process migration lock is held. It exists only so a
+ *  unit test can simulate a concurrent external DROP landing between
+ *  migrate()'s lock-free pre-filter and this probe (the window is otherwise
+ *  microseconds wide and not reachable from a test). Shipped code never sets
+ *  it, and it is not part of the supported api.ts surface.
+ *  @internal Test-only hook; production behavior must not depend on it. */
+export declare const migrationTestSeam: {
+    beforeV12RepairProbe?: (driver: DbDriver, context: {
+        lockHeld: boolean;
+    }) => void;
+};

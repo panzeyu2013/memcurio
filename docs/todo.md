@@ -30,14 +30,11 @@
 - [ ] **真实 DSH Web 人工确认**：会话内 header 入口、chamber 网关代理链路（index 缓存 / SSE 透传）复测，以及 Settings 面（记忆 ON/OFF 首行只读/不可用态、布尔开关行与输入控件样式、`settings.action` 导航行书页标记——rc.2 起客户端注入包随宿主版本整体更新（rc.2=rc.3），rc.3 未实机复核）；注入转录行与指南行的实际渲染（注入行自 DSH 0.2.2-rc.2 起由宿主渲染「上下文注入」行，插件只保留指南行的自定义 chat node kind；rc.3 未实机复核，需确认行位置/折叠与助手 turn 分组；兼容探针只覆盖启动与 HTTP 路由，不覆盖浏览器渲染）。
 - [ ] **`/memory` 客户端唤起、消息级跳转、审计收据客户端映射**：依赖上游能力/适配器。
 - [ ] **web profile 读命中遥测面**：在真实 web profile 会话确认命中只来自插件 `memory_read`/`memory_search`（`tool-fs`/`tool-fs-search` 在该 profile 被 disable）。
-- [ ] **桥/快照套件在 node 下整套跑**：驱动面（打开/建表/写入/读取）已由 `bun run smoke:node` 在 node 22/24 覆盖；剩余缺口是 planner/snapshot 套件仍以 bun 为唯一运行时。
 - [ ] **设置页真实浏览器 QA**：读屏（NVDA/VoiceOver）与键盘走查双提交域、折叠高级区、冲突重试；jsdom 只覆盖 DOM 语义，不含视觉与真实读屏行为。
 - [ ] **宿主的冲突信号映射**：stale fence 在 fake 里是 `mutate() -> false`（控制器报 not-landed，已有用例），真实 `SettingsForms.mutate` 是抛 `SettingsConflictError`（控制器报 hostRejected，用例已补）；仓库外的 web 宿主 `ConfigFormPort` 适配器到底透传哪种，本仓库无法确认。
 - [ ] **覆盖率闸门口径**：`scripts/check-coverage.ts` 比的是 bun 全表 `All files` 行，分母含 `tests/` 与 `scripts/`；当前 floors（90/93）在产品代码上同样成立，但新增未覆盖的测试辅助代码也会拉红。要不要按目录聚合尚未定。
 - [ ] **设置写入的 Host 级原子关联**：开关写与暂存表单的 rebase 依赖「一次文档变化 +1」的 revision 观察；毫秒级并发窗口目前只做保守拒绝（冲突），Host 若提供命名空间级关联可移除该假设。
 - [ ] **真实 Host 的 unset-pinning 集成验证**：客户端把「user 值等于 decoded base」视为未覆盖（为消掉 Host `set(inherited)` 回写造成的幽灵徽标）；该判定与 Host 文档的 presence 语义相反，需要一次真实 Host 端到端确认，并为「历史上等于 schema 默认的冗余 user 键」提供清理路径（当前只能改 profile patch）。
-- **只读 / 不可写 store 的注入降级**：store root 只读或权限不足时，静态注入的读打开失败只落到 `logger.warn`（`memory_status` 已有 `store.degraded`/`reason`），注入面本身没有 degraded 标记/审计，pre-step 每轮重试；需要把注入降级暴露给宿主（当前无测试覆盖）。
-- **`src/core/lenient.ts` 覆盖率**：超限读窗口/流式行边界行覆盖约 54%（全表行覆盖率门禁仍通过），边界回归不足；补齐用例，或明确该文件不参与门禁并写清理由。
 - **`snapshot.capacity` 的消费者与断言**：宿主快照已投影 `capacity`，但客户端不消费、测试未断言；工作台状态面接入时补，并决定是否保留该字段。
 - **`notesQuota` 的客户端展示**：`notesQuota` 已在 `api.integrationStatus`、`services/memory.status` 与 `/memcurio/snapshot` 投影（`tests/snapshot.test.ts` 钉住），但客户端还不展示；工作台状态面接入时补。
 
@@ -56,6 +53,7 @@
 4. `MEMORY.md` 的模型改写是否需要人工审批模式。
 5. 是否支持多项目共享同一用户记忆。
 6. 记忆可视化 UI（dsh.client 客户端半侧）的功能边界与写入语义。
+7. 注入降级是否要在宿主 UI 上可见：store 侧已有有界审计 `adapter.static_context_degraded`（1h 冷却，`phase`/脱敏 `category`）与 `memory_status.store.degraded/reason`，但注入面本身只有宿主 warn；是否补一个宿主可见的降级标记/注入行，属于 UI 契约决策。
 
 ## 参考文档
 

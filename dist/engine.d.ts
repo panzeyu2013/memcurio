@@ -378,6 +378,11 @@ export declare class MemcurioAdapter {
     private entryRetentionSafety;
     private runMaybeConsolidate;
     buildStaticContext(workdir: string, budgetTokens?: number): Promise<string>;
+    /** P2-3: write ONE bounded audit row naming the degraded static-context
+     *  phase and a sanitized failure category, at most once per cooldown. Never
+     *  throws: the read-only store that caused the degradation is also the store
+     *  that cannot record it. */
+    private recordStaticContextDegraded;
     /** Reserved engine API (v2.1): the plugin no longer injects per-turn hits;
      *  kept for host integrations and the workbench's manual simulator. */
     buildDynamicContext(workdir: string, query: string, budgetTokens?: number): Promise<string>;

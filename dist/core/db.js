@@ -1665,6 +1665,26 @@ const V12_DERIVED_META_KEYS = ["memory_blocks_content_hash", "memory_blocks_sync
  *  additive repair is a schema write, so operators get one bounded row naming
  *  the recreated objects and the lock the repair ran under. */
 const V12_REPAIR_AUDIT_ACTION = "migration.v12_repair";
+/** P2-5: raised by the v12 self-heal when its in-transaction probe finds a
+ *  missing object while the cross-process migration lock is NOT held (a
+ *  concurrent external DROP landed after migrate()'s lock-free pre-filter).
+ *  migrateStore catches it and re-runs the whole pass under withMigrationLock.
+ *  It is raised BEFORE BEGIN IMMEDIATE, i.e. with no transaction open on this
+ *  connection, so taking the lock from the catch cannot deadlock on our own
+ *  connection; it never escapes the migration. */
+class MigrationNeedsLock extends Error {
+    constructor() {
+        super("store lost a v12 object after the lock-free probe; re-running under the migration lock");
+    }
+}
+/** Test seam (P2-5): called immediately before the v12 missing-object probe
+ *  with whether the cross-process migration lock is held. It exists only so a
+ *  unit test can simulate a concurrent external DROP landing between
+ *  migrate()'s lock-free pre-filter and this probe (the window is otherwise
+ *  microseconds wide and not reachable from a test). Shipped code never sets
+ *  it, and it is not part of the supported api.ts surface.
+ *  @internal Test-only hook; production behavior must not depend on it. */
+export const migrationTestSeam = {};
 function missingV12Objects(driver) {
     const existing = new Set(driver.all("SELECT name FROM sqlite_master WHERE type IN ('table','view')").map((row) => row.name));
     return V12_OBJECT_NAMES.filter((name) => !existing.has(name));
@@ -1709,7 +1729,7 @@ function migrate(driver, dbPath) {
         // copy target). The lock makes snapshot + DDL one critical section, and the
         // version is re-read INSIDE it so the loser becomes a no-op instead of
         // writing a second "pre-v12" image of an already-migrated store.
-        withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath));
+        withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath, true));
         return;
     }
     // R4V-P2: an ALREADY-v12 store can lose a v12 object (downgrade, manual
@@ -1722,12 +1742,18 @@ function migrate(driver, dbPath) {
     // waited for a winner's heal becomes a no-op. The lock is never taken twice
     // on one open: the v11 branch above returns.
     if (version !== undefined && current >= 12 && missingV12Objects(driver).length > 0) {
-        withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath));
+        withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath, true));
         return;
     }
-    migrateStore(driver, dbPath);
+    // P2-5: the probe above is only a pre-filter; migrateSchema probes the same
+    // object set again inside its write transaction, and a concurrent external
+    // DROP can land between the two reads. The fast path therefore passes
+    // lockHeld=false: if the second probe finds a missing object, migrateStore
+    // re-runs this whole pass under withMigrationLock instead of repairing
+    // without the lock.
+    migrateStore(driver, dbPath, false);
 }
-function migrateStore(driver, dbPath) {
+function migrateStore(driver, dbPath, lockHeld) {
     const { version, current } = readSchemaVersion(driver);
     let snapshotPath;
     try {
@@ -1740,9 +1766,18 @@ function migrateStore(driver, dbPath) {
         if (version !== undefined && current < 12) {
             snapshotPath = backupPreV12Snapshot(driver, dbPath, current);
         }
-        migrateSchema(driver, current);
+        migrateSchema(driver, current, lockHeld);
     }
     catch (err) {
+        // P2-5: the lock-free pass discovered a v12 object missing only at the
+        // in-transaction probe (an external concurrent DROP after the pre-filter).
+        // The sentinel is raised before BEGIN, so nothing was written and no
+        // transaction is open: re-run the whole pass under the migration lock.
+        // The re-read version/object set makes a winner's heal a no-op.
+        if (err instanceof MigrationNeedsLock) {
+            withMigrationLock(dirname(dbPath), () => migrateStore(driver, dbPath, true));
+            return;
+        }
         // R4V-P1: a failing migration must not leave (or accumulate) whole-database
         // copies behind on every retry. Remove THIS attempt's image and leave an
         // audit trail of both the failure and the cleanup.
@@ -1768,7 +1803,7 @@ function migrateStore(driver, dbPath) {
         }
     }
 }
-function migrateSchema(driver, current) {
+function migrateSchema(driver, current, lockHeld) {
     if (current < 5) {
         // v5: the v2 pipeline replaces the §-entry store (entries/fts) and the
         // curate bookkeeping (contradictions) with stage1_outputs + ad_hoc_notes.
@@ -1882,39 +1917,55 @@ function migrateSchema(driver, current) {
             throw err;
         }
     }
-    else if (missingV12Objects(driver).length > 0) {
-        // A v12 store lost an object: repair it under the migration lock that
-        // migrate() took for the caller. The transaction starts after that lock, so
-        // a concurrent healer cannot commit between our probe and our DDL; the set
-        // is recomputed under the lock anyway so a loser reads zero missing and
-        // leaves the winner's derived meta alone.
-        let repaired = [];
-        driver.exec("BEGIN IMMEDIATE");
-        try {
-            repaired = missingV12Objects(driver);
-            if (repaired.length > 0) {
-                clearDerivedV12Meta(driver);
-                driver.exec(V12);
-            }
-            driver.exec("COMMIT");
-        }
-        catch (err) {
-            try {
-                driver.exec("ROLLBACK");
-            }
-            catch {
-                void 0;
-            }
-            throw err;
-        }
-        if (repaired.length > 0) {
-            // Best effort (recordMigrationAudit never throws): the repair already
-            // committed, so a diagnostics failure must not fail the open.
-            recordMigrationAudit(driver, V12_REPAIR_AUDIT_ACTION, `recreated=${repaired.join(",")}, lock=${MIGRATION_LOCK_REL}`);
-        }
-    }
     else {
-        driver.exec(V12);
+        // P2-5: this probe is the authoritative read; migrate()'s pre-filter is
+        // only a cheap pre-check and a concurrent external DROP can land between
+        // the two reads. The repair below is a schema write and must run under the
+        // cross-process migration lock. When this pass does not hold it, raise the
+        // sentinel BEFORE BEGIN so migrateStore can re-run the whole pass under
+        // withMigrationLock (no transaction is open, so the lock is never taken
+        // from inside one). Without this, the lock-free fast path could clear the
+        // derived meta and DDL while another process does the same.
+        migrationTestSeam.beforeV12RepairProbe?.(driver, { lockHeld });
+        if (missingV12Objects(driver).length > 0) {
+            if (!lockHeld) {
+                throw new MigrationNeedsLock();
+            }
+            // A v12 store lost an object: repair it under the migration lock. The
+            // transaction starts after that lock, so a concurrent healer cannot
+            // commit between our probe and our DDL; the set is recomputed under the
+            // lock anyway so a loser reads zero missing and leaves the winner's
+            // derived meta alone.
+            let repaired = [];
+            driver.exec("BEGIN IMMEDIATE");
+            try {
+                repaired = missingV12Objects(driver);
+                if (repaired.length > 0) {
+                    clearDerivedV12Meta(driver);
+                    driver.exec(V12);
+                }
+                driver.exec("COMMIT");
+            }
+            catch (err) {
+                try {
+                    driver.exec("ROLLBACK");
+                }
+                catch {
+                    void 0;
+                }
+                throw err;
+            }
+            if (repaired.length > 0) {
+                // Best effort (recordMigrationAudit never throws): the repair already
+                // committed, so a diagnostics failure must not fail the open. The lock
+                // claim in the detail is truthful by construction: the sentinel above
+                // leaves no lock-free repair path that could mislabel it.
+                recordMigrationAudit(driver, V12_REPAIR_AUDIT_ACTION, `recreated=${repaired.join(",")}, lock=${MIGRATION_LOCK_REL}`);
+            }
+        }
+        else {
+            driver.exec(V12);
+        }
     }
 }
 /** The v12 note provenance/revoke columns, ALTERed onto legacy stores. */

@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { memoryBlocksToken, parseMemoryBlocks } from "../src/core/capacity.js";
-import { Index } from "../src/core/db.js";
+import { Index, migrationTestSeam } from "../src/core/db.js";
 import { ensureLayout, migrationLockPath, migrationSnapshotPath } from "../src/core/paths.js";
 import { ensureSearchIndex } from "../src/core/search-index.js";
 import { openDb, openDbSync } from "../src/core/sqlite.js";
@@ -311,6 +311,52 @@ describe("v11 -> v12 migration", () => {
     expect(existsSync(lockPath)).toBe(true);
     unlinkSync(lockPath);
   }, 30_000);
+
+  test("a v12 self-heal discovered after the lock-free pre-filter re-runs under the migration lock (P2-5)", async () => {
+    const seed = await Index.create(dbPath);
+    seed.close();
+    const lockPath = migrationLockPath(dir);
+    // Simulate a concurrent external DROP landing between migrate()'s lock-free
+    // pre-filter and migrateSchema's authoritative probe. The real window is
+    // microseconds wide and unobservable from a test, so the seam stands in for
+    // the other process: the first (lock-free) pass drops memory_fts, the
+    // re-run must hold the migration lock.
+    const calls: Array<{ lockHeld: boolean; lockExists: boolean }> = [];
+    migrationTestSeam.beforeV12RepairProbe = (driver, context) => {
+      calls.push({ lockHeld: context.lockHeld, lockExists: existsSync(lockPath) });
+      if (!context.lockHeld) {
+        driver.exec("DROP TABLE memory_fts");
+      }
+    };
+    const healed = await Index.create(dbPath).finally(() => {
+      migrationTestSeam.beforeV12RepairProbe = undefined;
+    });
+    try {
+      // Pass 1 saw the store healthy (lock-free pre-filter) and only noticed the
+      // drop at the probe. It must NOT repair there: the sentinel re-runs the
+      // whole pass with lockHeld=true, and the lock file is visibly held during
+      // that pass.
+      expect(calls).toEqual([
+        { lockHeld: false, lockExists: false },
+        { lockHeld: true, lockExists: true },
+      ]);
+      expect(
+        healed.driver.all<{ name: string }>("SELECT name FROM sqlite_master WHERE name = 'memory_fts'"),
+      ).toHaveLength(1);
+      const repairs = healed.auditRecent(20).filter((row) => String(row.action) === "migration.v12_repair");
+      expect(repairs).toHaveLength(1);
+      expect(String(repairs[0]?.detail)).toContain("recreated=memory_fts");
+      // The detail only claims the lock because that repair pass held it.
+      expect(String(repairs[0]?.detail)).toContain("lock=state/migration.lock");
+      // The tripped sentinel is not a failed migration: no failure audit row.
+      expect(healed.auditRecent(20).filter((row) => String(row.action) === "migration.failed")).toHaveLength(0);
+    } finally {
+      healed.close();
+    }
+    // The re-run released the lock and took no rollback image (additive repair).
+    expect(existsSync(lockPath)).toBe(false);
+    expect(snapshotFiles(dir)).toHaveLength(0);
+  });
 
   test("two processes opening a v12 store that lost memory_fts repair it exactly once (R4V-P2)", async () => {
     const seed = await Index.create(dbPath);

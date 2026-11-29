@@ -48,7 +48,7 @@ Harness 层          DeepSeek Harness（唯一宿主；Cordis 生命周期）
                                      #   recovery_pending.json（读面降级标记；恢复安全后清除）
                                      #   history/<origin>-<ts>-<rel>（A8 回退环形，每 rel 5 份；写者 restore/consolidate/purge；.baseline 不是备份）
                                      #   pruned/<stamp>/<rel>（A2 物理删除前的归档副本，至少保留一个保留期）
-                                     #   snap/pre-v12-<stamp>.sqlite（v11→v12 前的整库快照，保留 3 份）＋ migration.lock（v11→v12 快照+DDL 与「已 v12 store 缺对象自愈」的临界区；健康 v12 打开既不加锁、也不会仅为加锁创建 state/）
+                                     #   snap/pre-v12-<stamp>.sqlite（v11→v12 前的整库快照，保留 3 份）＋ migration.lock（v11→v12 快照+DDL 与「已 v12 store 缺对象自愈」的临界区；健康 v12 打开既不加锁、也不会仅为加锁创建 state/；锁外缺对象预筛只是快路——第二次探测发现缺对象即整轮改持锁重跑，不存在无锁修复窗口）
                                      #   security/ledger-<yyyy-mm>.jsonl（G4 安全动作哈希链，只增不改；+ .append.lock）＋ security-head.json（head 检查点：最新 seq/hash/count + updatedAt；0600、原子写）
 ```
 
@@ -82,7 +82,7 @@ src/
 │   ├── artifacts.ts    rollout key → stable artifact id/filename
 │   ├── channel.ts      LlmChannel 契约（宿主 ctx.llm 注入的模型通道；引擎不直连任何 provider；
 │   │                   assistant 轮的 native/opaque 回放字段承载宿主 replayState，core 只原样搬运）
-│   ├── db.ts           stage1_outputs / ad_hoc_notes / sessions / audit / extraction_jobs / consolidation_leases / prune_outbox / prune_ledger / meta / memory_blocks / memory_block_sources / memory_fts（schema v12 + 迁移/快照/锁 + v12 缺对象自愈）
+│   ├── db.ts           stage1_outputs / ad_hoc_notes / sessions / audit / extraction_jobs / consolidation_leases / prune_outbox / prune_ledger / meta / memory_blocks / memory_block_sources / memory_fts（schema v12 + 迁移/快照/锁 + v12 缺对象自愈；未持锁的第二次探测发现缺对象 → 整轮持锁重跑）
 │   ├── events.ts       事件模型（host/event 校验，不变）
 │   ├── extract.ts      Phase 1 抽取（EvidenceSnapshot/队列 → Stage1Output；save_extraction/skip_extraction 原生工具回合 + 校验/脱敏）
 │   ├── ids.ts          UUIDv4 id（newEntryId / derivedEntryId）

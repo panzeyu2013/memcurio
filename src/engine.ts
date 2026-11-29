@@ -259,6 +259,34 @@ const BACKFILL_ID_CHUNK = 500;
 // listing keeps a burst of tool events (or one event with many operands) to a
 // single walk without letting the index drift stale for long.
 const WORKSPACE_LIST_TTL_MS = 5_000;
+/** P2-3: a static-context build that THROWS (a read-only/unopenable store, a
+ *  directory where memory_summary.md belongs) is retried on every pre-step
+ *  until the window closes. The host warn is already de-duplicated (R2-P5), but
+ *  the store itself kept no evidence: audit ONE bounded row per cooldown so the
+ *  audit tail can explain why a step injected no memory. The row is
+ *  best-effort — the store that causes the degradation is often exactly the one
+ *  that cannot record it (the host warn stays the channel there). */
+const STATIC_CONTEXT_DEGRADED_ACTION = "adapter.static_context_degraded";
+const STATIC_CONTEXT_DEGRADED_META_KEY = "static_context_degraded_at";
+const STATIC_CONTEXT_DEGRADED_COOLDOWN_MS = 60 * 60 * 1000;
+
+/** Sanitized class of a static-context build failure. The audit detail is
+ *  operator evidence and may be scanned by support tooling, so it must never
+ *  carry a path (fs errors embed the store root) or a raw driver message: keep
+ *  the errno/SQLite code or the error class name only (same rule as the API
+ *  degraded reasons). */
+function staticContextFailureCategory(error: unknown): string {
+  const candidate = error as { code?: unknown; name?: unknown } | null;
+  const code = typeof candidate?.code === "string" ? candidate.code : "";
+  if (/^E[A-Z0-9]{1,20}$/.test(code) || /^SQLITE_[A-Z0-9_]{1,40}$/.test(code)) {
+    return code;
+  }
+  const name = typeof candidate?.name === "string" ? candidate.name : "";
+  if (name !== "" && name !== "Error" && /^[A-Za-z][A-Za-z0-9_]{1,40}$/.test(name)) {
+    return name;
+  }
+  return "unclassified static-context error";
+}
 
 export interface AdapterOptions {
   log?: AdapterLog;
@@ -2154,20 +2182,66 @@ export class MemcurioAdapter {
     const budget = budgetTokens ?? this.#injectionBudget();
     // The guide is a system-prompt section since v1.9; this message carries the
     // summary only, and an empty store injects nothing at all.
-    const context = renderStaticContext(root, budget);
+    let context: string;
+    try {
+      context = renderStaticContext(root, budget);
+    } catch (err) {
+      // P2-3: the read half degraded (unreadable summary, broken recovery
+      // state, unopenable store). Record one bounded audit per cooldown, then
+      // rethrow: the plugin owns the host-facing warn and its de-duplication
+      // (R2-P5), and injection must never fail the model step.
+      await this.recordStaticContextDegraded("read", err);
+      throw err;
+    }
     // Audit only a real injection: with the guide prompt-side (v1.9) an empty
     // store legitimately injects nothing, and the pre-step retries the read
     // until the window has a snapshot to latch — a "skipped" audit row per
     // attempt would just be noise.
     if (context !== "") {
-      const idx = await Index.create(indexDb(root));
       try {
-        idx.audit("adapter.static_context", workdir, "injected");
-      } finally {
-        idx.close();
+        const idx = await Index.create(indexDb(root));
+        try {
+          idx.audit("adapter.static_context", workdir, "injected");
+        } finally {
+          idx.close();
+        }
+      } catch (err) {
+        // P2-3: the READ worked but the store cannot be written/opened for the
+        // injection audit. That is the same degraded injection the host warn
+        // reports, so record it (best effort; on a read-only store this write
+        // fails too and is swallowed) and rethrow for the warn path.
+        await this.recordStaticContextDegraded("audit", err);
+        throw err;
       }
     }
     return context;
+  }
+
+  /** P2-3: write ONE bounded audit row naming the degraded static-context
+   *  phase and a sanitized failure category, at most once per cooldown. Never
+   *  throws: the read-only store that caused the degradation is also the store
+   *  that cannot record it. */
+  private async recordStaticContextDegraded(phase: "read" | "audit", error: unknown): Promise<void> {
+    try {
+      const idx = await Index.create(indexDb(this.root));
+      try {
+        const now = Date.now();
+        const previous = Number.parseInt(idx.metaGet(STATIC_CONTEXT_DEGRADED_META_KEY) ?? "", 10);
+        if (Number.isFinite(previous) && now - previous < STATIC_CONTEXT_DEGRADED_COOLDOWN_MS) {
+          return;
+        }
+        idx.metaSet(STATIC_CONTEXT_DEGRADED_META_KEY, String(now));
+        idx.audit(
+          STATIC_CONTEXT_DEGRADED_ACTION,
+          "-",
+          `phase=${phase}, category=${staticContextFailureCategory(error)}`,
+        );
+      } finally {
+        idx.close();
+      }
+    } catch {
+      // Diagnostics only (see the method contract): never mask the real error.
+    }
   }
 
   /** Reserved engine API (v2.1): the plugin no longer injects per-turn hits;
