@@ -830,7 +830,7 @@
     }
   },
   "source": {
-    "gitHead": "7435ca5bba99a029937d6759bb03dce30e99d84c",
+    "gitHead": "efae8b2a6174d8f183f64e70aa985c27be425aa6",
     "dirtyPaths": 0,
     "note": "clean worktree for src/scripts/client"
   }

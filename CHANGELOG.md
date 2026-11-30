@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.17] - 2026-11-30
+
+A follow-up hardening pass for the 0.0.16 review residues: oversized-file operations, derived-index rule provenance, ledger lock/evidence, eval locator fidelity, and immutable release tags. No schema/data migration.
+
+### Changed
+
+- **The compatibility matrix covers rc.4 as well.** CI and the release gate now boot `0.2.2-rc.3`, `0.2.2-rc.4`, `0.2.2-rc.5` and `0.2.3-alpha.2`; the rc.4 republish is no longer an untested "can install" claim.
+- **Operator snapshots use a separate 64 MiB bound.** The model-facing 1 MiB read/write policy is unchanged; `readWorkspaceTextForSnapshot`/`writeWorkspaceTextForSnapshot` and the generation manifest's optional `maxFileBytes` let a hard purge, consolidation snapshot or operator restore handle a hand-edited >1 MiB `MEMORY.md` without weakening normal readers.
+- **The FTS5 derived index carries its sanitizer rule-set version.** `SEARCH_INDEX_FORMAT` is 2 and `SearchIndexMeta.sanitizer` records `SANITIZER_RULES_VERSION`; an index built under different injection/secret rules is rebuilt on the next `fts5` search instead of serving blocked rows whose body was deliberately emptied. Default `lexical` behavior is unchanged (the index is opt-in).
+
+### Added
+
+- **An operator entry for hard purge.** `bun scripts/memcurio-restore.ts purge --root <store> --rollout-key <host|session> [--export <path>]... --confirm [--actor ops] [--json]` is now the production caller of `purgeRollout`: it requires an existing store with `index.sqlite`, refuses without `--confirm`, mirrors `purge.hard` into the security ledger with counts + self-reported actor (never the purged key), and exits 0/1/2 for success/not-found/usage.
+- **Read-page scan state is explicit.** `readMemory` exposes `scanCapped` when a request starts beyond the 8 MiB lenient scan window and returns an empty truncated page with no `nextLineOffset` (a continuation would loop).
+
+### Fixed
+
+- **A >8 MiB read no longer reports "line offset exceeds file length".** The old bounded scanner treated the scanned prefix as the whole file; a deep offset now returns `content: ""`, `truncated: true`, `scanCapped: true`.
+- **A >1 MiB hand-edited document no longer blocks hard purge, restore or consolidation snapshots.** The shared snapshot module reads/writes under the 64 MiB operator bound and the purge generation records `maxFileBytes` in its manifest, so crash recovery forwards/rolls back the same large target. The ad-hoc instructions file uses the same bounded read before its inline cap.
+- **The security ledger's append lock uses the workspace lock discipline.** Holder tokens are `pid|timestamp`, a dead pid is reclaimed immediately, a live holder is not stolen merely because the lock is 15 s old, and release/stale-reclaim verify the moved file's content/inode/mtime before unlinking (no more path-level unlink races).
+- **A fully unparseable ledger is not listed as an empty one.** `security list` exits 1 when the ledger has zero parseable events and parse errors (while a partially torn/tampered ledger still lists the valid prefix).
+- **`security verify` distinguishes a crash tail from suspected tampering.** A failing verification now carries `tails` (`newline`/`truncated`/`tampered`); a pure truncated tail names `--repair-head --confirm` instead of "treat the evidence as suspect".
+- **Repair evidence no longer duplicates the current claim.** `security.repaired` detail's `prev=` is the checkpoint before the repair (on-disk head), not the ledger's `actual=`; `prev`/`expected`/`actual` are no longer conflated.
+- **The eval retrieval harness credits gold labels through duplicate-line locators.** `rankedHits` checks every production `locators` entry (primary first), so a legitimately duplicated boilerplate line with a labelled locator is no longer graded 0 while its unlabelled twin counts as current.
+- **CLI read/operator commands refuse a missing store root.** `conflicts list|resolve`, `notes list|revoke|compact` join `security` and `purge` in exiting 2/1 for a bad `--root` instead of printing an empty result.
+- **Dead/test-only surfaces are explicit.** The unused strict `workspace.snapshotWorkspace` helper is removed; `clearRecoveryConflict` is marked `@internal` in core (it stays out of `api.ts`) and the contract/todo no longer present it as an operator surface.
+- **Release tags are immutable at the repository level.** A `refs/tags/v*` ruleset denies update/deletion, so a failed tag run must be fixed forward with a new patch version; the provenance/green-CI gate now reads the remote annotated tag via the API because `actions/checkout` materializes a peeled local ref.
+
+### Upgrade notes
+
+- **No data migration.** v12 stores stay v12; a v11 store still takes the pre-v12 snapshot on first open.
+- **One FTS index rebuild on the first opt-in `fts5` search** after this upgrade (format 2 / sanitizer version 1). `lexical` deployments pay nothing and see identical search behavior.
+- **A pushed `v*` tag can no longer be moved or deleted.** If a tag-triggered gate fails, publish a new patch version (the release workflow's tag provenance/green-CI gate expects an annotated tag at the commit).
+
 ## [0.0.16] - 2026-11-29
 
 A release-gate and correctness hardening pass after the 0.0.15 post-release review. No memory data migration; the install surface (peers, tarball layout) is unchanged.
