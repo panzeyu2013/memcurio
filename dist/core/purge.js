@@ -7,30 +7,8 @@ import { ConsolidationContentionError, generationApplyFence, generationRecoveryO
 import { listMigrationSnapshots, removeMigrationSnapshots } from "./paths.js";
 import { recordSecurityEvent } from "./security-ledger.js";
 import { atomicWrite } from "./transaction.js";
-import { diffWorkspace, listWorkspaceFiles, loadBaseline, readWorkspaceText } from "./workspace.js";
-function snapshotWorkspace(root) {
-    const present = new Set(listWorkspaceFiles(root));
-    const rels = new Set([...present, "MEMORY.md", "memory_summary.md", "raw_memories.md"]);
-    return Object.fromEntries([...rels].sort().map((rel) => [rel, {
-            present: present.has(rel),
-            content: present.has(rel) ? readWorkspaceText(root, rel) : "",
-        }]));
-}
-function snapshotBaseline(root) {
-    return Object.fromEntries(Object.entries(loadBaseline(root)).map(([rel, content]) => [rel, { present: true, content }]));
-}
-function baselineAfterWorkspace(workspace) {
-    const baseline = {};
-    for (const rel of ["MEMORY.md", "memory_summary.md", "raw_memories.md"]) {
-        baseline[rel] = { present: true, content: workspace[rel]?.content ?? "" };
-    }
-    for (const [rel, snapshot] of Object.entries(workspace)) {
-        if (rel.startsWith("rollout_summaries/") && snapshot.present) {
-            baseline[rel] = { present: true, content: snapshot.content };
-        }
-    }
-    return baseline;
-}
+import { MAX_SNAPSHOT_FILE_BYTES, diffWorkspace } from "./workspace.js";
+import { baselineAfterWorkspace, snapshotBaseline, snapshotWorkspace } from "./file-snapshot.js";
 function rawContainsManagedRow(raw, row) {
     const body = row.rawMemory.trim();
     if (!body) {
@@ -88,9 +66,9 @@ export function scrubExportFile(path, rolloutKey) {
 export async function purgeRollout(root, rolloutKey, exportPaths = [], 
 /** Live injection budget (the reader's number), so the non-growth check and
  *  the index rendering agree with what will actually be injected. Optional:
- *  this entry has no production caller yet, so it defaults to the config
- *  default. */
-injectBudgetTokens) {
+ *  the operator CLI uses the config default. */
+injectBudgetTokens, options = {}) {
+    const actor = options.actor?.trim() ? options.actor.trim() : "operator";
     return withWorkspaceWriteLease(root, async (idx, renew, owner) => {
         let generationId;
         // A crash-interrupted generation must be recovered before a purge can
@@ -204,7 +182,11 @@ injectBudgetTokens) {
             // Count the pre-v12 rollback images before the transaction; they are
             // removed after COMMIT (a hard purge retires them, security R4S P1).
             const snapshotPaths = listMigrationSnapshots(root);
-            const generation = prepareGeneration(root, randomUUID().replaceAll("-", ""), beforeWorkspace, afterWorkspace, beforeBaseline, baselineAfterWorkspace(afterWorkspace), generationScope(idx, owner));
+            const generation = prepareGeneration(root, randomUUID().replaceAll("-", ""), beforeWorkspace, afterWorkspace, beforeBaseline, baselineAfterWorkspace(afterWorkspace), generationScope(idx, owner), 
+            // A hard purge is an operator snapshot: a hand-edited >1 MiB managed
+            // document must be purgeable, so this generation writes under the
+            // snapshot bound (recovery reads the same bound from the manifest).
+            { maxFileBytes: MAX_SNAPSHOT_FILE_BYTES });
             generationId = generation.id;
             try {
                 renew();
@@ -240,7 +222,7 @@ injectBudgetTokens) {
                     idx.metaSet("consolidation_generation", generation.id);
                     idx.metaSet("consolidation_generation_seq", String(generation.seq));
                     // Record the operation without re-introducing any purged identifier.
-                    idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}; history=${String(historyEntries.length)}; derived_fts=${derivedFtsRows}; derived_sources=${derivedBlockSources}; snapshots=${String(snapshotPaths.length)}`);
+                    idx.audit("purge.hard", "-", `exports=${exportRecords}; jobs=${extractionJobs}; sessions=${sessionRows}; audit=${auditRows}; skills=${skillsRemoved}; history=${String(historyEntries.length)}; derived_fts=${derivedFtsRows}; derived_sources=${derivedBlockSources}; snapshots=${String(snapshotPaths.length)}; actor=${actor}`);
                 });
                 const committed = markGenerationCommitted(root, generation);
                 discardGeneration(root, committed.id);
@@ -259,7 +241,7 @@ injectBudgetTokens) {
                 recordSecurityEvent(root, {
                     action: "purge.hard",
                     ns: "-",
-                    detail: `exports=${String(exportRecords)}; jobs=${String(extractionJobs)}; sessions=${String(sessionRows)}; audit=${String(auditRows)}; skills=${String(skillsRemoved)}; history=${String(historyEntries.length)}; derived_fts=${String(derivedFtsRows)}; derived_sources=${String(derivedBlockSources)}; snapshots=${String(snapshotsRemoved)}`,
+                    detail: `exports=${String(exportRecords)}; jobs=${String(extractionJobs)}; sessions=${String(sessionRows)}; audit=${String(auditRows)}; skills=${String(skillsRemoved)}; history=${String(historyEntries.length)}; derived_fts=${String(derivedFtsRows)}; derived_sources=${String(derivedBlockSources)}; snapshots=${String(snapshotsRemoved)}; actor=${actor}`,
                 });
                 return {
                     rolloutKey,

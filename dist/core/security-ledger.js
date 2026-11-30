@@ -33,8 +33,10 @@
  * - Files are created 0600 inside a 0700 directory, one append per event with
  *   O_APPEND + fsync. A per-ledger lock file serializes read-head/append across
  *   processes (the append is a read-compute-write, so O_APPEND alone is not
- *   enough); a stale lock (crashed writer) is reclaimed after
- *   {@link SECURITY_LEDGER_LOCK_STALE_MS}.
+ *   enough). The lock uses the workspace file-lock discipline: the holder token
+ *   is `pid|timestamp`, a dead pid is reclaimed immediately, a live holder is
+ *   never stolen merely because the lock is 15s old, and both release and stale
+ *   reclaim verify the moved file's content/inode/mtime before unlinking it.
  * - A crash between the write and its trailing newline leaves a tail without
  *   one. Under the append lock that tail is CLASSIFIED before a byte is
  *   written: a line that is a complete, chain-consistent event whose only
@@ -60,11 +62,11 @@
  * `undefined` when the event could not be persisted; callers keep going.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, fchmodSync, fsyncSync, ftruncateSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeSync, } from "node:fs";
+import { chmodSync, closeSync, fchmodSync, fsyncSync, ftruncateSync, openSync, readdirSync, readFileSync, readSync, statSync, writeSync, } from "node:fs";
 import { join, resolve } from "node:path";
 import { assertStatePath, ensureStateDir } from "./paths.js";
 import { redactSecrets } from "./sanitize.js";
-import { atomicWrite } from "./transaction.js";
+import { atomicWrite, isStaleLock, lockSnapshot, reclaimStaleLock, tryCreateLock } from "./transaction.js";
 /** Store-relative directory holding the ledger files (0700). */
 export const SECURITY_LEDGER_DIR = "state/security";
 export const SECURITY_LEDGER_VERSION = 1;
@@ -80,8 +82,6 @@ export const SECURITY_LEDGER_MAX_NS_CHARS = 200;
 export const SECURITY_LEDGER_MAX_DETAIL_CHARS = 600;
 /** Ledger files are `ledger-<yyyy-mm>.jsonl` (UTC event month). */
 export const SECURITY_LEDGER_FILE_RE = /^ledger-\d{4}-\d{2}\.jsonl$/;
-/** A lock younger than this is a live writer; older is a crashed one. */
-export const SECURITY_LEDGER_LOCK_STALE_MS = 15_000;
 const LOCK_NAME = ".append.lock";
 const LOCK_TIMEOUT_MS = 5_000;
 const LOCK_RETRY_MS = 10;
@@ -565,7 +565,7 @@ function headRepairDetail(comparison, actor) {
     // A head-invalid repair replaces the corrupt file, so keep its parse/fence
     // error as evidence too (a head-missing repair has none).
     const error = comparison.error === undefined ? "" : `; error=${comparison.error}`;
-    return `reason=${reason}; prev=${claim(comparison.actual)}; expected=${claim(comparison.expected)}; actual=${claim(comparison.actual)}${error}; head re-baselined from the ledger files; actor=${actor}`
+    return `reason=${reason}; prev=${claim(comparison.expected)}; expected=${claim(comparison.expected)}; actual=${claim(comparison.actual)}${error}; head re-baselined from the ledger files; actor=${actor}`
         .slice(0, SECURITY_LEDGER_MAX_DETAIL_CHARS);
 }
 /** True when the file's last byte is not "\n": a crash landed between the
@@ -668,37 +668,32 @@ function sleepSync(ms) {
         }
     }
 }
-/** Serialize read-head + append across processes. Returns the lock path or
- *  null when the lock cannot be taken (the event is then dropped, never
+/** Serialize read-head + append across processes. Returns the lock or null when
+ *  it cannot be taken within the budget (the event is then dropped, never
  *  appended out of chain order). */
 function acquireLedgerLock(dir) {
     const lock = join(dir, LOCK_NAME);
+    const holder = `${process.pid}|${Date.now()}`;
     const deadline = Date.now() + LOCK_TIMEOUT_MS;
     for (;;) {
+        let created = false;
         try {
-            const fd = openSync(lock, "wx", 0o600);
-            try {
-                writeSync(fd, String(process.pid));
-                fsyncSync(fd);
-            }
-            finally {
-                closeSync(fd);
-            }
-            return lock;
-        }
-        catch (err) {
-            if (err.code !== "EEXIST") {
-                return null;
-            }
-        }
-        try {
-            if (Date.now() - lstatSync(lock).mtimeMs > SECURITY_LEDGER_LOCK_STALE_MS) {
-                unlinkSync(lock);
-                continue;
-            }
+            created = tryCreateLock(lock, holder);
         }
         catch {
-            // Lock vanished between open and lstat: retry immediately.
+            return null;
+        }
+        if (created) {
+            return { path: lock, holder };
+        }
+        // Snapshot first, then judge: the reclaim uses the same snapshot to check
+        // that the file it moves aside is still the one judged stale.
+        const snapshot = lockSnapshot(lock);
+        if (snapshot === null) {
+            continue; // holder released between EEXIST and the read
+        }
+        if (isStaleLock(lock)) {
+            reclaimStaleLock(lock, snapshot);
             continue;
         }
         if (Date.now() >= deadline) {
@@ -711,12 +706,17 @@ function releaseLedgerLock(lock) {
     if (lock === null) {
         return;
     }
-    try {
-        unlinkSync(lock);
+    const current = lockSnapshot(lock.path);
+    if (current === null) {
+        return; // already reclaimed/released
     }
-    catch {
-        // Already gone (stale reclaim) — nothing to release.
+    if (current.raw !== lock.holder) {
+        // A contender reclaimed our lock as stale and created its own at the same
+        // path; blindly unlinking would break its mutual exclusion.
+        console.warn(`[memcurio] security ledger lock ${lock.path} changed hands before release; leaving it in place`);
+        return;
     }
+    reclaimStaleLock(lock.path, current);
 }
 // ------------------------------------------------------------------- writer
 function prepareLedgerDir(root) {
@@ -1289,17 +1289,22 @@ export function listSecurityEvents(root, options = {}) {
         : 200;
     return selected.slice(Math.max(0, selected.length - limit)).reverse();
 }
-/** Human-readable reason the ledger may not be fully READ, or null when every
- *  monthly file is readable. Unparseable lines are tamper evidence that readers
- *  may skip and are NOT a read error; an unreadable directory or monthly file is,
- *  because `listSecurityEvents` would otherwise return an empty/partial list
- *  indistinguishable from a never-written ledger (operator CLI guard, R5 P2-2). */
+/** Human-readable reason the ledger may not be fully READ, or null when the
+ *  monthly files are readable and at least one event parses. A partially
+ *  unparseable ledger (a torn/tampered tail) is tamper evidence readers may
+ *  skip and is NOT a read error; an unreadable directory/file OR a ledger with
+ *  ZERO parseable events is, because `listSecurityEvents` would otherwise
+ *  print "no events" for a replaced/garbage ledger that is indistinguishable
+ *  from a never-written one (operator CLI guard, R5 P2-2 / r16 P2-1). */
 export function securityLedgerReadError(root) {
     const read = readAllEvents(root);
-    if (!read.unreadable) {
-        return null;
+    if (read.unreadable) {
+        return read.errors[0] ?? "security ledger is unreadable";
     }
-    return read.errors[0] ?? "security ledger is unreadable";
+    if (read.events.length === 0 && read.errors.length > 0) {
+        return `security ledger has no parseable events (${read.errors[0]})`;
+    }
+    return null;
 }
 function newChainWalk() {
     return { expectedSeq: 1, prevHash: SECURITY_LEDGER_GENESIS, count: 0, last: null, hashAtCheckpointSeq: null };
@@ -1367,12 +1372,29 @@ export function verifySecurityLedger(root) {
         hash: walk.last?.hash ?? SECURITY_LEDGER_GENESIS,
         count: walk.count,
     };
+    // Only a failing verification pays for the second scan that classifies
+    // unterminated tails; the classification is read-only and shares the append
+    // path's rules. A complete-but-invalid tail remains "tampered" (not a crash
+    // artifact) and is reported as such.
+    let tails;
+    if (errors.length > 0) {
+        const scanned = readAllEvents(root);
+        if (scanned.tails.length > 0) {
+            tails = scanned.tails.map((tail) => ({
+                ns: tail.file.name,
+                action: tail.action,
+                droppedBytes: tail.droppedBytes,
+                ...(tail.reason === undefined ? {} : { reason: tail.reason }),
+            }));
+        }
+    }
     return {
         ok: errors.length === 0,
         count: walk.count,
         files,
         last: walk.last,
         errors,
+        ...(tails === undefined ? {} : { tails }),
         checkpoint: compareHeadCheckpoint(headCheckpoint, actual, walk.hashAtCheckpointSeq),
     };
 }

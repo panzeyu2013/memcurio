@@ -52,6 +52,12 @@ export interface MemoryReadResult {
   /** Crash recovery is pending and `content` is a degradation placeholder, not
    *  file content. Usage telemetry must not count this read either. */
   degraded?: boolean;
+  /** The file is larger than the lenient scan budget (8 MiB) and the requested
+   *  window starts past the scanned prefix: `content` is empty and
+   *  `truncated` is true. This is NOT "line offset exceeds file length" — the
+   *  line may exist beyond the scan window — so callers can distinguish a
+   *  genuinely short file from a bounded scan. */
+  scanCapped?: boolean;
 }
 
 /** Resolve a workspace-relative memory path the codex way: no parent/root
@@ -198,6 +204,7 @@ export async function readMemory(
   const start = Math.max(1, opts.lineOffset ?? 1);
   let content: string;
   let truncated: boolean;
+  let scanCapped = false;
   if (meta.size > MAX_WORKSPACE_FILE_BYTES) {
     // A6: a hand-edited >1 MiB file must not wedge the read face. Stream a
     // bounded line window out of it (the same line semantics as the small-file
@@ -206,9 +213,14 @@ export async function readMemory(
       startLine: start,
       ...(opts.maxLines === undefined ? {} : { maxLines: opts.maxLines }),
     });
-    if (window.totalLines > 0 && start > window.totalLines) {
+    scanCapped = window.scanCapped;
+    if (!window.scanCapped && window.totalLines > 0 && start > window.totalLines) {
+      // The scan reached EOF: the file really is shorter than the offset.
       throw new Error(`line offset ${start} exceeds file length`);
     }
+    // A capped scan cannot prove the line does not exist beyond the 8 MiB
+    // prefix. Return an empty, explicitly truncated window instead of
+    // misreporting the file length (review r16 P2-1).
     content = window.lines.join("\n");
     truncated = window.truncated;
   } else {
@@ -241,9 +253,11 @@ export async function readMemory(
     truncated = true;
   }
   let nextLineOffset: number | undefined;
-  if (truncated) {
+  if (truncated && !scanCapped) {
     // Whole lines consumed so far; a partial first line re-reads the same
-    // offset because the remainder of that line was never returned.
+    // offset because the remainder of that line was never returned. A
+    // scan-capped page has NO continuation: a caller that retried the same
+    // offset would loop forever (the scan budget would be hit again).
     nextLineOffset = fitted.length > 0 ? start + fitted.length : start;
   }
   if (fitted.length === 0 && contentLines.length > 0 && maxTokens > 0) {
@@ -311,5 +325,6 @@ export async function readMemory(
     content: redactSecrets(content).text,
     truncated,
     ...(nextLineOffset === undefined ? {} : { nextLineOffset }),
+    ...(scanCapped ? { scanCapped: true } : {}),
   };
 }

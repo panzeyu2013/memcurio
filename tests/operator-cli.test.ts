@@ -94,6 +94,99 @@ async function runCli(args: string[]): Promise<CliRun> {
   return { code, stdout, stderr };
 }
 
+
+describe("security list guard (fully unparseable ledger)", () => {
+  test("a garbage ledger is not reported as an empty healthy ledger", async () => {
+    const dir = join(root, "state", "security");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, "ledger-2026-11.jsonl"), "not json\nalso not an event\n");
+    const human = await runCli(["security", "list", "--root", root]);
+    expect(human.code).toBe(1);
+    expect(human.stderr).toContain("no parseable events");
+    const json = await runCli(["security", "list", "--root", root, "--json"]);
+    expect(json.code).toBe(1);
+  });
+
+  test("conflicts/notes list refuse a missing root instead of reporting an empty store", async () => {
+    const missing = join(root, "nope");
+    const conflicts = await runCli(["conflicts", "list", "--root", missing]);
+    expect(conflicts.code).toBe(2);
+    expect(conflicts.stderr).toContain("does not exist");
+    const notes = await runCli(["notes", "list", "--root", missing]);
+    expect(notes.code).toBe(2);
+    expect(notes.stderr).toContain("does not exist");
+  });
+});
+
+describe("purge CLI (hard purge operator entry)", () => {
+  async function stageRow(key = "codex|s1"): Promise<void> {
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.stageUpsert({
+        rolloutKey: key,
+        rawMemory: "raw fact",
+        rolloutSummary: "# recap",
+        rolloutSlug: "s1",
+        sourceUpdatedAt: new Date().toISOString(),
+      });
+    } finally {
+      idx.close();
+    }
+  }
+
+  test("requires --rollout-key and --confirm; a bad root is refused", async () => {
+    const noKey = await runCli(["purge", "--root", root, "--confirm"]);
+    expect(noKey.code).toBe(2);
+    expect(noKey.stderr).toContain("--rollout-key is required");
+    // ensureLayout created the directory but no index.sqlite yet.
+    const noIndex = await runCli(["purge", "--root", root, "--rollout-key", "codex|s1", "--confirm"]);
+    expect(noIndex.code).toBe(1);
+    expect(noIndex.stderr).toContain("no index.sqlite");
+    const missingRoot = await runCli(["purge", "--root", join(root, "nope"), "--rollout-key", "codex|s1", "--confirm"]);
+    expect(missingRoot.code).toBe(2);
+  });
+
+  test("purges a staged rollout and mirrors purge.hard into the ledger", async () => {
+    await stageRow();
+    const result = await runCli(["purge", "--root", root, "--rollout-key", "codex|s1", "--confirm"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("hard purge codex|s1");
+    const idx = await Index.create(indexDb(root));
+    try {
+      expect(idx.stageGet("codex|s1")).toBeUndefined();
+    } finally {
+      idx.close();
+    }
+    const events = listSecurityEvents(root, { action: "purge.hard" });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.detail).toContain("actor=operator");
+    expect(events[0]?.detail).not.toContain("codex|s1");
+  });
+
+  test("an unknown key exits 1 without a stage row", async () => {
+    await stageRow();
+    const result = await runCli(["purge", "--root", root, "--rollout-key", "codex|missing", "--confirm"]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("no stage-1 row");
+  });
+
+  test("--export refuses a malformed JSONL before changing the store", async () => {
+    await stageRow();
+    const exportPath = join(root, "backup.jsonl");
+    writeFileSync(exportPath, "{not json}\n");
+    const result = await runCli([
+      "purge", "--root", root, "--rollout-key", "codex|s1", "--confirm", "--export", exportPath,
+    ]);
+    expect(result.code).toBe(1);
+    const idx = await Index.create(indexDb(root));
+    try {
+      expect(idx.stageGet("codex|s1")).toBeDefined();
+    } finally {
+      idx.close();
+    }
+  });
+});
+
 describe("api recovery surface (R3-S4)", () => {
   test("the clear-only convergence helper is no longer exported", () => {
     // The removed helper deleted a parked bundle without rolling either side
@@ -843,6 +936,14 @@ describe("memcurio-restore security CLI (G4 head checkpoint)", () => {
     const file = join(securityDir(), ledgerFiles()[0] as string);
     const torn = '{"v":1,"seq":3,"at":"2026-01-01T00:00:00.000Z","action":"restore.refused","prevHash":"0';
     writeFileSync(file, readFileSync(file, "utf8") + torn);
+
+    // A crash-tailed ledger is NOT "suspect tampering": verify classifies the
+    // incomplete tail and names the one recovery command.
+    const tornVerify = await runCli(["security", "verify", "--root", root]);
+    expect(tornVerify.code).toBe(1);
+    expect(tornVerify.stdout).toContain("incomplete ledger tail");
+    expect(tornVerify.stdout).not.toContain("treat the evidence as suspect");
+    expect(tornVerify.stdout).toContain("--repair-head --confirm");
 
     // The human face exits 0 and reports an APPLIED repair, never "nothing to
     // do": the crash artifact was truncated, anchored and the head followed it.

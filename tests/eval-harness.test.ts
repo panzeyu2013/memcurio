@@ -4,6 +4,7 @@ import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { createTempRoots } from "./support/temp.js";
+import { rankedHits, type GoldHit } from "../scripts/eval-retrieval.js";
 
 const repoRoot = join(import.meta.dir, "..");
 const harnessScript = join(repoRoot, "scripts", "eval-retrieval.ts");
@@ -288,6 +289,31 @@ describe("eval-retrieval harness", () => {
     expect(document.runner).toEqual({ name: "memcurio-eval-retrieval", version: 1, topK: 5 });
     expect(Object.keys(asRecord(document.units, "units"))).toHaveLength(5);
     expect(Object.keys(asRecord(document.metrics, "metrics")).length).toBeGreaterThan(0);
+  });
+
+  test("rankedHits credits a gold label found through a duplicate-line locator", () => {
+    const labels = new Map<string, GoldHit>([
+      [
+        "rollout_summaries/b.md:3",
+        { rel: "rollout_summaries/b.md", line: 3, anchor: "x", grade: 2, status: "pinned" },
+      ],
+    ]);
+    const [hit] = rankedHits(
+      [
+        {
+          rel: "MEMORY.md",
+          line: 9,
+          locators: [
+            { rel: "MEMORY.md", line: 9 },
+            { rel: "rollout_summaries/b.md", line: 3 },
+          ],
+        },
+      ],
+      labels,
+    );
+    expect(hit).toMatchObject({ rel: "MEMORY.md", line: 9, grade: 2, status: "pinned" });
+    // Without the locator the same primary location stays unlabelled.
+    expect(rankedHits([{ rel: "MEMORY.md", line: 9 }], labels)[0]?.grade).toBe(0);
   });
 
   test("the committed v2 baselines were blessed on a clean src/scripts/client tree", () => {

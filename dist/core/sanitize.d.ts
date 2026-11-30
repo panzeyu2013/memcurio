@@ -1,3 +1,10 @@
+/** Version of the injection/secret RULE SET below. Bump it whenever
+ *  `sanitizeForInjection`/`scanInjection`/`redactSecrets` change in a way that
+ *  makes a previously storable line safe or unsafe: the FTS index persists a
+ *  blocked line's grams with an empty body, so a rule that only narrows can
+ *  never revive it without a rebuild. The search index compares this constant
+ *  with its meta; a bump forces exactly that rebuild. */
+export declare const SANITIZER_RULES_VERSION = 1;
 export interface SanitizeResult {
     text: string;
     redacted: boolean;

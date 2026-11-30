@@ -37,6 +37,11 @@ export interface GenerationManifest {
     phase: "prepared" | "committed";
     createdAt: string;
     targets: GenerationTarget[];
+    /** Optional per-generation write bound for an operator snapshot (hard purge
+     *  of a hand-edited >1 MiB document). Absent means the strict 1 MiB
+     *  model-facing policy limit. Recovery reads it from the manifest, so a
+     *  crash-interrupted purge can still forward/roll back a large target. */
+    maxFileBytes?: number;
     /** True for a manifest written by the pre-seq protocol (version 1). Such a
      *  manifest carries no sequence/owner; recovery only forwards it when the
      *  SQLite marker names it and otherwise rolls it back behind the content
@@ -170,7 +175,9 @@ export declare function generationCrashPoint(point: GenerationCrashPoint): void;
  * manifest records the generation sequence it claims and the workspace lease
  * owner that is writing it; until the database publishes the same (id, seq)
  * pair, recovery rolls the files back. */
-export declare function prepareGeneration(root: string, id: string, beforeWorkspace: Record<string, GenerationFileSnapshot>, afterWorkspace: Record<string, GenerationFileSnapshot>, beforeBaseline: Record<string, GenerationFileSnapshot>, afterBaseline: Record<string, GenerationFileSnapshot>, scope: GenerationScope): GenerationManifest;
+export declare function prepareGeneration(root: string, id: string, beforeWorkspace: Record<string, GenerationFileSnapshot>, afterWorkspace: Record<string, GenerationFileSnapshot>, beforeBaseline: Record<string, GenerationFileSnapshot>, afterBaseline: Record<string, GenerationFileSnapshot>, scope: GenerationScope, options?: {
+    maxFileBytes?: number;
+}): GenerationManifest;
 /** Apply one side of a generation. On an injected or real I/O failure the
  * manifest remains in place; recovery deterministically chooses either the old
  * or new side from the SQLite marker. On a hand edit (content conflict) the
@@ -203,6 +210,9 @@ export declare function hasPendingRecovery(root: string): boolean;
  * model tool. Operators resolve a real conflict through
  * {@link resolveConflictBundle}; this raw discard stays for internal cleanup
  * and tests that simulate an already-handled bundle. */
+/** @internal Test/fixture cleanup only: deleting a bundle does NOT roll either
+ *  side back, so this is deliberately absent from the api.ts surface. Operator
+ *  convergence is `conflicts resolve` / `api.integrationResolveConflict`. */
 export declare function clearRecoveryConflict(root: string, id: string): boolean;
 export type ConflictResolution = "rollback-to-before" | "accept-current";
 export interface ConflictResolveResult {

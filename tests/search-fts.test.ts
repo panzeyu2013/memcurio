@@ -41,6 +41,7 @@ import {
   searchIndexQueryPlan,
   searchIndexTermExpression,
 } from "../src/core/search-index.js";
+import { SANITIZER_RULES_VERSION } from "../src/core/sanitize.js";
 import { writeRolloutSummary, writeWorkspaceText } from "../src/core/workspace.js";
 
 let dir: string;
@@ -609,6 +610,22 @@ describe("index format and query-time sanitize (R4F-P2)", () => {
     expect(ensured.rebuilt).toBe(true);
     expect(ensured.meta.format).toBe(SEARCH_INDEX_FORMAT);
     expect((await searchMemory(dir, "format-token", 10, { backend: "fts5" })).hits).toHaveLength(1);
+  });
+
+  test("an index written by an older sanitizer rule set is rebuilt", async () => {
+    writeWorkspaceText(dir, "MEMORY.md", "# Task Group: t\n\n- sanitizer-token fact\n");
+    expect((await searchMemory(dir, "sanitizer-token", 10, { backend: "fts5" })).hits).toHaveLength(1);
+    const built = await withStore((index) => readSearchIndexMeta(index));
+    expect(built?.sanitizer).toBe(SANITIZER_RULES_VERSION);
+    // Same files/format, old rules: a blocked row stored with an empty body
+    // could never become searchable again without this rebuild.
+    await withStore((index) => {
+      index.metaSet(SEARCH_INDEX_META_KEY, JSON.stringify({ ...built, sanitizer: 0 }));
+    });
+    const ensured = await withStore((index) => ensureSearchIndex(dir, { index }));
+    expect(ensured.rebuilt).toBe(true);
+    expect(ensured.meta.sanitizer).toBe(SANITIZER_RULES_VERSION);
+    expect((await searchMemory(dir, "sanitizer-token", 10, { backend: "fts5" })).hits).toHaveLength(1);
   });
 
   test("a stale safe verdict in the index is re-sanitized at query time", async () => {

@@ -58,7 +58,9 @@ import {
   revokeNote,
   verifySecurityLedger,
 } from "../src/api.js";
-import { rootDir } from "../src/core/paths.js";
+import { indexDb, rootDir } from "../src/core/paths.js";
+import { purgeRollout } from "../src/core/purge.js";
+import type { PurgeResult } from "../src/core/purge.js";
 import { recordSecurityEvent, repairSecurityLedgerHead, securityLedgerReadError } from "../src/core/security-ledger.js";
 import type { SecurityLedgerHeadRepairResult } from "../src/core/security-ledger.js";
 import { compactRevokedNotes } from "../src/core/adhoc.js";
@@ -103,14 +105,17 @@ const USAGE = [
   "                     mismatched head from the ledger files (refused when the",
   "                     chain itself is broken; appends security.repaired evidence)",
   "  security list      list recorded security events, newest first",
+  "  purge              hard-delete ONE rollout (stage row, artifact, derived",
+  "                     index/block state, sessions/jobs, audit references and",
+  "                     cited Markdown); requires --rollout-key and --confirm",
   "",
   "options:",
   "  --root <dir>        store root (default: $MEMCURIO_ROOT or ~/.memcurio)",
   "  --rel <file>        MEMORY.md | memory_summary.md (required for plan/apply)",
   "  --source <name>     \"latest\" or a state/history entry name (default: latest)",
   "  --confirm <sha12>   current file sha256 prefix printed by plan (required for apply);",
-  "                      a bare --confirm acknowledges security verify --repair-head",
-  "                      or notes compact (any other command is a usage error)",
+  "                      a bare --confirm acknowledges security verify --repair-head,",
+  "                      notes compact or purge (any other command is a usage error)",
   "  --repair-head       security verify: rebuild state/security-head.json (requires",
   "                      --confirm; exit 1 when the chain is broken, 2 without --confirm)",
   "  --id <value>        conflict bundle id (conflicts resolve) or note id",
@@ -122,6 +127,9 @@ const USAGE = [
   "                      note)",
   "  --limit <n>         security list: events to print (default 200)",
   "  --action <value>    security list: exact action or a \"restore.*\" prefix",
+  "  --rollout-key <key> purge: the stage-1 rollout key (host|session)",
+  "  --export <path>     purge: also scrub this JSONL export (repeatable; a",
+  "                      malformed export refuses the whole purge)",
   "  --resolution <value>",
   "                      rollback-to-before | accept-current (required; the",
   "                      committed SQLite marker decides which one is legal)",
@@ -146,7 +154,8 @@ type CliCommand =
   | "notes.revoke"
   | "notes.compact"
   | "security.verify"
-  | "security.list";
+  | "security.list"
+  | "purge";
 
 interface CliArgs {
   command: CliCommand;
@@ -167,6 +176,10 @@ interface CliArgs {
   limit?: number;
   /** `security list`: exact action, or a prefix when it ends with ".*". */
   action?: string;
+  /** `purge`: the stage-1 rollout key to hard-delete. */
+  rolloutKey?: string;
+  /** `purge`: JSONL exports to scrub in the same run. */
+  exportPaths: string[];
   dryRun: boolean;
   allowDegraded: boolean;
   /** R3-G5: write history bytes that trip the injection scan (fail-closed by
@@ -224,7 +237,7 @@ function parseCommand(positionals: readonly string[]): CliCommand {
     }
     return `${first}.${second}` as CliCommand;
   }
-  if (first === "list" || first === "plan" || first === "apply") {
+  if (first === "list" || first === "plan" || first === "apply" || first === "purge") {
     if (positionals.length > 1) {
       throw new UsageError(`unexpected argument: ${positionals[1] ?? ""}`);
     }
@@ -274,6 +287,8 @@ function parseArgs(argv: string[]): CliArgs {
   let revokedBefore: string | undefined;
   let limit: string | undefined;
   let action: string | undefined;
+  let rolloutKey: string | undefined;
+  const exportPaths: string[] = [];
   let dryRun = false;
   let allowDegraded = false;
   let allowUnsafe = false;
@@ -336,6 +351,14 @@ function parseArgs(argv: string[]): CliArgs {
       action = takeValue(argv, ++index, "--action");
       continue;
     }
+    if (arg === "--rollout-key") {
+      rolloutKey = takeValue(argv, ++index, "--rollout-key");
+      continue;
+    }
+    if (arg === "--export") {
+      exportPaths.push(takeValue(argv, ++index, "--export"));
+      continue;
+    }
     if (arg === "--dry-run") {
       dryRun = true;
       continue;
@@ -371,6 +394,7 @@ function parseArgs(argv: string[]): CliArgs {
     allowUnsafe,
     repairHead,
     json,
+    exportPaths,
   };
   if (rel !== undefined) {
     args.rel = assertRel(rel);
@@ -415,6 +439,14 @@ function parseArgs(argv: string[]): CliArgs {
       // must opt in explicitly, never get it by default.
       throw new UsageError("--confirm is required for notes compact (it permanently deletes revoked note files)");
     }
+  } else if (command === "purge") {
+    if (confirm === undefined) {
+      // A hard purge is irreversible privacy deletion: never infer the opt-in.
+      throw new UsageError("--confirm is required for purge (it permanently deletes evidence)");
+    }
+    if (rolloutKey === undefined) {
+      throw new UsageError("--rollout-key is required for purge");
+    }
   } else if (confirm !== undefined) {
     // --confirm is CAS evidence for apply and the explicit opt-in for the head
     // repair; a read-only command must not accept it silently (C7 P2).
@@ -443,6 +475,18 @@ function parseArgs(argv: string[]): CliArgs {
       throw new UsageError("--action is only valid for security list");
     }
     args.action = action;
+  }
+  if (rolloutKey !== undefined) {
+    if (command !== "purge") {
+      throw new UsageError("--rollout-key is only valid for purge");
+    }
+    args.rolloutKey = rolloutKey;
+  }
+  if (exportPaths.length > 0) {
+    if (command !== "purge") {
+      throw new UsageError("--export is only valid for purge");
+    }
+    args.exportPaths = exportPaths;
   }
   if (revokedBefore !== undefined) {
     if (command !== "notes.compact") {
@@ -495,6 +539,29 @@ function checkSecurityStoreRoot(root: string): { ok: true } | { ok: false; exitC
     }
     return { ok: false, exitCode: 1, message: `store root is unreadable: ${root} (${code ?? String(err)})` };
   }
+}
+
+/** A hard purge must never run against a typo root: the plugin gate would
+ *  create an empty store and report "nothing to purge" as if it were a healthy
+ *  no-op. Require the store directory and its SQLite index to exist. */
+function checkPurgeStoreRoot(root: string): { ok: true } | { ok: false; exitCode: 1 | 2; message: string } {
+  const base = checkSecurityStoreRoot(root);
+  if (!base.ok) {
+    return base;
+  }
+  try {
+    const stat = statSync(indexDb(root));
+    if (!stat.isFile()) {
+      return { ok: false, exitCode: 1, message: `store index is not a regular file: ${indexDb(root)}` };
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      return { ok: false, exitCode: 1, message: `store has no index.sqlite: ${root}` };
+    }
+    return { ok: false, exitCode: 1, message: `store index is unreadable: ${indexDb(root)} (${code ?? String(err)})` };
+  }
+  return { ok: true };
 }
 
 function shortHash(hash: string): string {
@@ -687,6 +754,17 @@ function printSecurityEvents(events: readonly SecurityEvent[]): void {
 /** Human-readable `security verify`: the chain result and the head checkpoint
  *  (the only way a deleted month file / trimmed tail is visible), plus the one
  *  action that resolves the recoverable states. */
+function printPurge(result: PurgeResult): void {
+  console.log(`hard purge ${result.rolloutKey} (artifact ${result.artifactFilename})`);
+  console.log(`  exports     ${String(result.exportRecords)} record(s) scrubbed`);
+  console.log(`  jobs        ${String(result.extractionJobs)} extraction job(s) removed`);
+  console.log(`  sessions    ${String(result.sessionRows)} session row(s) removed`);
+  console.log(`  audit       ${String(result.auditRows)} audit row(s) removed`);
+  console.log(`  skills      ${String(result.skillsRemoved)} skill(s) removed`);
+  console.log("  ledger      purge.hard recorded (counts only; the key is not repeated)");
+  console.log("  next        security verify (the purge is mirrored into the hash-chained ledger)");
+}
+
 function printSecurityVerification(verification: SecurityLedgerVerification): void {
   const checkpoint = verification.checkpoint;
   console.log(
@@ -717,7 +795,20 @@ function printSecurityVerification(verification: SecurityLedgerVerification): vo
   for (const error of verification.errors) {
     console.log(`  error       ${error}`);
   }
+  const tails = verification.tails ?? [];
+  const truncatedTails = tails.filter((tail) => tail.action === "truncated");
+  const tamperedTails = tails.filter((tail) => tail.action === "tampered");
+  for (const tail of tails) {
+    const detail = tail.action === "tampered"
+      ? `complete but invalid: ${tail.reason ?? "unknown"}`
+      : `${tail.action === "newline" ? "missing trailing newline" : `truncated, ${String(tail.droppedBytes)} B dropped`}`;
+    console.log(`  tail        ${tail.ns} ${detail}`);
+  }
   if (!verification.ok) {
+    if (truncatedTails.length > 0 && tamperedTails.length === 0 && verification.errors.length <= tails.length) {
+      console.log("  next        incomplete ledger tail (crash artifact): security verify --repair-head --confirm truncates it and records security.repaired");
+      return;
+    }
     console.log("  next        the ledger files were modified or unreadable; treat the evidence as suspect (the chain is not HMAC-anchored)");
     return;
   }
@@ -857,11 +948,27 @@ async function main(argv: string[]): Promise<number> {
     }
     throw err;
   }
-  // The ledger readers are fail-soft (an unreadable/absent store reads as an
-  // empty ledger), so the two security commands refuse a bad root explicitly
-  // instead of reporting a healthy empty one.
-  if (args.command === "security.verify" || args.command === "security.list") {
+  // The ledger/conflict/note readers are fail-soft (an unreadable/absent store
+  // reads as an empty result), so every operator command below refuses a bad
+  // root explicitly instead of reporting a healthy empty one.
+  const needsStoreRoot: ReadonlySet<string> = new Set([
+    "security.verify",
+    "security.list",
+    "conflicts.list",
+    "conflicts.resolve",
+    "notes.list",
+    "notes.revoke",
+    "notes.compact",
+  ]);
+  if (needsStoreRoot.has(args.command)) {
     const rootCheck = checkSecurityStoreRoot(args.root);
+    if (!rootCheck.ok) {
+      console.error(rootCheck.message);
+      return rootCheck.exitCode;
+    }
+  }
+  if (args.command === "purge") {
+    const rootCheck = checkPurgeStoreRoot(args.root);
     if (!rootCheck.ok) {
       console.error(rootCheck.message);
       return rootCheck.exitCode;
@@ -1014,6 +1121,32 @@ async function main(argv: string[]): Promise<number> {
         console.log(JSON.stringify(events, null, 2));
       } else {
         printSecurityEvents(events);
+      }
+      return 0;
+    }
+    if (args.command === "purge") {
+      const key = args.rolloutKey;
+      if (key === undefined) {
+        // parseArgs guarantees the value; keep the dispatch honest if the
+        // parser ever changes.
+        throw new UsageError("--rollout-key is required for purge");
+      }
+      const actor = args.actor?.trim() ? args.actor.trim() : "operator";
+      let result: PurgeResult | null;
+      try {
+        result = await purgeRollout(args.root, key, args.exportPaths, undefined, { actor });
+      } catch (err) {
+        console.error(`purge failed: ${err instanceof Error ? err.message : String(err)}`);
+        return 1;
+      }
+      if (result === null) {
+        console.error(`no stage-1 row for rollout key ${key}; nothing was purged`);
+        return 1;
+      }
+      if (args.json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        printPurge(result);
       }
       return 0;
     }

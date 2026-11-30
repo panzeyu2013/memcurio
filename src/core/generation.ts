@@ -53,6 +53,11 @@ export interface GenerationManifest {
   phase: "prepared" | "committed";
   createdAt: string;
   targets: GenerationTarget[];
+  /** Optional per-generation write bound for an operator snapshot (hard purge
+   *  of a hand-edited >1 MiB document). Absent means the strict 1 MiB
+   *  model-facing policy limit. Recovery reads it from the manifest, so a
+   *  crash-interrupted purge can still forward/roll back a large target. */
+  maxFileBytes?: number;
   /** True for a manifest written by the pre-seq protocol (version 1). Such a
    *  manifest carries no sequence/owner; recovery only forwards it when the
    *  SQLite marker names it and otherwise rolls it back behind the content
@@ -364,6 +369,7 @@ export function prepareGeneration(
   beforeBaseline: Record<string, GenerationFileSnapshot>,
   afterBaseline: Record<string, GenerationFileSnapshot>,
   scope: GenerationScope,
+  options: { maxFileBytes?: number } = {},
 ): GenerationManifest {
   if (!Number.isInteger(scope.seq) || scope.seq < 1) {
     throw new Error(`invalid generation sequence: ${JSON.stringify(scope.seq)}`);
@@ -430,6 +436,7 @@ export function prepareGeneration(
       phase: "prepared",
       createdAt: new Date().toISOString(),
       targets,
+      ...(options.maxFileBytes === undefined ? {} : { maxFileBytes: options.maxFileBytes }),
     };
     writeManifestFile(root, id, manifest);
     generationCrashPoint("after-prepare");
@@ -502,7 +509,7 @@ interface CurrentTargetState {
   note?: string;
 }
 
-function readCurrentTarget(root: string, kind: GenerationTargetKind, rel: string): CurrentTargetState {
+function readCurrentTarget(root: string, kind: GenerationTargetKind, rel: string, maxBytes: number): CurrentTargetState {
   const path = targetLexicalPath(root, kind, rel);
   let stat: ReturnType<typeof lstatSync>;
   try {
@@ -519,8 +526,8 @@ function readCurrentTarget(root: string, kind: GenerationTargetKind, rel: string
   if (!stat.isFile()) {
     return { snapshot: emptySnapshot(), regular: false, note: "target is not a regular file" };
   }
-  if (stat.size > MAX_WORKSPACE_FILE_BYTES) {
-    return { snapshot: emptySnapshot(), regular: false, note: `target exceeds ${MAX_WORKSPACE_FILE_BYTES} bytes` };
+  if (stat.size > maxBytes) {
+    return { snapshot: emptySnapshot(), regular: false, note: `target exceeds ${maxBytes} bytes` };
   }
   return { snapshot: { present: true, content: readFileSync(path, "utf-8") }, regular: true };
 }
@@ -646,13 +653,14 @@ function applyTarget(
   opts: ApplyGenerationOptions,
 ): void {
   const desired = readStagedSnapshot(root, manifest, target, direction);
-  if (desired.present && utf8ByteLength(desired.content) > MAX_WORKSPACE_FILE_BYTES) {
+  const maxBytes = manifest.maxFileBytes ?? MAX_WORKSPACE_FILE_BYTES;
+  if (desired.present && utf8ByteLength(desired.content) > maxBytes) {
     throw new Error(
-      `generation ${manifest.id} refuses to write ${target.kind}/${target.rel}: staged content exceeds ${MAX_WORKSPACE_FILE_BYTES} bytes`,
+      `generation ${manifest.id} refuses to write ${target.kind}/${target.rel}: staged content exceeds ${maxBytes} bytes`,
     );
   }
   withFileLock(targetLockPath(root, target.kind, target.rel), () => {
-    const current = readCurrentTarget(root, target.kind, target.rel);
+    const current = readCurrentTarget(root, target.kind, target.rel, maxBytes);
     const currentHash = current.regular ? hashSnapshot(current.snapshot) : undefined;
     const matches = currentHash !== undefined && (currentHash === target.before.hash || currentHash === target.after.hash);
     if (!matches) {
@@ -749,8 +757,17 @@ function parseManifestValue(value: unknown, id: string): GenerationManifest | un
     phase?: unknown;
     createdAt?: unknown;
     targets?: unknown;
+    maxFileBytes?: unknown;
   };
   const isLegacy = manifest.version === 1;
+  if (
+    manifest.maxFileBytes !== undefined &&
+    (typeof manifest.maxFileBytes !== "number" ||
+      !Number.isSafeInteger(manifest.maxFileBytes) ||
+      manifest.maxFileBytes <= 0)
+  ) {
+    return undefined;
+  }
   const isCurrent =
     manifest.version === 2 && typeof manifest.seq === "number" && Number.isInteger(manifest.seq) && manifest.seq >= 0 && typeof manifest.owner === "string";
   const phase = manifest.phase;
@@ -803,6 +820,7 @@ function parseManifestValue(value: unknown, id: string): GenerationManifest | un
     phase,
     createdAt,
     targets,
+    ...(manifest.maxFileBytes === undefined ? {} : { maxFileBytes: manifest.maxFileBytes as number }),
   };
 }
 
@@ -928,6 +946,9 @@ export function hasPendingRecovery(root: string): boolean {
  * model tool. Operators resolve a real conflict through
  * {@link resolveConflictBundle}; this raw discard stays for internal cleanup
  * and tests that simulate an already-handled bundle. */
+/** @internal Test/fixture cleanup only: deleting a bundle does NOT roll either
+ *  side back, so this is deliberately absent from the api.ts surface. Operator
+ *  convergence is `conflicts resolve` / `api.integrationResolveConflict`. */
 export function clearRecoveryConflict(root: string, id: string): boolean {
   // The fence also rejects a traversal-style id ("../..") that the old
   // join()+existsSync() path never validated (round-3 review S1).
@@ -1063,7 +1084,7 @@ export async function resolveConflictBundle(
       const desired = resolution === "rollback-to-before" ? before : after;
       const expected = resolution === "rollback-to-before" ? after : before;
       const label = `${target.kind}/${target.rel}`;
-      const current = readCurrentTarget(root, target.kind, target.rel);
+      const current = readCurrentTarget(root, target.kind, target.rel, manifest.maxFileBytes ?? MAX_WORKSPACE_FILE_BYTES);
       if (!current.regular) {
         result.kept.push(label);
         continue;

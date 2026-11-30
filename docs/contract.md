@@ -315,10 +315,13 @@ export function pruneMigrationSnapshots(root, keep = 3): string[]   // 裁掉多
 
 ```ts
 export const MEMORY_DOCS = ["MEMORY.md", "memory_summary.md", "raw_memories.md"] as const;
-export function readWorkspaceText(root: string, rel: string): string          // 不存在返回 ""；非法 rel 抛错
-export function writeWorkspaceText(root: string, rel: string, content: string): void  // 校验 rel 在 workspace 内；原子写+锁；0600/0700
+export const MAX_WORKSPACE_FILE_BYTES = 1 MiB; export const MAX_SNAPSHOT_FILE_BYTES = 64 MiB;
+export function readWorkspaceText(root: string, rel: string): string          // 不存在返回 ""；非法 rel 抛错；>1MiB 抛错（模型面策略上限）
+export function readWorkspaceTextForSnapshot(root: string, rel: string): string  // 运维快照/回退读：同语义，上限 64MiB（手改大文件可读）
+export function writeWorkspaceText(root: string, rel: string, content: string): void  // 校验 rel 在 workspace 内；原子写+锁；0600/0700；上限 1MiB
+export function writeWorkspaceTextForSnapshot(root: string, rel: string, content: string): void  // 回退写：上限 64MiB
 export function listWorkspaceFiles(root: string, sub?: string): string[]      // 递归 .md（限深 4），不含 .baseline
-export function snapshotWorkspace(root: string, includeRollouts?: boolean): Record<string, string>  // {rel: text}
+export function workspaceFileHasContent(root: string, rel: string): boolean    // 只 stat，不 strict-read 手改大文件
 export interface DiffHunk { kind: "add"|"del"; text: string }
 export interface WorkspaceDiff { rel: string; hunks: DiffHunk[]; text: string }  // text = 渲染的 +/- 行
 export function diffTexts(before: string, after: string): WorkspaceDiff       // 简单行 diff（LCS 简化版，行级，足够让模型理解增删）
@@ -347,6 +350,7 @@ export interface GenerationManifest {
   version: 2; id: string; seq: number; owner: string;
   phase: "prepared" | "committed"; createdAt: string;
   targets: Array<{ kind: "workspace"|"baseline"; rel: string; before: {...hash}; after: {...hash} }>;
+  maxFileBytes?: number;               // 可选：operator 快照代的写上限（默认 1MiB 策略；purge 用 64MiB）；恢复从 manifest 读取
   legacy?: true;                       // 旧（无 seq/owner）manifest：只按 SQLite marker 前滚
 }
 export interface GenerationRecoveryResult { recovered: string[]; failed: { id; error }[]; skipped: string[]; conflicts: string[]; pending: boolean }
@@ -354,7 +358,7 @@ export class GenerationConflictError extends Error   // 当前内容既非 befor
 export class RecoveryPendingError extends Error      // recovery 无法证明 store 安全 → 本次 run 必须中止（读面保持降级）
 
 export function prepareGeneration(root, id, beforeWorkspace, afterWorkspace, beforeBaseline, afterBaseline,
-  scope: GenerationScope): GenerationManifest
+  scope: GenerationScope, options?: { maxFileBytes?: number }): GenerationManifest
   // 先写 state/recovery_pending.json（读面降级）再落 manifest；id/seq/owner 三元组供恢复认证
 export function applyGeneration(root, manifest, direction, opts?: { failAfter?; fence?(owner); onQuarantine? }): void
 export function markGenerationCommitted(root, manifest) / discardGeneration(root, id) / refreshRecoveryMarker(root)
@@ -376,7 +380,12 @@ export async function resolveConflictBundle(root, id, resolution: ConflictResolu
   // 方向由 DB marker 决定：从未提交的 generation 只能 rollback-to-before，已提交的只能 accept-current（错方向拒绝而非静默损坏）；
   // 只重写仍处于预期侧的 target，手改 target 保留并计入 kept；删除 bundle、刷新降级标记、审计 recovery.conflict_resolved
 
-export async function purgeRollout(root, rolloutKey, exportPaths?): Promise<PurgeResult | null>
+export async function purgeRollout(root, rolloutKey, exportPaths?, injectBudgetTokens?,
+  options?: { actor?: string }): Promise<PurgeResult | null>
+// 唯一生产入口：`bun scripts/memcurio-restore.ts purge --root <store> --rollout-key <key> --confirm`
+// （root 必须存在且带 index.sqlite；成功 exit 0 / 无 stage 行 exit 1 / usage 2；--actor 自报进 detail）。
+// 运维快照读用 64MiB 上限（手改 >1MiB 的 MEMORY.md 不再挡住隐私删除）；generation 带 maxFileBytes=64MiB，
+// 恢复按 manifest 的同值前滚/回滚。
 // hard purge 本地 stage1、稳定 artifact、raw/MEMORY 支持、queue/session/audit 引用；
 // v12 派生物在同一事务里级联（R4C-2）：删除该 artifact 的 memory_fts 行与 memory_block_sources 引用，
 // 并清 memory_fts_meta / memory_blocks_content_hash / memory_blocks_synced_at，使下一次 backfill/search
@@ -457,7 +466,7 @@ export const SECURITY_LEDGER_VERSION = 1;
 export const SECURITY_HEAD_VERSION = 1;
 export const SECURITY_LEDGER_GENESIS = "0".repeat(64);       // 首事件 prevHash
 export const SECURITY_LEDGER_FILE_RE = /^ledger-\d{4}-\d{2}\.jsonl$/;   // UTC 月分文件
-export const SECURITY_LEDGER_LOCK_STALE_MS = 15_000;         // .append.lock 的陈旧判定
+// .append.lock 复用 workspace 文件锁：holder=pid|timestamp，死 pid 立即回收，活 holder 不因 15s mtime 被抢；release/reclaim 都先比对 content/inode/mtime
 export const SECURITY_EVENT_ACTIONS = [security.repaired, security.head_mismatch, restore.applied, restore.applied_unsafe,
   restore.refused, restore.rollback, restore.rollback_failed, recovery.conflict_resolved, purge.hard, write.approval,
   history.failed, notes.revoked, notes.revoke_rejected, notes.compacted] as const;   // 14 项；`security.*` 保留给账本自身状态
@@ -469,7 +478,9 @@ export type SecurityLedgerCheckpointReason = "head-missing" | "head-invalid" | "
 export interface SecurityLedgerCheckpoint { present: boolean; ok: boolean; reason?: SecurityLedgerCheckpointReason;
   expected: SecurityLedgerHeadClaim | null; actual: SecurityLedgerHeadClaim | null; error?: string }
 export interface SecurityLedgerSummary { count; last: { seq; at; action; ns } | null; chainOk: boolean; checkpointOk: boolean; files: number; bytes: number; error? }
+export interface SecurityLedgerTailInfo { ns: string; action: "newline" | "truncated" | "tampered"; droppedBytes: number; reason?: string }
 export interface SecurityLedgerVerification { ok: boolean; count: number; files: string[]; last: SecurityEvent | null; errors: string[];
+  tails?: SecurityLedgerTailInfo[];   // 仅在失败时出现：逐文件残尾分类（崩溃工件 vs 完整非法行）
   checkpoint: SecurityLedgerCheckpoint }
 export function recordSecurityEvent(root, { action, ns?, detail?, at? }): SecurityEvent | undefined
   // fail-soft：写不进（只读 store/锁竞争/state 围栏/账本文件不可读）返回 undefined，绝不抛错、绝不回滚业务动作；
@@ -477,7 +488,8 @@ export function recordSecurityEvent(root, { action, ns?, detail?, at? }): Securi
   // 持锁读完整账本后写事件行；事件行 fsync 之后才原子重写 head（0600）
 export function listSecurityEvents(root, { limit = 200, action? }): SecurityEvent[]   // 新→旧；action 支持 "restore.*" 前缀
 export function verifySecurityLedger(root): SecurityLedgerVerification
-  // 重算整链（hash/prevHash/连续 seq，收集全部问题）；ok 只反映链，head 检查在 checkpoint 字段
+  // 重算整链（hash/prevHash/连续 seq，收集全部问题）；ok 只反映链，head 检查在 checkpoint 字段；
+  // 失败时额外扫描并分类未终止尾行（tails），供 CLI 区分「崩溃残尾可 repair」与「完整非法行疑似篡改」
 export function securityLedgerSummary(root): SecurityLedgerSummary
   // count/last/chainOk/checkpointOk/files/bytes；验证缓存键 = 各月文件 (name,size,mtime) + head 内容 sha256，append/改 head 即失效
 export function securityLedgerHead(root): SecurityHeadCheckpoint | null              // head 原文投影；缺失或非法 → null
@@ -986,18 +998,19 @@ export async function collectCandidates(root, query, budgets, requested = DEFAUL
 
 ```ts
 export const SEARCH_INDEX_META_KEY = "memory_fts_meta";
-export const SEARCH_INDEX_FORMAT = 1;                 // 分词/grammar/df 策略版本；不匹配即重建，不服务旧索引
+export const SEARCH_INDEX_FORMAT = 2;                 // 分词/grammar/df/元数据形状版本；不匹配即重建，不服务旧索引
+export const SANITIZER_RULES_VERSION = 1;             // sanitizeForInjection/scanInjection 规则集版本；变化即强制重建（blocked 行正文已置空，收窄规则只能靠重建复活）
 export const SEARCH_INDEX_BUDGET_BYTES = 32 * 1024 * 1024; export const SEARCH_INDEX_BUDGET_LINES = 250_000;   // 单次构建预算
 export const SEARCH_INDEX_MAX_CANDIDATES = 20_000;   // 单次 MATCH 候选上限（超了回退 lexical 而不是截断答案）
 export const MAX_GRAM_TOKENS_PER_QUERY = 128; export const CJK_CHAR = /…/;
-export interface SearchIndexMeta { format; revision; lineCount; rows; builtAt; skipped: readonly string[]; truncated: boolean }
+export interface SearchIndexMeta { format; sanitizer; revision; lineCount; rows; builtAt; skipped: readonly string[]; truncated: boolean }
 export const searchableRels(rels) / searchIndexGrams(text) / searchIndexTermExpression(term) /
   searchIndexQueryPlan(terms): { expression?: string; uncovered: readonly string[]; truncated: boolean } /
   searchIndexQueryExpression(terms) / readSearchIndexMeta(index) / ensureSearchIndex(root, opts) / refreshSearchIndex(root, opts)
 ```
 
 不变式：
-- 索引是派生缓存（Markdown 是唯一真源）：`revision = sha256((rel,size,mtimeNs)...)[:32]`；revision 变化或 `memory_fts_meta.format !== SEARCH_INDEX_FORMAT` 时重建；重建在**一个** `BEGIN IMMEDIATE` 里 DELETE+INSERT，并发搜索只会看到旧或新快照。
+- 索引是派生缓存（Markdown 是唯一真源）：`revision = sha256((rel,size,mtimeNs)...)[:32]`；revision 变化、`memory_fts_meta.format !== SEARCH_INDEX_FORMAT` 或 `meta.sanitizer !== SANITIZER_RULES_VERSION` 时重建；重建在**一个** `BEGIN IMMEDIATE` 里 DELETE+INSERT，并发搜索只会看到旧或新快照；重建事务使用短 busy 预算（250ms，busy 不重试），写锁被占时快速回退 lexical，不阻塞事件循环。
 - 存在性不只信 revision：meta 记录的 `rows` 必须等于 `memoryFtsCount()`，否则视为丢了索引体（手工 DELETE / DROP 后只重建了对象）并强制重建（R4F-1）。
 - 每行存小写词 token + 相邻 CJK bigram 到 `grams` 列；注入扫描命中的行只存 grams、正文置空，只能被计为 `blocked`，永远不会成为命中（不是保密边界：token 集合仍暴露该行的词）。
 - 构建预算：UTF-8 32MiB / 250k 行；超预算的构建标记 `truncated` 并审计 `warn.search_skip`，查询结果带 `truncated`；>1MiB 文件跳过。
@@ -1010,7 +1023,7 @@ export const searchableRels(rels) / searchIndexGrams(text) / searchIndexTermExpr
 export interface MemoryListEntry { path: string; type: "file" | "directory" }
 export interface MemoryListResult { path: string; entries: MemoryListEntry[]; nextCursor?: string; truncated: boolean }
 export interface MemoryReadResult {
-  path: string; startLineNumber: number; content: string; truncated: boolean; nextLineOffset?: string | number;
+  path: string; startLineNumber: number; content: string; truncated: boolean; nextLineOffset?: string | number; scanCapped?: boolean;
   blocked?: boolean;    // content 是注入扫描占位符，不是记忆正文（不计 usage）
   degraded?: boolean;   // recovery pending 的降级占位符，不是文件内容（不计 usage）
 }
@@ -1020,7 +1033,7 @@ export async function listMemory(root, opts?: { path?; maxResults?; cursor?; isP
   //   recovery pending → 仍返回名称列表（不含半应用正文）并带 degraded:true，不抛错
 export async function readMemory(root, opts: { path; lineOffset?; maxLines?; maxTokens?; trackUsage?; isPaused? }): Promise<MemoryReadResult>
   // codex memories/read 语义：lineOffset 1-based（0 拒绝）、maxLines 0 拒绝、maxTokens 默认 20000；
-  //   >1MiB 文件走 lenient 流式行窗口（不再整文件抛错）；行数/token 截断时返回 nextLineOffset 续读
+  //   >1MiB 文件走 lenient 流式行窗口（不再整文件抛错）；行数/token 截断时返回 nextLineOffset 续读；8MiB 扫描上限之后请求行返回空页 + truncated + scanCapped（不再误报 exceeds file length）
   //   （等于 lineOffset 表示单行超 maxTokens，需提高上限）；返回前 sanitizeForInjection + re-redactSecrets：
   //   命中注入 → content=占位符 + blocked:true；recovery pending → 占位符 + degraded:true；两者都不计 usage。
   //   MEMORY.md 的行区间按所属 Task Group 映射 citation 计 usage；rollout_summaries/ 下的读取计自身。

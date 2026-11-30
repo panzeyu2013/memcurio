@@ -179,6 +179,21 @@ describe("A6 lenient reads of hand-edited oversize files", () => {
     writeFileSync(join(dir, "memory", rel), body, "utf-8");
   }
 
+  test("a request past the 8 MiB scan cap is an empty truncated page, not a length error", async () => {
+    // 120k lines of ~80 B ≈ 9.6 MB: the lenient scanner stops at 8 MiB, so a
+    // deep offset is beyond the SCANNED prefix even though the line exists.
+    const lines = Array.from({ length: 120_000 }, (_, i) => `line-${String(i).padStart(6, "0")} ${"x".repeat(60)}`);
+    writeOversize("MEMORY.md", `${lines.join("\n")}\n`);
+    const deep = await readMemory(dir, { path: "MEMORY.md", lineOffset: 118_000, maxLines: 5 });
+    expect(deep.content).toBe("");
+    expect(deep.truncated).toBe(true);
+    expect(deep.scanCapped).toBe(true);
+    expect(deep.nextLineOffset).toBeUndefined();
+    // A line inside the scanned prefix still reads normally.
+    const head = await readMemory(dir, { path: "MEMORY.md", lineOffset: 1, maxLines: 2 });
+    expect(head.content.startsWith("line-000000")).toBe(true);
+  });
+
   test("a >1MiB file is served as a bounded line window instead of throwing", async () => {
     const lines = Array.from({ length: 40_000 }, (_, i) => `line-${String(i)}`);
     writeOversize("MEMORY.md", `${lines.join("\n")}\n`);

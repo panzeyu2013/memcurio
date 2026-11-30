@@ -13,8 +13,6 @@ export declare const SECURITY_LEDGER_MAX_NS_CHARS = 200;
 export declare const SECURITY_LEDGER_MAX_DETAIL_CHARS = 600;
 /** Ledger files are `ledger-<yyyy-mm>.jsonl` (UTC event month). */
 export declare const SECURITY_LEDGER_FILE_RE: RegExp;
-/** A lock younger than this is a live writer; older is a crashed one. */
-export declare const SECURITY_LEDGER_LOCK_STALE_MS = 15000;
 /** Security actions mirrored into the ledger. Kept as data so docs/tests can
  *  assert the surface without importing every call site. `security.*` stays
  *  reserved for the ledger's own state (torn-tail repair, head-checkpoint
@@ -107,6 +105,13 @@ export interface SecurityLedgerSummary {
     /** First chain verification problem, when the ledger could not be verified. */
     error?: string;
 }
+export interface SecurityLedgerTailInfo {
+    /** Ledger file name (ledger-<yyyy-mm>.jsonl). */
+    ns: string;
+    action: "newline" | "truncated" | "tampered";
+    droppedBytes: number;
+    reason?: string;
+}
 export interface SecurityLedgerVerification {
     /** Chain-only result: hash + link + contiguous seq of the events on disk. */
     ok: boolean;
@@ -114,6 +119,11 @@ export interface SecurityLedgerVerification {
     files: string[];
     last: SecurityEvent | null;
     errors: string[];
+    /** Read-only classification of unterminated final lines, present only when
+     *  at least one was found. It lets the human face distinguish a crash
+     *  artifact (truncated/newline, repairable) from a complete-but-invalid line
+     *  (potential tampering) instead of calling every failure "suspect". */
+    tails?: SecurityLedgerTailInfo[];
     /** Tamper/trim detection against `state/security-head.json`. Kept separate
      *  from `ok` so a chain that merely lost its tail is distinguishable from a
      *  broken chain, and the recoverable head-behind crash window is not a
@@ -260,11 +270,13 @@ export declare function repairSecurityLedgerHead(root: string, options?: RepairS
 /** Ledger events, NEWEST first. Malformed lines are skipped (they are reported
  *  by {@link verifySecurityLedger}); a filter of "restore.*" selects a prefix. */
 export declare function listSecurityEvents(root: string, options?: ListSecurityEventsOptions): SecurityEvent[];
-/** Human-readable reason the ledger may not be fully READ, or null when every
- *  monthly file is readable. Unparseable lines are tamper evidence that readers
- *  may skip and are NOT a read error; an unreadable directory or monthly file is,
- *  because `listSecurityEvents` would otherwise return an empty/partial list
- *  indistinguishable from a never-written ledger (operator CLI guard, R5 P2-2). */
+/** Human-readable reason the ledger may not be fully READ, or null when the
+ *  monthly files are readable and at least one event parses. A partially
+ *  unparseable ledger (a torn/tampered tail) is tamper evidence readers may
+ *  skip and is NOT a read error; an unreadable directory/file OR a ledger with
+ *  ZERO parseable events is, because `listSecurityEvents` would otherwise
+ *  print "no events" for a replaced/garbage ledger that is indistinguishable
+ *  from a never-written one (operator CLI guard, R5 P2-2 / r16 P2-1). */
 export declare function securityLedgerReadError(root: string): string | null;
 /** Recompute the whole chain: per-event hash, prevHash link and contiguous
  *  sequence numbers. Returns every problem instead of stopping at the first, so

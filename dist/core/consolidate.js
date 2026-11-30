@@ -10,7 +10,8 @@ import { WorkerProviderError, WorkerTimeoutError } from "./channel.js";
 import { assertStatePath, ensureLayout, indexDb, memoryWorkspace, resolveWorkspacePath } from "./paths.js";
 import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
 import { recordSecurityEvent } from "./security-ledger.js";
-import { assertWorkspaceRel, deleteRolloutSummary, diffWorkspace, listAdHocNoteFiles, listWorkspaceFiles, loadBaseline, MAX_WORKSPACE_FILE_BYTES, readAdHocNoteFile, readWorkspaceText, rolloutSlugs, rolloutSummaryPath, } from "./workspace.js";
+import { assertWorkspaceRel, deleteRolloutSummary, diffWorkspace, listAdHocNoteFiles, listWorkspaceFiles, loadBaseline, MAX_WORKSPACE_FILE_BYTES, readAdHocNoteFile, readWorkspaceText, readWorkspaceTextForSnapshot, rolloutSlugs, workspaceFileHasContent, rolloutSummaryPath, } from "./workspace.js";
+import { baselineAfterWorkspace, snapshotBaseline, snapshotWorkspace } from "./file-snapshot.js";
 import { clipUtf8, utf8ByteLength } from "./utf8.js";
 import { DEFAULT_MAX_INJECT_TOKENS, estimateTokens, evaluateSummary, normalizeSummaryStructure, summaryBodyBudget, } from "./budget.js";
 export const DEFAULT_PIPELINE_CONFIG = {
@@ -1496,7 +1497,9 @@ function buildConsolidationSystemPrompt(input, prunedResources = [], promptBudge
     // either the memory workspace or the store root; when it is the workspace
     // (basename "memory"), step up to the store root for the bounded read.
     const storeRoot = basename(input.memoryRoot) === "memory" ? dirname(input.memoryRoot) : input.memoryRoot;
-    let adHocInstructions = readWorkspaceText(storeRoot, "extensions/ad_hoc/instructions.md").trim();
+    // Bounded operator snapshot read: a hand-edited >1 MiB instructions file is
+    // capped inline below, not allowed to throw before the cap runs.
+    let adHocInstructions = readWorkspaceTextForSnapshot(storeRoot, "extensions/ad_hoc/instructions.md").trim();
     // Same gate as notes: an injection-patterned instructions file must not
     // reach the agent prompt at all (a poisoned file could otherwise steer the
     // whole consolidation run).
@@ -2424,17 +2427,6 @@ async function auditRecoveryQuietly(root, action, ns, detail) {
         // best effort: recovery diagnostics must never fail the caller
     }
 }
-function snapshotWorkspace(root) {
-    const present = new Set(listWorkspaceFiles(root));
-    const rels = new Set([...present, "MEMORY.md", "memory_summary.md", "raw_memories.md"]);
-    return Object.fromEntries([...rels].sort().map((rel) => [rel, {
-            present: present.has(rel),
-            content: present.has(rel) ? readWorkspaceText(root, rel) : "",
-        }]));
-}
-function snapshotBaseline(root) {
-    return Object.fromEntries(Object.entries(loadBaseline(root)).map(([rel, content]) => [rel, { present: true, content }]));
-}
 function virtualArtifactWorkspace(root, plan, opts = {}) {
     const workspace = snapshotWorkspace(root);
     const artifactRels = new Set([
@@ -2460,18 +2452,6 @@ function virtualArtifactWorkspace(root, plan, opts = {}) {
         }
     }
     return workspace;
-}
-function baselineAfterWorkspace(workspace) {
-    const baseline = {};
-    for (const rel of ["MEMORY.md", "memory_summary.md", "raw_memories.md"]) {
-        baseline[rel] = { present: true, content: workspace[rel]?.content ?? "" };
-    }
-    for (const [rel, snapshot] of Object.entries(workspace)) {
-        if (rel.startsWith("rollout_summaries/") && snapshot.present) {
-            baseline[rel] = { present: true, content: snapshot.content };
-        }
-    }
-    return baseline;
 }
 function stableHash(value) {
     return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -2728,12 +2708,10 @@ export async function runConsolidation(root, provider, opts) {
             if (existingSummaryText.trim()) {
                 return false;
             }
-            try {
-                return readWorkspaceText(root, "MEMORY.md").trim() !== "";
-            }
-            catch {
-                return false;
-            }
+            // A presence check must not strict-read an oversized hand edit (the
+            // capacity path diagnoses it separately); a non-empty file is non-empty
+            // regardless of the 1 MiB policy cap.
+            return workspaceFileHasContent(root, "MEMORY.md");
         })();
         if (freshPlan.diff.length === 0 &&
             freshPlan.notes.length === 0 &&

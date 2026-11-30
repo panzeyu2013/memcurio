@@ -7,6 +7,11 @@ import { createHash } from "node:crypto";
 export const MEMORY_DOCS = ["MEMORY.md", "memory_summary.md", "raw_memories.md"];
 export const MAX_WORKSPACE_FILE_BYTES = 1024 * 1024;
 export const MAX_WORKSPACE_FILES = 4_096;
+/** Larger bound for operator snapshots/restores of a hand-edited managed
+ *  document. The 1 MiB policy limit keeps model-facing readers and writers
+ *  bounded; an operator must still be able to snapshot, purge and restore a
+ *  file a human made larger, so this cap is deliberately generous but finite. */
+export const MAX_SNAPSHOT_FILE_BYTES = 64 * 1024 * 1024;
 /** Workspace-relative path sanity: "a/b.md" ok, absolute/.. rejected. */
 export function assertWorkspaceRel(rel) {
     if (!rel || typeof rel !== "string") {
@@ -23,25 +28,35 @@ function lockPathFor(root, rel) {
 }
 /** Read a workspace file; missing files read as "". */
 export function readWorkspaceText(root, rel) {
+    return readWorkspaceTextBounded(root, rel, MAX_WORKSPACE_FILE_BYTES);
+}
+/** Operator snapshot/restore read: same path/ENOENT semantics as
+ *  {@link readWorkspaceText}, but a hand-edited file may exceed the 1 MiB
+ *  policy limit up to {@link MAX_SNAPSHOT_FILE_BYTES}. Model-facing readers
+ *  keep the strict cap. */
+export function readWorkspaceTextForSnapshot(root, rel) {
+    return readWorkspaceTextBounded(root, rel, MAX_SNAPSHOT_FILE_BYTES);
+}
+function readWorkspaceTextBounded(root, rel, maxBytes) {
     const safe = assertWorkspaceRel(rel);
     const path = resolveWorkspacePath(root, safe);
     let fd;
     try {
         fd = openSync(path, "r");
-        if (fstatSync(fd).size > MAX_WORKSPACE_FILE_BYTES) {
-            throw new Error(`workspace file exceeds ${MAX_WORKSPACE_FILE_BYTES} byte limit: ${safe}`);
+        if (fstatSync(fd).size > maxBytes) {
+            throw new Error(`workspace file exceeds ${maxBytes} byte limit: ${safe}`);
         }
         const chunks = [];
         let total = 0;
         while (true) {
-            const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_WORKSPACE_FILE_BYTES - total + 1));
+            const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes - total + 1));
             const read = readSync(fd, buffer, 0, buffer.length, null);
             if (read === 0) {
                 break;
             }
             total += read;
-            if (total > MAX_WORKSPACE_FILE_BYTES) {
-                throw new Error(`workspace file exceeds ${MAX_WORKSPACE_FILE_BYTES} byte limit: ${safe}`);
+            if (total > maxBytes) {
+                throw new Error(`workspace file exceeds ${maxBytes} byte limit: ${safe}`);
             }
             chunks.push(buffer.subarray(0, read));
         }
@@ -59,14 +74,34 @@ export function readWorkspaceText(root, rel) {
         }
     }
 }
+/** True when the path is a regular file with at least one byte. A presence
+ *  check must not strict-read an oversized hand edit just to learn it is not
+ *  empty. */
+export function workspaceFileHasContent(root, rel) {
+    try {
+        const stat = lstatSync(resolveWorkspacePath(root, assertWorkspaceRel(rel)));
+        return stat.isFile() && stat.size > 0;
+    }
+    catch {
+        return false;
+    }
+}
 /** Write a workspace file atomically under its lock. Enforces the same size
  *  limit as the read side: writers must not be able to produce a file that
  *  would then throw on every reader (that would wedge the pipeline with no
  *  self-healing path). */
 export function writeWorkspaceText(root, rel, content) {
+    writeWorkspaceTextBounded(root, rel, content, MAX_WORKSPACE_FILE_BYTES);
+}
+/** Operator restore write: a history snapshot of a hand-edited >1 MiB file
+ *  must be writable again, bounded by {@link MAX_SNAPSHOT_FILE_BYTES}. */
+export function writeWorkspaceTextForSnapshot(root, rel, content) {
+    writeWorkspaceTextBounded(root, rel, content, MAX_SNAPSHOT_FILE_BYTES);
+}
+function writeWorkspaceTextBounded(root, rel, content, maxBytes) {
     const safe = assertWorkspaceRel(rel);
-    if (utf8ByteLength(content) > MAX_WORKSPACE_FILE_BYTES) {
-        throw new Error(`workspace file exceeds ${MAX_WORKSPACE_FILE_BYTES} byte limit: ${safe}`);
+    if (utf8ByteLength(content) > maxBytes) {
+        throw new Error(`workspace file exceeds ${maxBytes} byte limit: ${safe}`);
     }
     const path = resolveWorkspacePath(root, safe);
     withFileLock(lockPathFor(root, safe), () => {
@@ -142,17 +177,6 @@ export function listWorkspaceFiles(root, sub) {
     };
     walk(base, 0);
     return out.sort();
-}
-/** Snapshot of workspace text files keyed by relative path. */
-export function snapshotWorkspace(root, includeRollouts = true) {
-    const out = {};
-    for (const rel of listWorkspaceFiles(root)) {
-        if (!includeRollouts && rel.startsWith("rollout_summaries/")) {
-            continue;
-        }
-        out[rel] = readWorkspaceText(root, rel);
-    }
-    return out;
 }
 /** Line-level diff of two texts (unique-line LCS via occurrence maps; a
  *  deterministic approximation good enough for a model-facing change list). */
@@ -242,7 +266,8 @@ export function saveBaseline(root) {
         atomicWrite(target, content);
     }
 }
-export function loadBaseline(root) {
+export function loadBaseline(root, options = {}) {
+    const maxBytes = options.maxBytes ?? MAX_WORKSPACE_FILE_BYTES;
     const dir = baselineDir(root);
     const out = {};
     const base = resolve(dir);
@@ -273,7 +298,7 @@ export function loadBaseline(root) {
                     // Resolve through the workspace guard before reading: a hand-placed
                     // symlink in .baseline must not turn repair/revision checks into an
                     // arbitrary external file read.
-                    out[rel] = readWorkspaceText(root, `.baseline/${rel}`);
+                    out[rel] = readWorkspaceTextBounded(root, `.baseline/${rel}`, maxBytes);
                 }
                 catch {
                     void 0;

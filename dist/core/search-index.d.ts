@@ -7,7 +7,7 @@ export declare const SEARCH_INDEX_META_KEY = "memory_fts_meta";
  *  rules change in a way that makes existing rows wrong: a persisted revision
  *  is only reusable when the meta was written by THIS version. 0 is a legacy
  *  index from before the field existed (rebuilt on first use). */
-export declare const SEARCH_INDEX_FORMAT = 1;
+export declare const SEARCH_INDEX_FORMAT = 2;
 /** Byte/line ceilings for one build: the same order of magnitude as the
  *  per-call lexical scan budget, so one build can never scan the whole corpus. */
 export declare const SEARCH_INDEX_BUDGET_BYTES: number;
@@ -39,6 +39,11 @@ export declare const CJK_CHAR: RegExp;
 export interface SearchIndexMeta {
     /** Format/policy version that wrote this index ({@link SEARCH_INDEX_FORMAT}). */
     format: number;
+    /** Injection/secret rule-set version that classified the stored lines
+     *  ({@link SANITIZER_RULES_VERSION}). A rules change can make a previously
+     *  blocked (body-less) row safe; comparing this forces the rebuild that can
+     *  revive it. */
+    sanitizer: number;
     /** Hash of (rel, size, mtime) for every searchable file at build time. */
     revision: string;
     /** Total lines scanned by the build (the IDF denominator). */

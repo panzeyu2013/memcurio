@@ -1,3 +1,10 @@
+/** Version of the injection/secret RULE SET below. Bump it whenever
+ *  `sanitizeForInjection`/`scanInjection`/`redactSecrets` change in a way that
+ *  makes a previously storable line safe or unsafe: the FTS index persists a
+ *  blocked line's grams with an empty body, so a rule that only narrows can
+ *  never revive it without a rebuild. The search index compares this constant
+ *  with its meta; a bump forces exactly that rebuild. */
+export const SANITIZER_RULES_VERSION = 1;
 const SECRET_PATTERNS = [
     // key=value / key: value with optional spaces inside the key name ("API Key")
     // and around the separator. Known tradeoff: a legit "pk=..." (public key)

@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -498,6 +498,36 @@ describe("security ledger fail-soft contract", () => {
   });
 });
 
+describe("append lock hardening", () => {
+  function lockPath(): string {
+    return join(root, "state", "security", ".append.lock");
+  }
+
+  test("a lock held by a live process is not reclaimed (the append is dropped)", async () => {
+    mkdirSync(join(root, "state", "security"), { recursive: true, mode: 0o700 });
+    // pid 1 is alive; a recent timestamp means "not a stale crashed holder".
+    writeFileSync(lockPath(), `1|${Date.now()}`, { mode: 0o600 });
+    const before = readFileSync(lockPath(), "utf8");
+    const started = Date.now();
+    const event = recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "locked" });
+    const elapsed = Date.now() - started;
+    expect(event).toBeUndefined();
+    expect(elapsed).toBeGreaterThanOrEqual(4_000);
+    expect(readFileSync(lockPath(), "utf8")).toBe(before);
+  }, 10_000);
+
+  test("a dead pid's stale lock is reclaimed immediately", () => {
+    mkdirSync(join(root, "state", "security"), { recursive: true, mode: 0o700 });
+    // 999999 is above the Linux pid_max default here; the kill(pid,0) probe
+    // reports ESRCH, so the next append reclaims the lock at once.
+    writeFileSync(lockPath(), `999999|${Date.now() - 60_000}`, { mode: 0o600 });
+    const event = recordSecurityEvent(root, { action: "restore.applied", ns: "MEMORY.md", detail: "reclaimed" });
+    expect(event?.seq).toBe(1);
+    expect(existsSync(lockPath())).toBe(false);
+    expect(verifySecurityLedger(root).ok).toBe(true);
+  });
+});
+
 describe("security ledger head checkpoint (tail-loss detection)", () => {
   function headPath(): string {
     return join(root, SECURITY_HEAD_REL);
@@ -928,7 +958,7 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
     expect(result.event).toMatchObject({ seq: 4, action: "security.repaired", ns: SECURITY_HEAD_REL });
     expect(result.event?.prevHash).toBe(ledgerHash);
     expect(result.event?.detail).toContain("reason=head-missing");
-    expect(result.event?.detail).toContain(`prev=seq=3 count=3 hash=${ledgerHash}`);
+    expect(result.event?.detail).toContain("prev=absent");
     expect(result.event?.detail).toContain("actor=ops-repair");
     expect(result.after).toMatchObject({ present: true, ok: true, expected: { seq: 4, count: 4 } });
     expect(securityLedgerHead(root)).toMatchObject({ seq: 4, count: 4, hash: result.event?.hash });
@@ -1064,7 +1094,7 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
     expect(result).toMatchObject({ ok: true, repaired: true, reason: "count-mismatch" });
     expect(result.event?.seq).toBe(1);
     expect(result.event?.prevHash).toBe(SECURITY_LEDGER_GENESIS);
-    expect(result.event?.detail).toContain(`prev=seq=0 count=0 hash=${SECURITY_LEDGER_GENESIS}`);
+    expect(result.event?.detail).toContain("prev=seq=3 count=3 hash=");
     expect(result.after).toMatchObject({ ok: true, expected: { seq: 1, count: 1 } });
     expect(verifySecurityLedger(root)).toMatchObject({ ok: true, count: 1 });
     expect(securityLedgerHead(root)).toMatchObject({ seq: 1, count: 1 });
@@ -1415,7 +1445,7 @@ describe("explicit security ledger head repair (R5 P2-1)", () => {
     // The tail evidence comes first (seq 4), then the head mismatch (seq 5).
     expect(result.event).toMatchObject({ seq: 5, action: "security.repaired", ns: SECURITY_HEAD_REL });
     expect(result.event?.detail).toContain("reason=count-mismatch");
-    expect(result.event?.detail).toContain("prev=seq=3 count=3 hash=");
+    expect(result.event?.detail).toContain("prev=seq=3 count=2 hash=");
     expect(result.event?.detail).toContain("expected=seq=3 count=2 hash=");
     expect(result.event?.detail).toContain("actual=seq=3 count=3 hash=");
     expect(listSecurityEvents(root).map((event) => [event.seq, event.ns])).toEqual([

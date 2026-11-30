@@ -20,9 +20,10 @@ export declare function scrubExportFile(path: string, rolloutKey: string): numbe
 export declare function purgeRollout(root: string, rolloutKey: string, exportPaths?: string[], 
 /** Live injection budget (the reader's number), so the non-growth check and
  *  the index rendering agree with what will actually be injected. Optional:
- *  this entry has no production caller yet, so it defaults to the config
- *  default. */
-injectBudgetTokens?: number): Promise<PurgeResult | null>;
+ *  the operator CLI uses the config default. */
+injectBudgetTokens?: number, options?: {
+    actor?: string;
+}): Promise<PurgeResult | null>;
 /** Keep the artifact filename helper close to purge callers without exposing
  * the database implementation details. */
 export { artifactFilenameForId };

@@ -80,6 +80,34 @@ describe("hard purge", () => {
     expect(after).toBeLessThanOrEqual(before);
   });
 
+  test("a >1MiB hand-edited MEMORY.md does not block a privacy purge", async () => {
+    root = mkdtempSync(join(tmpdir(), "purge-oversize-"));
+    ensureLayout(root);
+    const idx = await Index.create(indexDb(root));
+    try {
+      idx.stageUpsert({
+        rolloutKey: "codex|s-big",
+        rawMemory: "raw",
+        rolloutSummary: "# big recap",
+        rolloutSlug: "big",
+        sourceUpdatedAt: daysAgo(1),
+      });
+    } finally {
+      idx.close();
+    }
+    const filler = Array.from({ length: 16_000 }, (_, i) => `- reusable fact ${String(i)} ${"x".repeat(64)}`).join("\n");
+    const big = `# Task Group: keep\n\n${filler}\n\n# Task Group: drop\n\n### rollout_summary_files\n\n- rollout_summaries/big.md\n\nPRIVATE_PURGE_FACT\n`;
+    expect(Buffer.byteLength(big, "utf-8")).toBeGreaterThan(1024 * 1024);
+    writeFileSync(join(root, "memory", "MEMORY.md"), big, "utf-8");
+
+    const result = await purgeRollout(root, "codex|s-big");
+    expect(result).not.toBeNull();
+    const after = readFileSync(join(root, "memory", "MEMORY.md"), "utf-8");
+    expect(after).not.toContain("PRIVATE_PURGE_FACT");
+    expect(after).not.toContain("Task Group: drop");
+    expect(after).toContain("Task Group: keep");
+  });
+
   test("removes local stage, artifact, queue/session data, markdown support, and named export records", async () => {
     root = mkdtempSync(join(tmpdir(), "purge-"));
     ensureLayout(root);

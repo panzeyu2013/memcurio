@@ -28,6 +28,12 @@ export interface MemoryReadResult {
     /** Crash recovery is pending and `content` is a degradation placeholder, not
      *  file content. Usage telemetry must not count this read either. */
     degraded?: boolean;
+    /** The file is larger than the lenient scan budget (8 MiB) and the requested
+     *  window starts past the scanned prefix: `content` is empty and
+     *  `truncated` is true. This is NOT "line offset exceeds file length" — the
+     *  line may exist beyond the scan window — so callers can distinguish a
+     *  genuinely short file from a bounded scan. */
+    scanCapped?: boolean;
 }
 /** List memory workspace entries under an optional path (codex
  *  memories/list semantics): directories and files, hidden entries and

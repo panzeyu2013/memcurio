@@ -51,7 +51,12 @@ import { redactSecrets, sanitizeForInjection } from "./sanitize.js";
 import { recordSecurityEvent } from "./security-ledger.js";
 import { atomicWrite } from "./transaction.js";
 import { utf8ByteLength } from "./utf8.js";
-import { MAX_WORKSPACE_FILE_BYTES, deleteWorkspaceText, readWorkspaceText, writeWorkspaceText } from "./workspace.js";
+import {
+  MAX_SNAPSHOT_FILE_BYTES,
+  deleteWorkspaceText,
+  readWorkspaceTextForSnapshot,
+  writeWorkspaceTextForSnapshot,
+} from "./workspace.js";
 
 /** The only documents restore may touch. raw_memories.md is machine-rendered
  *  from SQLite (never a restore target), and rollout summaries/skills are out
@@ -338,8 +343,8 @@ function readHistoryFile(path: string): string {
     if (!stat.isFile()) {
       throw new RestoreError("unsafe-history", `restore history entry is not a regular file: ${path}`);
     }
-    if (stat.size > MAX_WORKSPACE_FILE_BYTES) {
-      throw new RestoreError("unsafe-history", `restore history entry exceeds ${MAX_WORKSPACE_FILE_BYTES} bytes: ${path}`);
+    if (stat.size > MAX_SNAPSHOT_FILE_BYTES) {
+      throw new RestoreError("unsafe-history", `restore history entry exceeds ${MAX_SNAPSHOT_FILE_BYTES} bytes: ${path}`);
     }
     const buffer = Buffer.alloc(stat.size);
     let offset = 0;
@@ -526,8 +531,8 @@ export function recordHistoryEntry(
   if (typeof content !== "string") {
     throw new RestoreError("invalid-source", "history content must be a string");
   }
-  if (utf8ByteLength(content) > MAX_WORKSPACE_FILE_BYTES) {
-    throw new RestoreError("invalid-source", `history content exceeds ${MAX_WORKSPACE_FILE_BYTES} bytes`);
+  if (utf8ByteLength(content) > MAX_SNAPSHOT_FILE_BYTES) {
+    throw new RestoreError("invalid-source", `history content exceeds ${MAX_SNAPSHOT_FILE_BYTES} bytes`);
   }
   const origin = opts.origin ?? "restore";
   if (!ORIGIN_RE.test(origin)) {
@@ -710,7 +715,10 @@ function readCurrentSnapshot(root: string, rel: RestoreRel): CurrentSnapshot {
   }
   let content: string;
   try {
-    content = readWorkspaceText(root, rel);
+    // Operator restore must be able to plan against a hand-edited >1 MiB file
+    // (the same file the lenient read face serves); the strict 1 MiB policy cap
+    // still governs model-facing writes.
+    content = readWorkspaceTextForSnapshot(root, rel);
   } catch (err) {
     throw new RestoreError("current-unreadable", `cannot read current ${rel}: ${String(err)}`);
   }
@@ -818,7 +826,7 @@ function assertPlanShape(plan: RestorePlan): void {
     || !SHA256_RE.test(source.sha256)
     || !Number.isSafeInteger(source.bytes)
     || source.bytes < 0
-    || source.bytes > MAX_WORKSPACE_FILE_BYTES
+    || source.bytes > MAX_SNAPSHOT_FILE_BYTES
   ) {
     throw new RestoreError("invalid-plan", "restore plan source binding is invalid");
   }
@@ -830,7 +838,7 @@ function assertPlanShape(plan: RestorePlan): void {
     || !SHA256_RE.test(current.sha256)
     || !Number.isSafeInteger(current.bytes)
     || current.bytes < 0
-    || current.bytes > MAX_WORKSPACE_FILE_BYTES
+    || current.bytes > MAX_SNAPSHOT_FILE_BYTES
   ) {
     throw new RestoreError("invalid-plan", "restore plan current-file binding is invalid");
   }
@@ -841,7 +849,7 @@ function assertPlanShape(plan: RestorePlan): void {
     || !SHA256_RE.test(target.sha256)
     || !Number.isSafeInteger(target.bytes)
     || target.bytes < 0
-    || target.bytes > MAX_WORKSPACE_FILE_BYTES
+    || target.bytes > MAX_SNAPSHOT_FILE_BYTES
   ) {
     throw new RestoreError("invalid-plan", "restore plan target binding is invalid");
   }
@@ -892,7 +900,7 @@ function refuse(idx: Index, plan: RestorePlan, actor: string, error: RestoreErro
 function rollbackWrite(root: string, rel: RestoreRel, previous: CurrentSnapshot, idx: Index, actor: string, reason: string): boolean {
   try {
     if (previous.present) {
-      writeWorkspaceText(root, rel, previous.content);
+      writeWorkspaceTextForSnapshot(root, rel, previous.content);
     } else {
       deleteWorkspaceText(root, rel);
     }
@@ -1057,7 +1065,7 @@ export async function executeRestore(
     }
     renew();
     try {
-      writeWorkspaceText(storeRoot, rel, source.content);
+      writeWorkspaceTextForSnapshot(storeRoot, rel, source.content);
     } catch (err) {
       const detail = `code=write-verify-failed; actor=${actor}; ${String(err)}`;
       idx.audit("restore.refused", rel, detail);
@@ -1065,7 +1073,7 @@ export async function executeRestore(
       throw new RestoreError("write-verify-failed", `failed to write ${rel}: ${String(err)}`, { historyEntry });
     }
     renew();
-    const after = readWorkspaceText(storeRoot, rel);
+    const after = readWorkspaceTextForSnapshot(storeRoot, rel);
     if (sha256Hex(after) !== plan.target.sha256) {
       const rolledBack = rollbackWrite(storeRoot, rel, current, idx, actor, "readback hash mismatch");
       throw new RestoreError(

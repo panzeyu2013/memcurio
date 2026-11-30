@@ -39,7 +39,7 @@ import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { Index } from "./db.js";
 import { indexDb, resolveWorkspacePath } from "./paths.js";
-import { sanitizeForInjection } from "./sanitize.js";
+import { SANITIZER_RULES_VERSION, sanitizeForInjection } from "./sanitize.js";
 import { utf8ByteLength } from "./utf8.js";
 import { MAX_WORKSPACE_FILE_BYTES, listWorkspaceFiles, readWorkspaceText } from "./workspace.js";
 /** Meta key holding the {@link SearchIndexMeta} JSON: the index revision plus the
@@ -50,7 +50,7 @@ export const SEARCH_INDEX_META_KEY = "memory_fts_meta";
  *  rules change in a way that makes existing rows wrong: a persisted revision
  *  is only reusable when the meta was written by THIS version. 0 is a legacy
  *  index from before the field existed (rebuilt on first use). */
-export const SEARCH_INDEX_FORMAT = 1;
+export const SEARCH_INDEX_FORMAT = 2;
 /** Bound on the rebuild transaction's write-lock wait. The build itself has a
  *  2s wall budget; a lock held by another writer must fail into the lexical
  *  fallback quickly instead of spending the 20s write budget per retry. */
@@ -338,6 +338,7 @@ export function readSearchIndexMeta(index) {
             // A meta written before the field existed reads as format 0: callers that
             // care compare it against SEARCH_INDEX_FORMAT and rebuild.
             format: typeof value.format === "number" && Number.isFinite(value.format) ? value.format : 0,
+            sanitizer: typeof value.sanitizer === "number" && Number.isFinite(value.sanitizer) ? value.sanitizer : 0,
             revision: value.revision,
             lineCount: value.lineCount,
             rows: value.rows,
@@ -359,7 +360,10 @@ export function readSearchIndexMeta(index) {
  *  count is a cheap scan of the FTS row index compared to the rebuild it
  *  prevents. */
 function indexIsCurrent(index, current, revision) {
-    if (current === undefined || current.revision !== revision || current.format !== SEARCH_INDEX_FORMAT) {
+    if (current === undefined
+        || current.revision !== revision
+        || current.format !== SEARCH_INDEX_FORMAT
+        || current.sanitizer !== SANITIZER_RULES_VERSION) {
         return false;
     }
     return index.memoryFtsCount() === current.rows;
@@ -396,6 +400,7 @@ function ensureWithIndex(index, root, options) {
     }
     const meta = {
         format: SEARCH_INDEX_FORMAT,
+        sanitizer: SANITIZER_RULES_VERSION,
         revision,
         lineCount: gathered.lineCount,
         rows: gathered.rows.length,

@@ -16,7 +16,7 @@ import {
   recordHistoryEntry,
 } from "../src/core/restore.js";
 import type { RestoreErrorCode, RestorePlan, RestoreRel } from "../src/core/restore.js";
-import { deleteWorkspaceText, readWorkspaceText, writeWorkspaceText } from "../src/core/workspace.js";
+import { deleteWorkspaceText, MAX_SNAPSHOT_FILE_BYTES, readWorkspaceText, writeWorkspaceText } from "../src/core/workspace.js";
 import { createTempRoots } from "./support/temp.js";
 
 const roots = createTempRoots();
@@ -364,7 +364,9 @@ describe("restore error paths", () => {
   test("validates history writes and explicit source names", async () => {
     const root = store({ "MEMORY.md": "x\n" });
     expect(() => recordHistoryEntry(root, "MEMORY.md", "x\n", { origin: "Bad Origin" })).toThrow(RestoreError);
-    expect(() => recordHistoryEntry(root, "MEMORY.md", "x".repeat(1024 * 1024 + 1), { origin: "prune" })).toThrow(RestoreError);
+    // The operator snapshot/history bound is larger than the model-facing 1 MiB
+  // policy cap but still finite (a >1 MiB hand edit must be restorable).
+  expect(() => recordHistoryEntry(root, "MEMORY.md", "x".repeat(MAX_SNAPSHOT_FILE_BYTES + 1), { origin: "prune" })).toThrow(RestoreError);
     recordHistoryEntry(root, "MEMORY.md", "seeded\n", { origin: "prune" });
     await expectRestoreError(planRestore(root, "MEMORY.md", "restore-20260101T000000000Z-MEMORY.md"), "source-missing");
     await expectRestoreError(planRestore(root, "raw_memories.md" as RestoreRel, "latest"), "invalid-rel");

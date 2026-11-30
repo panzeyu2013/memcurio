@@ -22,7 +22,7 @@
 - [ ] **暂停态数据浏览/显式删除**：当前关闭态只给设置页元数据；工作台若要查看/导出暂停 store，需要显式只读模式与独立删除确认。
 - [ ] **PTC 同一步缓存窗口**：restrict 在 view 层生效，但同一步内先缓存 schema、后切换的窗口尚未实机覆盖。
 - [ ] **DSH lifecycle 覆盖**：resume、compaction、多 workspace 并发、DSH rc 升级兼容性的 smoke（并入 R1 的 E2E 脚本）。
-- [ ] **宿主矩阵剩余版本**：peer 区间接受 0.2.2-rc.3 及此后到 `<0.3.0-0`；矩阵已覆盖 rc.3（peer floor）/ rc.5 / alpha.2，rc.4 与更早 rc/alpha 线可装但未 boot，需要时扩矩阵或按线抽样说明。
+- [ ] **宿主矩阵剩余版本**：peer 区间接受 0.2.2-rc.3 及此后到 `<0.3.0-0`；矩阵已覆盖 rc.3（peer floor）/ rc.4 / rc.5 / alpha.2，更早 rc/alpha 线可装但未 boot，需要时扩矩阵或按线抽样说明。
 - [ ] **非 web profile**：兼容矩阵只 boot `web`；headless/sdk/minimal 组合（无 webserver/settings）未进矩阵，插件在这些组合的理论路径见 `cordis.patch.yml` 的 inject。
 - [ ] **矩阵 Node 覆盖**：兼容矩阵固定 Node 24（0.2.2 宿主下限是 24.9，0.2.3-alpha 线要求 `^24.22.3 || >=26.13.1`）；插件自身 `engines >=22.13` 只由 test job 的 import smoke 覆盖，未做 Node 22 boot。
 - [ ] **矩阵布局保真度**：兼容矩阵用 bun 物化宿主管线（插件门禁仍走 pnpm），与用户 profile 的 pnpm-hoisted 布局不同；boot/route 只依赖 node 解析，但布局差异未单独覆盖。
@@ -47,7 +47,6 @@
 - **安全账本无大小上限/动作覆盖**：`state/security/ledger-<yyyy-mm>.jsonl` 只增不删、无轮转（轮转/外送只能复制，见 operations）；`SECURITY_EVENT_ACTIONS` 未覆盖 `warn.promptware`/`recovery.conflict*`/`store_gc` 等诊断动作。append 在锁内读+parse 全部月度文件才能算 seq/prevHash（O(总事件数)）且每次 4 个 fsync，verify 全量重算：实测 5k 事件 append ≈26ms、verify ≈12ms（≈2.5µs/事件，50k 时 verify ≈125ms），尚无增量路径与耗时预算断言。
 - **注入窗口的边界脱敏**：注入摘要先按预算中间截断、再对窗口跑 `redactSecrets`；若一个 secret 恰好横跨截断点，两段都不再匹配完整模式，片段可能留在注入文本里。当前未做跨截断点的 redact（需按行/滑窗对齐或先脱敏再裁）；窗口外内容不进模型。
 - **重复的投影/谓词实现**：`status` 投影在 `services/memory.ts` 与 `api.ts` 各算一遍（`integrationStatus` 先取 service 结果再 `withIndex` 重算，实测多一次开库），`isPendingNote` 在 core 与 services 逐字重复；应单点化并加一条「service 与 api 计数相等」的回归断言。
-- **core 的 test-only 导出**：`clearRecoveryConflict`（`core/generation.ts`）已不在 `api.ts` 面、生产零调用、仅测试引用，但 contract 仍按 core 导出记录；应标 `@internal` 或删除并同步 contract 与测试。
 - **降级边缘的测试盲区**：`probeStoreAccess` 的 root 不可读 / `index.sqlite` 非普通文件 / db lstat 失败三条降级 reason（`integrationStatus.store.reason`）尚无断言；`repairSecurityLedgerHead` 残尾修复写入失败路径已有 `after:null` + `tornTails` 断言。
 
 ## 开放决策（需人工/正式审核，不由实现者单方面决定）

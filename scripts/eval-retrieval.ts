@@ -682,7 +682,7 @@ interface SuiteReport {
 // ---------------------------------------------------------------------------
 // Fixture parsing
 // ---------------------------------------------------------------------------
-interface GoldHit {
+export interface GoldHit {
   rel: string;
   line: number;
   anchor: string;
@@ -880,9 +880,29 @@ function labelKey(rel: string, line: number): string {
   return `${rel}:${line}`;
 }
 
-function rankedHits(hits: ReadonlyArray<{ rel: string; line: number }>, labels: ReadonlyMap<string, GoldHit>): RankedHit[] {
+export interface RankedHitInput {
+  rel: string;
+  line: number;
+  /** Every workspace location whose identical text collapsed into this hit
+   *  (production search sets this; the primary is included). */
+  locators?: ReadonlyArray<{ rel: string; line: number }>;
+}
+
+export function rankedHits(hits: ReadonlyArray<RankedHitInput>, labels: ReadonlyMap<string, GoldHit>): RankedHit[] {
   return hits.map((hit) => {
-    const label = labels.get(labelKey(hit.rel, hit.line));
+    // A de-duplicated production hit may carry the gold-labelled line in a
+    // locator rather than its primary location. The primary stays first, but
+    // any locator may satisfy the label: otherwise a legitimately duplicated
+    // boilerplate line is graded 0 and its unlabelled twin is counted as
+    // "current" (review r16 P2-3).
+    const locations = hit.locators !== undefined && hit.locators.length > 0
+      ? hit.locators
+      : [{ rel: hit.rel, line: hit.line }];
+    let label: GoldHit | undefined;
+    for (const location of locations) {
+      label = labels.get(labelKey(location.rel, location.line));
+      if (label !== undefined) break;
+    }
     return { rel: hit.rel, line: hit.line, grade: label?.grade ?? 0, status: label?.status ?? "current" };
   });
 }
@@ -1882,5 +1902,7 @@ async function main(argv: readonly string[]): Promise<number> {
   }
 }
 
-const exitCode = await main(process.argv.slice(2));
-process.exitCode = exitCode;
+if (import.meta.main) {
+  const exitCode = await main(process.argv.slice(2));
+  process.exitCode = exitCode;
+}
